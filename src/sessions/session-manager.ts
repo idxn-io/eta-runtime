@@ -107,16 +107,26 @@ export class SessionManager {
     };
 
     // Persist to JSONL (append-only)
-    this.store.append(key, fullMessage);
+    // Disk failures are non-fatal — in-memory state remains authoritative.
+    // Session will be re-persisted on next successful write or compaction.
+    try {
+      this.store.append(key, fullMessage);
+    } catch (err) {
+      console.error(`[session-manager] failed to persist message to disk for ${key}:`, err);
+    }
 
-    // Update in-memory session
+    // Update in-memory session (always — even if disk write failed)
     session.messages.push(fullMessage);
     session.lastActiveAt = fullMessage.timestamp;
     session.metadata.totalTokens += tokenEstimate;
     session.metadata.messageCount += 1;
 
     // Keep meta sidecar in sync
-    this.store.saveMeta(key, session);
+    try {
+      this.store.saveMeta(key, session);
+    } catch (err) {
+      console.error(`[session-manager] failed to persist metadata for ${key}:`, err);
+    }
 
     // Notify subsystems that session state changed
     let flags = StateChangeFlag.NONE;
