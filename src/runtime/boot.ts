@@ -36,6 +36,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { EventBus } from '../core/event-bus.js';
+import type { RecoveryInfo } from '../watchdog/types.js';
 import { ModelRouter, AnthropicProvider, OpenAICompatProvider } from '../providers/index.js';
 import { SessionStore, SessionManager, TokenEstimator } from '../sessions/index.js';
 import { ToolRegistry, registerCoreTools } from '../tools/index.js';
@@ -123,6 +124,12 @@ export async function boot(configPath: string): Promise<BootResult> {
   const sessionsDir = path.resolve(config.sessionsDir);
   fs.mkdirSync(sessionsDir, { recursive: true });
 
+  // Truncate the module-load-journal on every clean boot so the watchdog only
+  // sees module loads from THIS boot cycle (not stale entries from prior runs).
+  try {
+    fs.writeFileSync(path.join(sessionsDir, '.module-load-journal'), '');
+  } catch { /* non-fatal — watchdog handles absent journal gracefully */ }
+
   const sessionStore = new SessionStore({ sessionsDir });
   const tokenEstimator = new TokenEstimator();
   const sessionConfig = {
@@ -186,6 +193,9 @@ export async function boot(configPath: string): Promise<BootResult> {
   runtime.subscribe();
   console.log('[boot] agent runtime subscribed to MessageReceivedEvent');
 
+  // ── Recovery check — surface watchdog recovery info on next user turn ────
+  processRecoveryFile(sessionsDir, sessionManager, config);
+
   // ── 10–11. Create + start channel plugins ─────────────────────────────────
   const enabledChannelConfigs = config.channels.filter((c) => c.enabled);
   const channels: ChannelPlugin[] = [];
@@ -237,6 +247,7 @@ export async function boot(configPath: string): Promise<BootResult> {
       }
     }
     clearInterval(healthTimer);
+    clearInterval(wdHeartbeatTimer);
     console.log('[boot] shutdown complete');
   };
 
@@ -249,6 +260,14 @@ export async function boot(configPath: string): Promise<BootResult> {
   }, 300_000); // every 5 minutes
   // Don't let the health timer keep the process alive during shutdown
   healthTimer.unref();
+
+  // ── 16. Watchdog heartbeat — write timestamp every 60s so the watchdog ──
+  //        can detect a hung process (stale > 180s = hung)
+  const watchdogHeartbeatPath = path.join(sessionsDir, '.watchdog-heartbeat');
+  const wdHeartbeatTimer = setInterval(() => {
+    try { fs.writeFileSync(watchdogHeartbeatPath, Date.now().toString()); } catch { /* non-fatal */ }
+  }, 60_000);
+  wdHeartbeatTimer.unref();
 
   return { bus, runtime, channels, scheduler, shutdown };
 }
@@ -304,6 +323,52 @@ function ensureHeartbeatJob(
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
+
+// ─── Recovery ─────────────────────────────────────────────────────────────────
+
+/**
+ * Check for a watchdog recovery file and inject a notification into the main session.
+ *
+ * The recovery file is written by the watchdog when it restarts the runtime after
+ * a crash or hang. We inject a user-facing message into the main session so the
+ * agent can surface the error on the next inference turn.
+ *
+ * If no mainSessionKey is configured, the recovery info is logged to console only.
+ * The recovery file is always deleted after processing (whether or not we inject).
+ */
+function processRecoveryFile(
+  sessionsDir: string,
+  sessionManager: SessionManager,
+  config: AgentConfig,
+): void {
+  const recoveryPath = path.join(sessionsDir, '.recovery.json');
+  if (!fs.existsSync(recoveryPath)) return;
+
+  try {
+    const raw = fs.readFileSync(recoveryPath, 'utf-8');
+    const recovery = JSON.parse(raw) as RecoveryInfo;
+
+    const mod = recovery.quarantinedModule ? `'${recovery.quarantinedModule}'` : 'none';
+    const msg =
+      `⚠️ Recovered from ${recovery.reason}. ` +
+      `Module ${mod} was quarantined. ` +
+      `Error: ${recovery.error}`;
+
+    const mainSessionKey = config.scheduler?.mainSessionKey;
+    if (mainSessionKey) {
+      sessionManager.getOrCreate(mainSessionKey, config.id);
+      // Inject as a user message — agent sees it on next inference turn
+      sessionManager.addMessage(mainSessionKey, { role: 'user', content: msg });
+      console.log(`[boot] recovery notification injected into session '${mainSessionKey}'`);
+    } else {
+      console.warn(`[boot] watchdog recovery detected (no mainSessionKey to inject into): ${msg}`);
+    }
+  } catch (err) {
+    console.warn('[boot] failed to process recovery file:', String(err));
+  } finally {
+    try { fs.unlinkSync(recoveryPath); } catch { /* already deleted or unreadable */ }
+  }
+}
 
 /**
  * Load and validate agent config from a JSON file.
