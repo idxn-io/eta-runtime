@@ -17,14 +17,22 @@
  * - Session history is the canonical source of truth — the loop re-reads it each
  *   iteration so compaction, injection, etc. are automatically included
  * - SessionMessage → Message conversion is done here, not in providers (separation)
+ *
+ * Streaming strategy (when streaming=true):
+ * - Iteration 0: routeStream() — emit InferenceChunkEvent per delta, accumulate
+ *   full content + complete tool calls from the stream
+ * - Subsequent iterations (when tool calls found): route() — non-streaming, so
+ *   the complete tool-result context is always available in one shot
+ * - This gives progressive display for the final user-visible answer while
+ *   keeping tool-call resubmissions simple and reliable
  */
 
 import type { SessionManager } from '../sessions/index.js';
 import type { SessionMessage } from '../sessions/index.js';
-import type { ModelRouter } from '../providers/index.js';
+import type { ModelRouter, InferenceResult, InferenceChunk } from '../providers/index.js';
 import type { Message, ToolResult as ProviderToolResult } from '../providers/index.js';
 import type { EventBus, ToolCall } from '../core/index.js';
-import { ToolCallEvent, ToolResultEvent } from '../core/index.js';
+import { ToolCallEvent, ToolResultEvent, InferenceChunkEvent } from '../core/index.js';
 import type { ToolRegistry } from './registry.js';
 import type { ToolContext } from './types.js';
 
@@ -45,6 +53,10 @@ export class InferenceLoop {
    * @param registry       ToolRegistry for dispatching tool calls
    * @param context        ToolContext (sessionKey, workspaceDir, bus)
    * @param maxIterations  Safeguard against runaway loops (default 25)
+   * @param streaming      When true, uses routeStream() for iteration 0 and emits
+   *                       InferenceChunkEvent for each text delta. Subsequent
+   *                       iterations (after tool calls) always use route() to
+   *                       keep tool-result handling simple.
    * @returns              Final text content from the model
    */
   async run(
@@ -55,6 +67,7 @@ export class InferenceLoop {
     registry: ToolRegistry,
     context: ToolContext,
     maxIterations: number = DEFAULT_MAX_ITERATIONS,
+    streaming: boolean = false,
   ): Promise<string> {
     const bus = context.bus;
 
@@ -68,13 +81,21 @@ export class InferenceLoop {
 
       const tools = registry.getSchemas();
 
-      // ── 3. Route to model ──────────────────────────────────────────────────
-
-      const result = await router.route({
+      const request = {
         messages,
         tools: tools.length > 0 ? tools : undefined,
         model,
-      });
+      };
+
+      // ── 3. Route to model (streaming for iter 0, non-streaming for rest) ──
+
+      let result: InferenceResult;
+
+      if (streaming && iteration === 0) {
+        result = await this.routeStreaming(sessionKey, request, router, bus);
+      } else {
+        result = await router.route(request);
+      }
 
       // ── 4. Persist assistant response ──────────────────────────────────────
 
@@ -162,6 +183,68 @@ export class InferenceLoop {
       }
     }
     return '';
+  }
+
+  // ─── Streaming Inference ──────────────────────────────────────────────────
+
+  /**
+   * Run one streaming inference call.
+   *
+   * Iterates routeStream(), accumulating text content and complete tool calls.
+   * Emits InferenceChunkEvent on the bus for each text delta so channel plugins
+   * (Telegram edit-debounce, Browser WebSocket) can display progressive output.
+   *
+   * A chunk carries a "complete" tool call when:
+   *   chunk.toolCall !== undefined && chunk.toolCall.arguments !== undefined
+   * Both Anthropic and OpenAI-compat providers emit partial argument chunks while
+   * streaming but deliver the fully-parsed arguments object in the closing chunk.
+   *
+   * @returns Synthetic InferenceResult from accumulated stream data.
+   *          usage.inputTokens is 0 (unavailable from stream); outputTokens estimated.
+   */
+  private async routeStreaming(
+    sessionKey: string,
+    request: Parameters<ModelRouter['route']>[0],
+    router: ModelRouter,
+    bus: EventBus,
+  ): Promise<InferenceResult> {
+    let accumulatedText = '';
+    const completedToolCalls: ToolCall[] = [];
+
+    for await (const chunk of router.routeStream(request)) {
+      if (chunk.done) break;
+
+      // Text delta — accumulate and broadcast
+      if (chunk.delta) {
+        accumulatedText += chunk.delta;
+        bus.emitSync(new InferenceChunkEvent(sessionKey, chunk.delta, SOURCE));
+      }
+
+      // Complete tool call: both id and arguments present (arguments=undefined means partial)
+      if (
+        chunk.toolCall !== undefined &&
+        chunk.toolCall.id !== undefined &&
+        chunk.toolCall.name !== undefined &&
+        chunk.toolCall.arguments !== undefined
+      ) {
+        completedToolCalls.push({
+          id: chunk.toolCall.id,
+          name: chunk.toolCall.name,
+          arguments: chunk.toolCall.arguments,
+        });
+      }
+    }
+
+    return {
+      content: accumulatedText,
+      toolCalls: completedToolCalls.length > 0 ? completedToolCalls : undefined,
+      usage: {
+        inputTokens: 0, // unavailable from stream
+        outputTokens: Math.ceil(accumulatedText.length / 4),
+      },
+      model: request.model,
+      stopReason: completedToolCalls.length > 0 ? 'tool_use' : 'end',
+    };
   }
 }
 

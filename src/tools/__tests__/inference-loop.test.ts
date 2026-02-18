@@ -14,11 +14,11 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { InferenceLoop } from '../inference-loop.js';
 import { ToolRegistry } from '../registry.js';
-import { EventBus, ToolCallEvent, ToolResultEvent } from '../../core/index.js';
+import { EventBus, ToolCallEvent, ToolResultEvent, InferenceChunkEvent } from '../../core/index.js';
 import type { ToolContext, ToolDefinition } from '../types.js';
 import type { SessionManager } from '../../sessions/index.js';
 import type { ModelRouter } from '../../providers/index.js';
-import type { InferenceResult } from '../../providers/index.js';
+import type { InferenceResult, InferenceChunk } from '../../providers/index.js';
 import type { SessionMessage } from '../../sessions/index.js';
 
 // ─── Mock Factories ───────────────────────────────────────────────────────────
@@ -51,6 +51,7 @@ function makeMockSessionManager(
 
 type MockModelRouter = {
   route: ReturnType<typeof vi.fn>;
+  routeStream?: ReturnType<typeof vi.fn>;
 };
 
 function makeInferenceResult(overrides?: Partial<InferenceResult>): InferenceResult {
@@ -376,5 +377,195 @@ describe('InferenceLoop', () => {
     expect(sessionManager.getHistory).toHaveBeenCalledTimes(2);
     // addMessage called: once for assistant + once for tool result per iteration
     expect(sessionManager.addMessage).toHaveBeenCalledTimes(3);
+  });
+});
+
+// ─── Streaming tests ──────────────────────────────────────────────────────────
+
+/** Build a mock router whose routeStream() yields the provided chunks */
+function makeStreamMockRouter(
+  chunks: InferenceChunk[],
+  fallbackRoute?: InferenceResult,
+): MockModelRouter {
+  return {
+    route: vi.fn(() =>
+      Promise.resolve(
+        fallbackRoute ??
+          makeInferenceResult({ content: 'non-stream fallback', toolCalls: undefined }),
+      ),
+    ),
+    routeStream: vi.fn(async function* () {
+      for (const chunk of chunks) {
+        yield chunk;
+      }
+    }),
+  };
+}
+
+describe('InferenceLoop streaming', () => {
+  let loop: InferenceLoop;
+  let bus: EventBus;
+
+  beforeEach(() => {
+    loop = new InferenceLoop();
+    bus = new EventBus();
+  });
+
+  it('emits InferenceChunkEvent for each text delta when streaming=true', async () => {
+    const chunks: InferenceChunk[] = [
+      { delta: 'Hello', done: false },
+      { delta: ', world', done: false },
+      { delta: '!', done: false },
+      { delta: '', done: true },
+    ];
+    const router = makeStreamMockRouter(chunks);
+    const sessionManager = makeMockSessionManager();
+    const registry = new ToolRegistry();
+    const ctx = makeContext(bus);
+
+    const chunkEvents: InferenceChunkEvent[] = [];
+    bus.subscribe(InferenceChunkEvent, (e) => { chunkEvents.push(e); });
+
+    const result = await loop.run(
+      'test-session',
+      'test-model',
+      sessionManager as unknown as SessionManager,
+      router as unknown as ModelRouter,
+      registry,
+      ctx,
+      25,
+      true, // streaming
+    );
+
+    // Text should be accumulated correctly
+    expect(result).toBe('Hello, world!');
+
+    // Three text chunks → three InferenceChunkEvents
+    expect(chunkEvents).toHaveLength(3);
+    expect(chunkEvents[0]!.delta).toBe('Hello');
+    expect(chunkEvents[1]!.delta).toBe(', world');
+    expect(chunkEvents[2]!.delta).toBe('!');
+
+    // routeStream should have been called, not route
+    expect(router.routeStream).toHaveBeenCalledTimes(1);
+    expect(router.route).not.toHaveBeenCalled();
+  });
+
+  it('does NOT emit InferenceChunkEvent when streaming=false (default)', async () => {
+    const router = makeMockRouter([makeInferenceResult({ content: 'sync answer' })]);
+    const sessionManager = makeMockSessionManager();
+    const registry = new ToolRegistry();
+    const ctx = makeContext(bus);
+
+    const chunkEvents: InferenceChunkEvent[] = [];
+    bus.subscribe(InferenceChunkEvent, (e) => { chunkEvents.push(e); });
+
+    await loop.run(
+      'test-session',
+      'test-model',
+      sessionManager as unknown as SessionManager,
+      router as unknown as ModelRouter,
+      registry,
+      ctx,
+      25,
+      false, // non-streaming
+    );
+
+    expect(chunkEvents).toHaveLength(0);
+    expect(router.route).toHaveBeenCalledTimes(1);
+  });
+
+  it('accumulates tool calls from stream and handles them correctly', async () => {
+    const toolDef = makeSimpleToolDef('ping', { pong: true });
+    const registry = new ToolRegistry();
+    registry.register(toolDef);
+
+    // Iteration 0 (streaming): yields a complete tool call
+    const streamChunks: InferenceChunk[] = [
+      {
+        delta: '',
+        done: false,
+        toolCall: { id: 'tc-stream-1', name: 'ping', arguments: {} },
+      },
+      { delta: '', done: true },
+    ];
+
+    const finalAnswer = makeInferenceResult({
+      content: 'pong received',
+      toolCalls: undefined,
+    });
+
+    const router = makeStreamMockRouter(streamChunks, finalAnswer);
+    const sessionManager = makeMockSessionManager();
+    const ctx = makeContext(bus);
+
+    const result = await loop.run(
+      'test-session',
+      'test-model',
+      sessionManager as unknown as SessionManager,
+      router as unknown as ModelRouter,
+      registry,
+      ctx,
+      25,
+      true, // streaming
+    );
+
+    // Tool should have been executed
+    expect(toolDef.handler).toHaveBeenCalledTimes(1);
+
+    // routeStream called for iter 0, route called for iter 1 (tool resubmission)
+    expect(router.routeStream).toHaveBeenCalledTimes(1);
+    expect(router.route).toHaveBeenCalledTimes(1);
+
+    // Final answer from non-streaming iter 1
+    expect(result).toBe('pong received');
+  });
+
+  it('passes session key to InferenceChunkEvent', async () => {
+    const chunks: InferenceChunk[] = [
+      { delta: 'chunk', done: false },
+      { delta: '', done: true },
+    ];
+    const router = makeStreamMockRouter(chunks);
+    const sessionManager = makeMockSessionManager();
+    const registry = new ToolRegistry();
+    const ctx: ToolContext = { ...makeContext(bus), sessionKey: 'my-session' };
+
+    const chunkEvents: InferenceChunkEvent[] = [];
+    bus.subscribe(InferenceChunkEvent, (e) => { chunkEvents.push(e); });
+
+    await loop.run('my-session', 'test-model', sessionManager as unknown as SessionManager, router as unknown as ModelRouter, registry, ctx, 25, true);
+
+    expect(chunkEvents[0]!.sessionKey).toBe('my-session');
+  });
+
+  it('stops iterating when done=true chunk arrives mid-stream', async () => {
+    const chunks: InferenceChunk[] = [
+      { delta: 'first', done: false },
+      { delta: '', done: true }, // stop here
+      { delta: 'should not appear', done: false }, // never yielded in practice but guard
+    ];
+    const router = makeStreamMockRouter(chunks);
+    const sessionManager = makeMockSessionManager();
+    const registry = new ToolRegistry();
+    const ctx = makeContext(bus);
+
+    const chunkEvents: InferenceChunkEvent[] = [];
+    bus.subscribe(InferenceChunkEvent, (e) => { chunkEvents.push(e); });
+
+    const result = await loop.run(
+      'test-session',
+      'test-model',
+      sessionManager as unknown as SessionManager,
+      router as unknown as ModelRouter,
+      registry,
+      ctx,
+      25,
+      true,
+    );
+
+    expect(result).toBe('first');
+    expect(chunkEvents).toHaveLength(1);
+    expect(chunkEvents[0]!.delta).toBe('first');
   });
 });

@@ -1,0 +1,271 @@
+/**
+ * src/runtime/context-builder.ts
+ *
+ * ContextBuilder — assembles the full system prompt from multiple sources.
+ *
+ * Assembly order (matches architecture doc §4.2):
+ *   1. Base persona — literal string or file from workspaceDir
+ *   2. Workspace context files — AGENTS.md, TOOLS.md, USER.md, etc.
+ *   3. Memory context — MEMORY.md (optional), today's daily log, yesterday's
+ *   4. Runtime context — date/time/tz, model, session key, token budget
+ *   5. Channel context — channel name and capabilities summary
+ *
+ * Token budget:
+ *   System prompt gets up to 25% of contextWindow.
+ *   MEMORY.md is hard-capped at 20,000 chars (matching OpenClaw behaviour).
+ *   If files exceed the budget, they are truncated from the bottom (least
+ *   important files last in the list, so they're dropped first).
+ *
+ * File reading:
+ *   Uses fs.readFileSync — workspace files are local and small.
+ *   Missing files → warning logged, file skipped (no crash).
+ *
+ * Design:
+ *   - No singletons — instantiate per boot
+ *   - SessionManager is passed into buildRuntimeContext for live token data
+ *   - All paths resolved relative to config.workspaceDir
+ */
+
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import type { AgentConfig } from './types.js';
+import type { SessionManager } from '../sessions/index.js';
+
+// ─── Constants ────────────────────────────────────────────────────────────────
+
+/** Fraction of contextWindow reserved for the system prompt */
+const SYSTEM_PROMPT_BUDGET_FRACTION = 0.25;
+
+/** Hard cap on MEMORY.md content (chars) — matches OpenClaw behaviour */
+const MEMORY_MD_CHAR_CAP = 20_000;
+
+/** Approximate chars per token (heuristic, same as TokenEstimator) */
+const CHARS_PER_TOKEN = 4;
+
+const SOURCE = 'context-builder';
+
+// ─── ContextBuilder ───────────────────────────────────────────────────────────
+
+export class ContextBuilder {
+  constructor(private readonly config: AgentConfig) {}
+
+  // ─── Public API ─────────────────────────────────────────────────────────────
+
+  /**
+   * Build the full system prompt for a session.
+   *
+   * Reads workspace files from disk synchronously (they're local + small),
+   * assembles sections in order, and respects the token budget.
+   *
+   * @param sessionKey   Used for runtime context block
+   * @param channel      Channel name (e.g. "telegram") for context block
+   * @param sessionManager  Used to read live token budget
+   */
+  async buildSystemPrompt(
+    sessionKey: string,
+    channel: string,
+    sessionManager: SessionManager,
+  ): Promise<string> {
+    const budgetChars = Math.floor(
+      this.config.contextWindow * SYSTEM_PROMPT_BUDGET_FRACTION * CHARS_PER_TOKEN,
+    );
+
+    const sections: string[] = [];
+    let usedChars = 0;
+
+    // ── 1. Base persona ────────────────────────────────────────────────────
+    const basePersona = this.loadBasePersona();
+    if (basePersona) {
+      sections.push(basePersona);
+      usedChars += basePersona.length;
+    }
+
+    // ── 2. Workspace context files ─────────────────────────────────────────
+    for (const relPath of this.config.persona.contextFiles) {
+      if (usedChars >= budgetChars) {
+        console.warn(`[${SOURCE}] budget exhausted — skipping context file: ${relPath}`);
+        break;
+      }
+      const content = this.readWorkspaceFile(relPath);
+      if (content === null) continue;
+
+      const section = this.wrapFileSection(relPath, content);
+      const available = budgetChars - usedChars;
+      if (section.length > available) {
+        // Truncate to fit
+        sections.push(section.slice(0, available));
+        usedChars = budgetChars;
+      } else {
+        sections.push(section);
+        usedChars += section.length;
+      }
+    }
+
+    // ── 3. Memory context ──────────────────────────────────────────────────
+    if (usedChars < budgetChars) {
+      const memorySection = this.loadMemoryContext(sessionKey, budgetChars - usedChars);
+      if (memorySection) {
+        sections.push(memorySection);
+        usedChars += memorySection.length;
+      }
+    }
+
+    // ── 4. Runtime context ─────────────────────────────────────────────────
+    const runtimeBlock = this.buildRuntimeContext(sessionKey, channel, sessionManager);
+    sections.push(runtimeBlock);
+
+    return sections.join('\n\n');
+  }
+
+  /**
+   * Build the runtime context block injected at the end of every system prompt.
+   * Always included regardless of token budget (it's small and critical).
+   */
+  buildRuntimeContext(
+    sessionKey: string,
+    channel: string,
+    sessionManager: SessionManager,
+  ): string {
+    const now = new Date();
+    const dateStr = now.toLocaleString('en-US', {
+      timeZone: 'America/New_York',
+      weekday: 'long',
+      year: 'numeric',
+      month: 'long',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      timeZoneName: 'short',
+    });
+
+    const budget = sessionManager.getTokenBudget(sessionKey);
+    const systemBudget = Math.floor(this.config.contextWindow * SYSTEM_PROMPT_BUDGET_FRACTION);
+
+    const lines = [
+      '## Runtime',
+      `Runtime: model=${this.config.model} | session=${sessionKey} | channel=${channel}`,
+      `Time: ${dateStr}`,
+      `Token budget: ${budget.used} used / ${budget.limit} total | system prompt budget: ${systemBudget} tokens`,
+    ];
+
+    return lines.join('\n');
+  }
+
+  // ─── Private Helpers ────────────────────────────────────────────────────────
+
+  /**
+   * Load the base persona text.
+   * If basePrompt looks like a file path (.md or .txt extension), read it from disk.
+   * Otherwise treat it as a literal string.
+   */
+  private loadBasePersona(): string | null {
+    const base = this.config.persona.basePrompt;
+    if (!base) return null;
+
+    if (base.endsWith('.md') || base.endsWith('.txt')) {
+      return this.readWorkspaceFile(base);
+    }
+
+    return base;
+  }
+
+  /**
+   * Assemble the memory context section.
+   * Includes MEMORY.md (if longTermMemory=true) and daily log files.
+   *
+   * @param availableChars Remaining character budget
+   */
+  private loadMemoryContext(sessionKey: string, availableChars: number): string | null {
+    const parts: string[] = [];
+    let remaining = availableChars;
+
+    // MEMORY.md — long-term curated memory (main sessions only)
+    if (this.config.persona.longTermMemory) {
+      const memContent = this.readWorkspaceFile('MEMORY.md');
+      if (memContent) {
+        // Hard cap at MEMORY_MD_CHAR_CAP
+        const capped = memContent.slice(0, MEMORY_MD_CHAR_CAP);
+        const section = this.wrapFileSection('MEMORY.md', capped);
+        if (section.length <= remaining) {
+          parts.push(section);
+          remaining -= section.length;
+        }
+      }
+    }
+
+    // Daily log files
+    const memoryFiles = this.resolveMemoryFiles(sessionKey);
+    for (const relPath of memoryFiles) {
+      if (remaining <= 0) break;
+      const content = this.readWorkspaceFile(relPath);
+      if (!content) continue;
+      const section = this.wrapFileSection(relPath, content);
+      if (section.length <= remaining) {
+        parts.push(section);
+        remaining -= section.length;
+      } else {
+        parts.push(section.slice(0, remaining));
+        remaining = 0;
+      }
+    }
+
+    if (parts.length === 0) return null;
+    return parts.join('\n\n');
+  }
+
+  /**
+   * Resolve which daily memory files to include.
+   * "auto" → today + yesterday under memory/YYYY-MM-DD.md
+   * string[] → literal list
+   */
+  private resolveMemoryFiles(_sessionKey: string): string[] {
+    const { memoryFiles } = this.config.persona;
+
+    if (memoryFiles !== 'auto') {
+      return memoryFiles;
+    }
+
+    const files: string[] = [];
+
+    // Today and yesterday in America/New_York
+    const now = new Date();
+    for (const offsetDays of [0, 1]) {
+      const d = new Date(now);
+      d.setDate(d.getDate() - offsetDays);
+      // Format YYYY-MM-DD in ET
+      const nyStr = d.toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+      files.push(`memory/${nyStr}.md`);
+    }
+
+    return files;
+  }
+
+  /**
+   * Read a file from workspaceDir.
+   * Returns null (with a warning) if the file doesn't exist or can't be read.
+   * Never throws — missing files are gracefully skipped.
+   */
+  private readWorkspaceFile(relPath: string): string | null {
+    const absPath = path.resolve(this.config.workspaceDir, relPath);
+    try {
+      return fs.readFileSync(absPath, 'utf-8');
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') {
+        // Missing files are expected (e.g. MEMORY.md before first session)
+        console.warn(`[${SOURCE}] workspace file not found (skipping): ${absPath}`);
+      } else {
+        console.warn(`[${SOURCE}] failed to read workspace file: ${absPath} — ${String(err)}`);
+      }
+      return null;
+    }
+  }
+
+  /**
+   * Wrap a file's content in a labelled section for the system prompt.
+   * Mirrors the format used by OpenClaw's workspace injection.
+   */
+  private wrapFileSection(relPath: string, content: string): string {
+    return `## ${relPath}\n${content.trim()}`;
+  }
+}
