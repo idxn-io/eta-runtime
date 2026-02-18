@@ -1,0 +1,316 @@
+/**
+ * src/providers/anthropic.ts
+ *
+ * Anthropic provider adapter. Wraps @anthropic-ai/sdk behind the unified
+ * LLMProvider interface.
+ *
+ * Anthropic-specific normalizations:
+ * - System prompts are a separate top-level param, not a message
+ * - Tool results are sent as 'user'-role messages with tool_result content blocks
+ * - Tool calls appear in 'assistant' content blocks with type 'tool_use'
+ *
+ * Error handling:
+ * - Rate limits (429) → exponential backoff, up to MAX_RETRIES attempts
+ * - Auth errors (401 / permission_error) → throw immediately, no retry
+ * - Network errors → retry once
+ */
+
+import Anthropic from '@anthropic-ai/sdk';
+import type {
+  LLMProvider,
+  InferenceRequest,
+  InferenceResult,
+  InferenceChunk,
+  Message,
+} from './types.js';
+import type { ToolCall } from '../core/index.js';
+
+const MAX_RETRIES = 3;
+const BASE_DELAY_MS = 1000;
+
+/** Sleep helper for backoff — not exported, internal only */
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Map from Anthropic stop_reason to our canonical stopReason */
+function mapStopReason(reason: string | null | undefined): InferenceResult['stopReason'] {
+  switch (reason) {
+    case 'end_turn':
+      return 'end';
+    case 'tool_use':
+      return 'tool_use';
+    case 'max_tokens':
+      return 'max_tokens';
+    default:
+      return 'end';
+  }
+}
+
+/**
+ * Convert our canonical Message[] into Anthropic's message param format.
+ * Returns { messages, systemPrompt } since Anthropic separates the system role.
+ *
+ * We use ContentBlockParam (send-side types) for building content arrays.
+ * ContentBlock (receive-side) has extra runtime fields like `citations` and `caller`
+ * that are populated by the API — they are not required when constructing inputs.
+ */
+function toAnthropicMessages(
+  messages: Message[],
+  systemPromptOverride?: string,
+): {
+  messages: Anthropic.Messages.MessageParam[];
+  system: string | undefined;
+} {
+  let system: string | undefined = systemPromptOverride;
+
+  const converted: Anthropic.Messages.MessageParam[] = [];
+
+  for (const msg of messages) {
+    switch (msg.role) {
+      case 'system':
+        // Last system message wins — Anthropic takes a single system string
+        system = msg.content;
+        break;
+
+      case 'user':
+        converted.push({ role: 'user', content: msg.content });
+        break;
+
+      case 'assistant': {
+        // Use ContentBlockParam (send-side types) — not ContentBlock (receive-side)
+        const blocks: Anthropic.Messages.ContentBlockParam[] = [];
+        if (msg.content) {
+          blocks.push({ type: 'text', text: msg.content });
+        }
+        if (msg.toolCalls) {
+          for (const tc of msg.toolCalls) {
+            blocks.push({
+              type: 'tool_use',
+              id: tc.id,
+              name: tc.name,
+              input: tc.arguments,
+            });
+          }
+        }
+        converted.push({
+          role: 'assistant',
+          // Use plain string if no tool calls — Anthropic accepts both forms
+          content: blocks.length === 1 && blocks[0].type === 'text' ? msg.content : blocks,
+        });
+        break;
+      }
+
+      case 'tool': {
+        // Tool results are sent back as a user-role message with tool_result blocks
+        const resultBlocks: Anthropic.Messages.ToolResultBlockParam[] = [];
+        if (msg.toolResults) {
+          for (const tr of msg.toolResults) {
+            resultBlocks.push({
+              type: 'tool_result',
+              tool_use_id: tr.toolCallId,
+              content: tr.content,
+              is_error: tr.isError ?? false,
+            });
+          }
+        }
+        if (resultBlocks.length > 0) {
+          converted.push({ role: 'user', content: resultBlocks });
+        }
+        break;
+      }
+    }
+  }
+
+  return { messages: converted, system };
+}
+
+/** Extract ToolCall[] from an Anthropic response's content blocks */
+function extractToolCalls(
+  content: Anthropic.Messages.ContentBlock[],
+): ToolCall[] | undefined {
+  // Type predicate narrows the wide ContentBlock union to ToolUseBlock specifically
+  const calls = content
+    .filter((b): b is Anthropic.Messages.ToolUseBlock => b.type === 'tool_use')
+    .map((b) => ({
+      id: b.id,
+      name: b.name,
+      arguments: b.input as Record<string, unknown>,
+    }));
+  return calls.length > 0 ? calls : undefined;
+}
+
+/** Extract text content from Anthropic response content blocks */
+function extractText(content: Anthropic.Messages.ContentBlock[]): string {
+  // Type predicate narrows the wide ContentBlock union to TextBlock specifically
+  return content
+    .filter((b): b is Anthropic.Messages.TextBlock => b.type === 'text')
+    .map((b) => b.text)
+    .join('');
+}
+
+export class AnthropicProvider implements LLMProvider {
+  readonly id = 'anthropic';
+  private client: Anthropic;
+
+  constructor(apiKey: string) {
+    // maxRetries=0 so we handle retries ourselves with proper logic
+    this.client = new Anthropic({ apiKey, maxRetries: 0 });
+  }
+
+  async sendMessage(request: InferenceRequest): Promise<InferenceResult> {
+    const { messages, system } = toAnthropicMessages(request.messages, request.systemPrompt);
+
+    const tools: Anthropic.Messages.Tool[] | undefined = request.tools?.map((td) => ({
+      name: td.name,
+      description: td.description,
+      input_schema: {
+        type: 'object' as const,
+        ...(td.parameters as Record<string, unknown>),
+      },
+    }));
+
+    let lastError: Error | undefined;
+    for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+      try {
+        const response = await this.client.messages.create({
+          model: request.model,
+          max_tokens: request.maxTokens ?? 4096,
+          temperature: request.temperature,
+          system,
+          messages,
+          tools: tools && tools.length > 0 ? tools : undefined,
+        });
+
+        return {
+          content: extractText(response.content),
+          toolCalls: extractToolCalls(response.content),
+          usage: {
+            inputTokens: response.usage.input_tokens,
+            outputTokens: response.usage.output_tokens,
+          },
+          model: response.model,
+          stopReason: mapStopReason(response.stop_reason),
+        };
+      } catch (err) {
+        lastError = err instanceof Error ? err : new Error(String(err));
+
+        // Auth / permission errors are non-retriable — fail fast
+        if (err instanceof Anthropic.AuthenticationError || err instanceof Anthropic.PermissionDeniedError) {
+          throw lastError;
+        }
+
+        // Rate limit — exponential backoff
+        if (err instanceof Anthropic.RateLimitError) {
+          if (attempt < MAX_RETRIES - 1) {
+            await sleep(BASE_DELAY_MS * Math.pow(2, attempt));
+            continue;
+          }
+          throw lastError;
+        }
+
+        // Network / transient — retry once
+        if (err instanceof Anthropic.APIConnectionError) {
+          if (attempt === 0) {
+            await sleep(BASE_DELAY_MS);
+            continue;
+          }
+          throw lastError;
+        }
+
+        // Any other error — don't retry
+        throw lastError;
+      }
+    }
+
+    // Exhausted retries
+    throw lastError ?? new Error('AnthropicProvider: unknown error after retries');
+  }
+
+  async *streamMessage(request: InferenceRequest): AsyncIterable<InferenceChunk> {
+    const { messages, system } = toAnthropicMessages(request.messages, request.systemPrompt);
+
+    const tools: Anthropic.Messages.Tool[] | undefined = request.tools?.map((td) => ({
+      name: td.name,
+      description: td.description,
+      input_schema: {
+        type: 'object' as const,
+        ...(td.parameters as Record<string, unknown>),
+      },
+    }));
+
+    const stream = await this.client.messages.create({
+      model: request.model,
+      max_tokens: request.maxTokens ?? 4096,
+      temperature: request.temperature,
+      system,
+      messages,
+      tools: tools && tools.length > 0 ? tools : undefined,
+      stream: true,
+    });
+
+    // Accumulate partial tool call inputs during streaming
+    let currentToolCallId: string | undefined;
+    let currentToolCallName: string | undefined;
+    let currentToolCallArgs = '';
+
+    for await (const event of stream) {
+      if (event.type === 'content_block_start') {
+        if (event.content_block.type === 'tool_use') {
+          currentToolCallId = event.content_block.id;
+          currentToolCallName = event.content_block.name;
+          currentToolCallArgs = '';
+        }
+      } else if (event.type === 'content_block_delta') {
+        if (event.delta.type === 'text_delta') {
+          yield { delta: event.delta.text, done: false };
+        } else if (event.delta.type === 'input_json_delta') {
+          currentToolCallArgs += event.delta.partial_json;
+          yield {
+            delta: '',
+            toolCall: {
+              id: currentToolCallId,
+              name: currentToolCallName,
+              arguments: undefined, // not yet parseable
+            },
+            done: false,
+          };
+        }
+      } else if (event.type === 'content_block_stop') {
+        // If we were accumulating a tool call, emit the complete one
+        if (currentToolCallId && currentToolCallName) {
+          let args: Record<string, unknown> = {};
+          try {
+            args = JSON.parse(currentToolCallArgs) as Record<string, unknown>;
+          } catch {
+            // Malformed JSON — leave as empty args
+          }
+          yield {
+            delta: '',
+            toolCall: {
+              id: currentToolCallId,
+              name: currentToolCallName,
+              arguments: args,
+            },
+            done: false,
+          };
+          currentToolCallId = undefined;
+          currentToolCallName = undefined;
+          currentToolCallArgs = '';
+        }
+      }
+    }
+
+    yield { delta: '', done: true };
+  }
+
+  async isAvailable(): Promise<boolean> {
+    try {
+      // Cheap models.list call to verify auth + network
+      await this.client.models.list();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}

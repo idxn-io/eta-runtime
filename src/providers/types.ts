@@ -1,0 +1,142 @@
+/**
+ * src/providers/types.ts
+ *
+ * Provider interface and all shared data types for the model routing layer.
+ *
+ * Design notes:
+ * - LLMProvider is the single abstraction all consumers depend on — never touch SDK types directly
+ * - InferenceRequest / InferenceResult use our canonical types (not provider-native types)
+ * - Streaming is AsyncIterable<InferenceChunk> so consumers use `for await` idioms
+ * - ToolResult lives here (alongside ToolCall from core re-export) since it is
+ *   only meaningful at the provider layer and not needed in the event bus layer
+ */
+
+import type { ToolCall, ToolDefinition } from '../core/index.js';
+
+// Re-export core types that providers and consumers need alongside provider types
+export type { ToolCall, ToolDefinition };
+
+// ─── Tool Result ──────────────────────────────────────────────────────────────
+
+/**
+ * Result of a tool execution, linked back to the originating ToolCall by ID.
+ * Passed in subsequent InferenceRequests so the model can see tool outputs.
+ */
+export interface ToolResult {
+  /** The id from the ToolCall this result answers */
+  toolCallId: string;
+  /** Serialized result content (JSON or plain text) */
+  content: string;
+  /** True when the tool execution itself failed (vs. a successful error response) */
+  isError?: boolean;
+}
+
+// ─── Unified Message Format ───────────────────────────────────────────────────
+
+/**
+ * A single message in a conversation thread sent to a provider.
+ *
+ * Providers normalize to/from this format:
+ * - Anthropic: system role → separate `system` param; tool role → user-side tool_result blocks
+ * - OpenAI-compat: system role → first { role: 'system' } message; tool role → individual tool messages
+ */
+export interface Message {
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  /** Text content of the message */
+  content: string;
+  /**
+   * Tool calls the assistant is requesting.
+   * Present on assistant messages when the model wants to invoke tools.
+   */
+  toolCalls?: ToolCall[];
+  /**
+   * Results from prior tool calls.
+   * Present on 'tool' role messages, one entry per tool call result.
+   */
+  toolResults?: ToolResult[];
+}
+
+// ─── Inference Request / Result ───────────────────────────────────────────────
+
+/** Request payload sent to a provider */
+export interface InferenceRequest {
+  /** Full conversation history including any tool calls/results */
+  messages: Message[];
+  /** Tool definitions the model may call */
+  tools?: ToolDefinition[];
+  /** Resolved model identifier (not an alias) */
+  model: string;
+  maxTokens?: number;
+  temperature?: number;
+  /** System-level prompt — providers normalize placement (separate param vs. first message) */
+  systemPrompt?: string;
+}
+
+/** Complete response from a provider after a full (non-streaming) inference call */
+export interface InferenceResult {
+  /** Text content of the assistant response */
+  content: string;
+  /** Tool calls the model is requesting, if any */
+  toolCalls?: ToolCall[];
+  /** Token usage for cost tracking */
+  usage: { inputTokens: number; outputTokens: number };
+  /** The actual model identifier used (may differ from requested if aliased) */
+  model: string;
+  /** Why the model stopped generating */
+  stopReason: 'end' | 'tool_use' | 'max_tokens';
+}
+
+/** Single streaming chunk emitted from a provider during streaming inference */
+export interface InferenceChunk {
+  /** Incremental text delta for this chunk (empty string on done=true) */
+  delta: string;
+  /** Partial tool call data accumulated during streaming */
+  toolCall?: Partial<ToolCall>;
+  /** True on the final chunk — consumers should stop iterating after this */
+  done: boolean;
+}
+
+// ─── Provider Interface ───────────────────────────────────────────────────────
+
+/**
+ * The unified LLM provider interface. All provider adapters implement this.
+ *
+ * Consumers never import from provider SDKs — they call LLMProvider methods only.
+ * This makes provider swapping, mocking, and multi-provider routing transparent.
+ */
+export interface LLMProvider {
+  /** Stable identifier for this provider, e.g. "anthropic", "openai-compat", "local" */
+  readonly id: string;
+
+  /**
+   * Send a message and await the full response.
+   * Throws on auth errors. Retries on rate limits (with backoff) and transient errors.
+   */
+  sendMessage(request: InferenceRequest): Promise<InferenceResult>;
+
+  /**
+   * Stream a message response. Yields InferenceChunk items incrementally.
+   * The final chunk always has done=true.
+   *
+   * Usage:
+   *   for await (const chunk of provider.streamMessage(request)) {
+   *     if (chunk.done) break;
+   *     process.stdout.write(chunk.delta);
+   *   }
+   */
+  streamMessage(request: InferenceRequest): AsyncIterable<InferenceChunk>;
+
+  /** Health check — returns false if the provider is unreachable or misconfigured */
+  isAvailable(): Promise<boolean>;
+}
+
+// ─── Cost Tracking ────────────────────────────────────────────────────────────
+
+/** A single recorded inference usage entry for cost/audit tracking */
+export interface UsageEntry {
+  timestamp: number;
+  model: string;
+  provider: string;
+  inputTokens: number;
+  outputTokens: number;
+}
