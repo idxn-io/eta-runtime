@@ -32,6 +32,7 @@ import type { ToolRegistry } from '../tools/index.js';
 import { InferenceLoop } from '../tools/index.js';
 import type { AgentConfig } from './types.js';
 import type { ContextBuilder } from './context-builder.js';
+import type { VoiceTranscriber } from '../voice/index.js';
 
 const SOURCE = 'agent-runtime';
 
@@ -48,6 +49,7 @@ export class AgentRuntime {
     private readonly modelRouter: ModelRouter,
     private readonly toolRegistry: ToolRegistry,
     private readonly contextBuilder: ContextBuilder,
+    private readonly voiceTranscriber?: VoiceTranscriber,
   ) {}
 
   // ─── Subscription ───────────────────────────────────────────────────────────
@@ -158,7 +160,7 @@ export class AgentRuntime {
     if (slashResult !== null) return;
 
     // ── 4. Add user message ────────────────────────────────────────────────
-    const userContent = this.buildUserContent(event);
+    const userContent = await this.buildUserContent(event);
     this.sessionManager.addMessage(sessionKey, {
       role: 'user',
       content: userContent,
@@ -322,11 +324,43 @@ export class AgentRuntime {
     return responseText;
   }
 
-  private buildUserContent(event: MessageReceivedEvent): string {
+  /**
+   * Build the user message content from a MessageReceivedEvent.
+   *
+   * For audio media (Telegram voice messages), attempts to transcribe using
+   * the VoiceTranscriber if configured. On transcription success the text
+   * is included in place of the generic placeholder. On failure, falls back
+   * to the placeholder with an error note so the agent is still aware a
+   * voice message was received.
+   *
+   * For image and document media, appends a text placeholder (full vision
+   * pipeline is handled separately — see M13).
+   */
+  private async buildUserContent(event: MessageReceivedEvent): Promise<string> {
     const parts: string[] = [event.content];
 
     if (event.media) {
-      parts.push(`\n[Media attachment: ${event.media.type}, ${event.media.data.length} bytes]`);
+      const { type, data } = event.media;
+
+      // Audio / voice messages — attempt transcription if configured
+      if (type.startsWith('audio/') && this.voiceTranscriber !== undefined) {
+        try {
+          const transcript = await this.voiceTranscriber.transcribe(data);
+          parts.push(`\n[Voice message transcript: "${transcript}"]`);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn(`[${SOURCE}] voice transcription failed: ${msg}`);
+          parts.push(`\n[Voice message: ${data.length} bytes, ${type} — transcription failed]`);
+        }
+      } else if (type.startsWith('audio/')) {
+        // Audio but no transcriber configured
+        // TODO(M14): enable voice transcription via config.voice
+        parts.push(`\n[Voice message: ${data.length} bytes, ${type}]`);
+      } else {
+        // Images, documents — generic placeholder
+        // M13 handles full image vision pipeline; documents remain as text notes
+        parts.push(`\n[Media attachment: ${type}, ${data.length} bytes]`);
+      }
     }
 
     return parts.join('');

@@ -17,6 +17,29 @@ import type { SchedulerConfig } from '../scheduler/index.js';
 
 export type { SchedulerConfig };
 
+// ─── Voice Config ─────────────────────────────────────────────────────────────
+
+/**
+ * Configuration for voice message transcription (M14).
+ *
+ * When enabled, incoming Telegram voice messages are transcribed to text
+ * using the Whisper model via @huggingface/transformers. The model is
+ * downloaded on first use and cached locally.
+ *
+ * Requires ffmpeg to be installed on the host system.
+ */
+export interface VoiceConfig {
+  /** Enable voice transcription. Default: false. */
+  enabled: boolean;
+
+  /**
+   * HuggingFace model ID for automatic speech recognition.
+   * Default: 'Xenova/whisper-tiny.en' — fast, English-only.
+   * For multilingual support: 'Xenova/whisper-base'
+   */
+  model?: string;
+}
+
 // ─── Persona ──────────────────────────────────────────────────────────────────
 
 /**
@@ -150,4 +173,10 @@ export interface AgentConfig {
 
   /** Scheduler configuration (M7). Optional — scheduler is disabled if absent. */
   scheduler?: SchedulerConfig;
+
+  /**
+   * Voice transcription configuration (M14).
+   * Optional — voice transcription is disabled if absent or if enabled=false.
+   */
+  voice?: VoiceConfig;
 }
