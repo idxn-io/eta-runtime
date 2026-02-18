@@ -24,7 +24,8 @@ import type {
   Message,
   SystemPromptTier,
 } from './types.js';
-import type { ToolCall } from '../core/index.js';
+import type { ToolCall, ContentPart } from '../core/index.js';
+import { messageToText } from '../core/index.js';
 
 const MAX_RETRIES = 3;
 const BASE_DELAY_MS = 1000;
@@ -46,6 +47,43 @@ function mapStopReason(reason: string | null | undefined): InferenceResult['stop
     default:
       return 'end';
   }
+}
+
+/**
+ * Build Anthropic user content from a ContentPart[] or plain string.
+ * Returns a plain string for text-only content (backwards compatible),
+ * or an array of Anthropic content blocks for multi-modal content.
+ */
+function buildAnthropicUserContent(
+  content: string | ContentPart[],
+): string | Anthropic.Messages.ContentBlockParam[] {
+  if (typeof content === 'string') return content;
+
+  const blocks: Anthropic.Messages.ContentBlockParam[] = content.map((part) => {
+    if (part.type === 'text') {
+      return { type: 'text', text: part.text ?? '' } satisfies Anthropic.Messages.TextBlockParam;
+    }
+    // Image part — Anthropic base64 image block
+    return {
+      type: 'image',
+      source: {
+        type: 'base64',
+        media_type: (part.mimeType ?? 'image/jpeg') as
+          | 'image/jpeg'
+          | 'image/png'
+          | 'image/gif'
+          | 'image/webp',
+        data: part.imageBase64 ?? '',
+      },
+    } satisfies Anthropic.Messages.ImageBlockParam;
+  });
+
+  // If only one text block, return as plain string for cleaner API payloads
+  if (blocks.length === 1 && blocks[0].type === 'text') {
+    return (blocks[0] as Anthropic.Messages.TextBlockParam).text;
+  }
+
+  return blocks;
 }
 
 /**
@@ -72,18 +110,24 @@ function toAnthropicMessages(
       case 'system':
         // Last system message wins — Anthropic takes a single system string
         // (Only used as fallback when tiered system prompt is not provided)
-        system = msg.content;
+        // System messages are always plain text — use messageToText() to extract
+        system = messageToText(msg.content);
         break;
 
-      case 'user':
-        converted.push({ role: 'user', content: msg.content });
+      case 'user': {
+        // Build content blocks from ContentPart[] or plain string
+        const userContent = buildAnthropicUserContent(msg.content);
+        converted.push({ role: 'user', content: userContent });
         break;
+      }
 
       case 'assistant': {
         // Use ContentBlockParam (send-side types) — not ContentBlock (receive-side)
         const blocks: Anthropic.Messages.ContentBlockParam[] = [];
-        if (msg.content) {
-          blocks.push({ type: 'text', text: msg.content });
+        // Assistant content is always text (models can't output images)
+        const assistantText = messageToText(msg.content);
+        if (assistantText) {
+          blocks.push({ type: 'text', text: assistantText });
         }
         if (msg.toolCalls) {
           for (const tc of msg.toolCalls) {
@@ -98,7 +142,7 @@ function toAnthropicMessages(
         converted.push({
           role: 'assistant',
           // Use plain string if no tool calls — Anthropic accepts both forms
-          content: blocks.length === 1 && blocks[0].type === 'text' ? msg.content : blocks,
+          content: blocks.length === 1 && blocks[0].type === 'text' ? assistantText : blocks,
         });
         break;
       }

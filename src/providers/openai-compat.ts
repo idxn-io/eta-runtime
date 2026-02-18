@@ -30,7 +30,8 @@ import type {
   InferenceChunk,
   Message,
 } from './types.js';
-import type { ToolCall } from '../core/index.js';
+import type { ToolCall, ContentPart } from '../core/index.js';
+import { messageToText } from '../core/index.js';
 
 const MAX_RETRIES = 3;
 const BASE_DELAY_MS = 1000;
@@ -51,6 +52,40 @@ function mapFinishReason(reason: string | null | undefined): InferenceResult['st
     default:
       return 'end';
   }
+}
+
+/**
+ * Build OpenAI user content from a ContentPart[] or plain string.
+ * Returns a plain string for text-only content (backwards compatible),
+ * or an array of OpenAI content parts for multi-modal content.
+ */
+function buildOpenAIUserContent(
+  content: string | ContentPart[],
+): string | OpenAI.Chat.ChatCompletionContentPart[] {
+  if (typeof content === 'string') return content;
+
+  const parts: OpenAI.Chat.ChatCompletionContentPart[] = content.map((part) => {
+    if (part.type === 'text') {
+      return {
+        type: 'text',
+        text: part.text ?? '',
+      } satisfies OpenAI.Chat.ChatCompletionContentPartText;
+    }
+    // Image part — OpenAI image_url with data URI
+    const mimeType = part.mimeType ?? 'image/jpeg';
+    const dataUri = `data:${mimeType};base64,${part.imageBase64 ?? ''}`;
+    return {
+      type: 'image_url',
+      image_url: { url: dataUri },
+    } satisfies OpenAI.Chat.ChatCompletionContentPartImage;
+  });
+
+  // If only one text part, return as plain string for cleaner API payloads
+  if (parts.length === 1 && parts[0].type === 'text') {
+    return (parts[0] as OpenAI.Chat.ChatCompletionContentPartText).text;
+  }
+
+  return parts;
 }
 
 /**
@@ -76,15 +111,18 @@ function toOpenAIMessages(
     switch (msg.role) {
       case 'system':
         // If no override was set, inject the inline system message
+        // System messages are always plain text — use messageToText()
         if (!systemPromptOverride) {
-          result.push({ role: 'system', content: msg.content });
+          result.push({ role: 'system', content: messageToText(msg.content) });
         }
         // If override was set, skip inline system messages
         break;
 
-      case 'user':
-        result.push({ role: 'user', content: msg.content });
+      case 'user': {
+        const userContent = buildOpenAIUserContent(msg.content);
+        result.push({ role: 'user', content: userContent });
         break;
+      }
 
       case 'assistant': {
         const toolCalls: OpenAI.Chat.ChatCompletionMessageToolCall[] | undefined =
@@ -98,9 +136,11 @@ function toOpenAIMessages(
             },
           }));
 
+        // Assistant content is always text (models can't output images)
+        const assistantText = messageToText(msg.content);
         result.push({
           role: 'assistant',
-          content: msg.content || null,
+          content: assistantText || null,
           tool_calls: toolCalls,
         });
         break;

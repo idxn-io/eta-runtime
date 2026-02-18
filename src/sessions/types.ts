@@ -15,6 +15,9 @@
  * - significance is reserved for M12 — stored as undefined until then.
  */
 
+import type { ContentPart } from '../core/event-types.js';
+export type { ContentPart };
+
 // ─── Tool Shapes (session-scoped) ─────────────────────────────────────────────
 
 /** A tool call recorded in session history */
@@ -49,7 +52,8 @@ export interface SessionMessage {
   /** UUID assigned at insertion time */
   id: string;
   role: 'system' | 'user' | 'assistant' | 'tool';
-  content: string;
+  /** Text or multi-modal content. Use messageToText() from core when a string is required. */
+  content: string | ContentPart[];
   /** Present on assistant messages when the model requested tool invocations */
   toolCalls?: SessionToolCall[];
   /** Present on tool messages returning results to the model */

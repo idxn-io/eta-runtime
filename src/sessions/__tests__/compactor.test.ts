@@ -9,7 +9,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { EventBus } from '../../core/index.js';
+import { EventBus, messageToText } from '../../core/index.js';
 import { Compactor } from '../compactor.js';
 import { SessionCompactedEvent } from '../session-events.js';
 import type { Session, SessionMessage, SessionConfig } from '../types.js';
@@ -130,11 +130,11 @@ describe('Compactor — basic compaction', () => {
 
     // Find the summary message
     const summaryMsg = session.messages.find(m =>
-      m.content.includes('Conversation summary'),
+      messageToText(m.content).includes('Conversation summary'),
     );
     expect(summaryMsg).toBeDefined();
     expect(summaryMsg!.role).toBe('system');
-    expect(summaryMsg!.content).toContain('The parties discussed topics A, B, C.');
+    expect(messageToText(summaryMsg!.content)).toContain('The parties discussed topics A, B, C.');
   });
 
   it('preserves the system prompt as the first message', async () => {
@@ -163,7 +163,7 @@ describe('Compactor — basic compaction', () => {
     await compactor.compact(session, router);
 
     // The last preserved messages should be from the end of the original list
-    const preserved = session.messages.filter(m => !m.content.includes('summary'));
+    const preserved = session.messages.filter(m => !messageToText(m.content).includes('summary'));
     const lastPreservedContent = preserved[preserved.length - 1].content;
     expect(lastPreservedContent).toBe('Msg 5'); // original last message
   });
@@ -277,7 +277,7 @@ describe('Compactor — error resilience', () => {
 
     // Fallback summary inserted
     const summaryMsg = session.messages.find(m =>
-      m.content.includes('summary generation failed'),
+      messageToText(m.content).includes('summary generation failed'),
     );
     expect(summaryMsg).toBeDefined();
 

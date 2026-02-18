@@ -32,8 +32,12 @@ export {
 
 export type {
   MediaAttachment,
+  ContentPart,
+  MessageContent,
   ConversationMessage,
   ToolDefinition,
   ToolCall,
   ErrorSeverity,
 } from './event-types.js';
+
+export { messageToText } from './event-types.js';

@@ -11,10 +11,10 @@
  *   only meaningful at the provider layer and not needed in the event bus layer
  */
 
-import type { ToolCall, ToolDefinition } from '../core/index.js';
+import type { ToolCall, ToolDefinition, ContentPart } from '../core/index.js';
 
 // Re-export core types that providers and consumers need alongside provider types
-export type { ToolCall, ToolDefinition };
+export type { ToolCall, ToolDefinition, ContentPart };
 
 // ─── Tool Result ──────────────────────────────────────────────────────────────
 
@@ -42,8 +42,8 @@ export interface ToolResult {
  */
 export interface Message {
   role: 'system' | 'user' | 'assistant' | 'tool';
-  /** Text content of the message */
-  content: string;
+  /** Text or multi-modal content. Use messageToText() from core when a string is required. */
+  content: string | ContentPart[];
   /**
    * Tool calls the assistant is requesting.
    * Present on assistant messages when the model wants to invoke tools.

@@ -40,6 +40,8 @@ const SOURCE = 'model-router-system';
 function toProviderMessages(messages: ConversationMessage[]): Message[] {
   return messages.map((m) => ({
     role: m.role,
+    // content may be string or ContentPart[] — both Message and ConversationMessage
+    // now share the same MessageContent type, so this is a safe pass-through
     content: m.content,
     // toolCallId / name fields from ConversationMessage are not used at the
     // provider layer (they're bus-layer metadata) — tool structure is in
