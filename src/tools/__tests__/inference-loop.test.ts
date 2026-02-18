@@ -1,0 +1,380 @@
+/**
+ * src/tools/__tests__/inference-loop.test.ts
+ *
+ * Tests for InferenceLoop using mocked ModelRouter and SessionManager.
+ *
+ * Test scenarios:
+ * - Simple response (no tool calls) → returns content
+ * - Single tool call → execute → resubmit → final response
+ * - Multiple tool calls in one response → all executed before resubmit
+ * - Max iterations prevents infinite loop
+ * - ToolCallEvent / ToolResultEvent emitted correctly
+ */
+
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { InferenceLoop } from '../inference-loop.js';
+import { ToolRegistry } from '../registry.js';
+import { EventBus, ToolCallEvent, ToolResultEvent } from '../../core/index.js';
+import type { ToolContext, ToolDefinition } from '../types.js';
+import type { SessionManager } from '../../sessions/index.js';
+import type { ModelRouter } from '../../providers/index.js';
+import type { InferenceResult } from '../../providers/index.js';
+import type { SessionMessage } from '../../sessions/index.js';
+
+// ─── Mock Factories ───────────────────────────────────────────────────────────
+
+type MockSessionManager = {
+  getHistory: ReturnType<typeof vi.fn>;
+  addMessage: ReturnType<typeof vi.fn>;
+};
+
+function makeMockSessionManager(
+  history: SessionMessage[] = [],
+): MockSessionManager {
+  const manager: MockSessionManager = {
+    getHistory: vi.fn(() => [...history]),
+    addMessage: vi.fn((key: string, msg: Partial<SessionMessage>) => {
+      const full: SessionMessage = {
+        id: crypto.randomUUID(),
+        timestamp: Date.now(),
+        tokenEstimate: 10,
+        role: 'user',
+        content: '',
+        ...msg,
+      };
+      history.push(full);
+      return full;
+    }),
+  };
+  return manager;
+}
+
+type MockModelRouter = {
+  route: ReturnType<typeof vi.fn>;
+};
+
+function makeInferenceResult(overrides?: Partial<InferenceResult>): InferenceResult {
+  return {
+    content: 'Hello world',
+    toolCalls: undefined,
+    usage: { inputTokens: 10, outputTokens: 5 },
+    model: 'test-model',
+    stopReason: 'end',
+    ...overrides,
+  };
+}
+
+function makeMockRouter(responses: InferenceResult[]): MockModelRouter {
+  let call = 0;
+  return {
+    route: vi.fn(() => {
+      const resp = responses[call] ?? responses[responses.length - 1]!;
+      call++;
+      return Promise.resolve(resp);
+    }),
+  };
+}
+
+function makeSimpleToolDef(
+  name: string,
+  returnData: unknown = { done: true },
+): ToolDefinition {
+  return {
+    name,
+    description: `Mock tool: ${name}`,
+    parameters: { type: 'object', required: [] },
+    handler: vi.fn(async () => ({ status: 'success' as const, data: returnData })),
+  };
+}
+
+function makeContext(bus: EventBus): ToolContext {
+  return {
+    sessionKey: 'test-session',
+    workspaceDir: '/tmp',
+    bus,
+  };
+}
+
+// ─── Tests ────────────────────────────────────────────────────────────────────
+
+describe('InferenceLoop', () => {
+  let loop: InferenceLoop;
+  let bus: EventBus;
+
+  beforeEach(() => {
+    loop = new InferenceLoop();
+    bus = new EventBus();
+  });
+
+  // ── No tool calls ──────────────────────────────────────────────────────────
+
+  it('returns final content when model makes no tool calls', async () => {
+    const sessionManager = makeMockSessionManager();
+    const router = makeMockRouter([makeInferenceResult({ content: 'Done!', toolCalls: undefined })]);
+    const registry = new ToolRegistry();
+    const ctx = makeContext(bus);
+
+    const result = await loop.run(
+      'test-session',
+      'test-model',
+      sessionManager as unknown as SessionManager,
+      router as unknown as ModelRouter,
+      registry,
+      ctx,
+    );
+
+    expect(result).toBe('Done!');
+    expect(router.route).toHaveBeenCalledTimes(1);
+  });
+
+  it('passes messages and tool schemas to the model', async () => {
+    const history: SessionMessage[] = [
+      {
+        id: '1',
+        role: 'user',
+        content: 'Hello',
+        timestamp: 0,
+        tokenEstimate: 5,
+      },
+    ];
+    const sessionManager = makeMockSessionManager(history);
+    const router = makeMockRouter([makeInferenceResult()]);
+    const registry = new ToolRegistry();
+    registry.register(makeSimpleToolDef('mytool'));
+    const ctx = makeContext(bus);
+
+    await loop.run(
+      'test-session',
+      'test-model',
+      sessionManager as unknown as SessionManager,
+      router as unknown as ModelRouter,
+      registry,
+      ctx,
+    );
+
+    const callArgs = router.route.mock.calls[0]![0];
+    expect(callArgs.messages).toHaveLength(1);
+    expect(callArgs.messages[0].role).toBe('user');
+    expect(callArgs.tools).toHaveLength(1);
+    expect(callArgs.tools[0].name).toBe('mytool');
+  });
+
+  // ── Single tool call ───────────────────────────────────────────────────────
+
+  it('executes a single tool call and resubmits', async () => {
+    const toolDef = makeSimpleToolDef('get_time', { time: '12:00' });
+    const registry = new ToolRegistry();
+    registry.register(toolDef);
+
+    const sessionManager = makeMockSessionManager();
+    const router = makeMockRouter([
+      // First: model calls a tool
+      makeInferenceResult({
+        content: '',
+        stopReason: 'tool_use',
+        toolCalls: [{ id: 'tc-1', name: 'get_time', arguments: {} }],
+      }),
+      // Second: model gives final answer after seeing tool result
+      makeInferenceResult({ content: 'The time is 12:00', toolCalls: undefined }),
+    ]);
+    const ctx = makeContext(bus);
+
+    const result = await loop.run(
+      'test-session',
+      'test-model',
+      sessionManager as unknown as SessionManager,
+      router as unknown as ModelRouter,
+      registry,
+      ctx,
+    );
+
+    expect(result).toBe('The time is 12:00');
+    expect(router.route).toHaveBeenCalledTimes(2);
+    expect(toolDef.handler).toHaveBeenCalledTimes(1);
+  });
+
+  // ── Multiple tool calls ────────────────────────────────────────────────────
+
+  it('executes all tool calls from a single response before resubmitting', async () => {
+    const toolA = makeSimpleToolDef('tool_a', { a: 1 });
+    const toolB = makeSimpleToolDef('tool_b', { b: 2 });
+    const registry = new ToolRegistry();
+    registry.register(toolA);
+    registry.register(toolB);
+
+    const sessionManager = makeMockSessionManager();
+    const router = makeMockRouter([
+      makeInferenceResult({
+        content: '',
+        stopReason: 'tool_use',
+        toolCalls: [
+          { id: 'tc-a', name: 'tool_a', arguments: {} },
+          { id: 'tc-b', name: 'tool_b', arguments: {} },
+        ],
+      }),
+      makeInferenceResult({ content: 'Got both results', toolCalls: undefined }),
+    ]);
+    const ctx = makeContext(bus);
+
+    const result = await loop.run(
+      'test-session',
+      'test-model',
+      sessionManager as unknown as SessionManager,
+      router as unknown as ModelRouter,
+      registry,
+      ctx,
+    );
+
+    expect(result).toBe('Got both results');
+    expect(router.route).toHaveBeenCalledTimes(2);
+    expect(toolA.handler).toHaveBeenCalledTimes(1);
+    expect(toolB.handler).toHaveBeenCalledTimes(1);
+  });
+
+  // ── Max iterations ─────────────────────────────────────────────────────────
+
+  it('stops after max iterations and returns last assistant content', async () => {
+    const toolDef = makeSimpleToolDef('infinite', { status: 'ok' });
+    const registry = new ToolRegistry();
+    registry.register(toolDef);
+
+    // Always returns a tool call — never terminates naturally
+    const alwaysCallsTool = makeInferenceResult({
+      content: 'thinking...',
+      stopReason: 'tool_use',
+      toolCalls: [{ id: 'tc-x', name: 'infinite', arguments: {} }],
+    });
+
+    const sessionManager = makeMockSessionManager();
+    const router = makeMockRouter([alwaysCallsTool]);
+    const ctx = makeContext(bus);
+
+    // Suppress warning log
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const result = await loop.run(
+      'test-session',
+      'test-model',
+      sessionManager as unknown as SessionManager,
+      router as unknown as ModelRouter,
+      registry,
+      ctx,
+      3, // low max for test speed
+    );
+
+    expect(router.route).toHaveBeenCalledTimes(3);
+    // Should return the last assistant content
+    expect(typeof result).toBe('string');
+  });
+
+  // ── Events emitted ────────────────────────────────────────────────────────
+
+  it('emits ToolCallEvent and ToolResultEvent for each tool call', async () => {
+    const toolDef = makeSimpleToolDef('ping', { pong: true });
+    const registry = new ToolRegistry();
+    registry.register(toolDef);
+
+    const sessionManager = makeMockSessionManager();
+    const router = makeMockRouter([
+      makeInferenceResult({
+        content: '',
+        stopReason: 'tool_use',
+        toolCalls: [{ id: 'tc-ping', name: 'ping', arguments: { x: 1 } }],
+      }),
+      makeInferenceResult({ content: 'pong received' }),
+    ]);
+
+    const callEvents: ToolCallEvent[] = [];
+    const resultEvents: ToolResultEvent[] = [];
+
+    bus.subscribe(ToolCallEvent, (e) => { callEvents.push(e); });
+    bus.subscribe(ToolResultEvent, (e) => { resultEvents.push(e); });
+
+    const ctx = makeContext(bus);
+
+    await loop.run(
+      'test-session',
+      'test-model',
+      sessionManager as unknown as SessionManager,
+      router as unknown as ModelRouter,
+      registry,
+      ctx,
+    );
+
+    expect(callEvents).toHaveLength(1);
+    expect(callEvents[0]!.tool).toBe('ping');
+    expect(callEvents[0]!.params).toEqual({ x: 1 });
+
+    expect(resultEvents).toHaveLength(1);
+    expect(resultEvents[0]!.tool).toBe('ping');
+    expect(resultEvents[0]!.error).toBeUndefined();
+  });
+
+  it('emits ToolResultEvent with error field when tool fails', async () => {
+    const registry = new ToolRegistry();
+    registry.register({
+      name: 'bad_tool',
+      description: 'fails',
+      parameters: { type: 'object', required: [] },
+      handler: async () => ({ status: 'error' as const, error: 'something broke' }),
+    });
+
+    const sessionManager = makeMockSessionManager();
+    const router = makeMockRouter([
+      makeInferenceResult({
+        content: '',
+        stopReason: 'tool_use',
+        toolCalls: [{ id: 'tc-bad', name: 'bad_tool', arguments: {} }],
+      }),
+      makeInferenceResult({ content: 'handled error' }),
+    ]);
+
+    const resultEvents: ToolResultEvent[] = [];
+    bus.subscribe(ToolResultEvent, (e) => { resultEvents.push(e); });
+
+    const ctx = makeContext(bus);
+    await loop.run(
+      'test-session',
+      'test-model',
+      sessionManager as unknown as SessionManager,
+      router as unknown as ModelRouter,
+      registry,
+      ctx,
+    );
+
+    expect(resultEvents[0]!.error).toBe('something broke');
+  });
+
+  // ── Session history used on re-submission ──────────────────────────────────
+
+  it('re-reads session history on each iteration (includes tool results)', async () => {
+    const toolDef = makeSimpleToolDef('check', { value: 'checked' });
+    const registry = new ToolRegistry();
+    registry.register(toolDef);
+
+    const sessionManager = makeMockSessionManager();
+    const router = makeMockRouter([
+      makeInferenceResult({
+        content: 'calling tool',
+        stopReason: 'tool_use',
+        toolCalls: [{ id: 'tc-c', name: 'check', arguments: {} }],
+      }),
+      makeInferenceResult({ content: 'final' }),
+    ]);
+    const ctx = makeContext(bus);
+
+    await loop.run(
+      'test-session',
+      'test-model',
+      sessionManager as unknown as SessionManager,
+      router as unknown as ModelRouter,
+      registry,
+      ctx,
+    );
+
+    // getHistory called once per iteration (2 iterations)
+    expect(sessionManager.getHistory).toHaveBeenCalledTimes(2);
+    // addMessage called: once for assistant + once for tool result per iteration
+    expect(sessionManager.addMessage).toHaveBeenCalledTimes(3);
+  });
+});
