@@ -353,8 +353,14 @@ function handleServerMessage(msg) {
       break;
 
     case 'message':
-      finaliseStream();
-      appendMessage('agent', msg.content);
+      if (streamingEl) {
+        // Stream was active — finalise it with the authoritative content
+        streamingContent = msg.content;
+        finaliseStream();
+      } else {
+        // No stream was active (non-streaming response) — add new bubble
+        appendMessage('agent', msg.content);
+      }
       break;
 
     case 'error':

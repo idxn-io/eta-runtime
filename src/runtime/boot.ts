@@ -50,6 +50,7 @@ import { ContextBuilder } from './context-builder.js';
 import type { AgentConfig, ChannelConfig } from './types.js';
 import { JobStore, Scheduler, createCronTools } from '../scheduler/index.js';
 import type { CronJobDefinition, SchedulerConfig } from '../scheduler/index.js';
+import { ModuleLoader, createModuleTools } from '../modules/index.js';
 
 // ─── Boot Result ──────────────────────────────────────────────────────────────
 
@@ -58,6 +59,7 @@ export interface BootResult {
   runtime: AgentRuntime;
   channels: ChannelPlugin[];
   scheduler: Scheduler | null;
+  moduleLoader: ModuleLoader;
   shutdown: () => Promise<void>;
 }
 
@@ -144,6 +146,35 @@ export async function boot(configPath: string): Promise<BootResult> {
   registerCoreTools(toolRegistry);
   console.log(`[boot] registered ${toolRegistry.list().length} core tools`);
 
+  // ── 6b. Module loader + module tools ──────────────────────────────────────
+  const modulesDir = path.join(sessionsDir, 'modules');
+  const moduleJournalPath = path.join(sessionsDir, '.module-load-journal');
+  const moduleManifestPath = path.join(modulesDir, 'manifest.json');
+  fs.mkdirSync(modulesDir, { recursive: true });
+
+  const moduleLoader = new ModuleLoader(
+    modulesDir,
+    bus,
+    toolRegistry,
+    sessionManager,
+    moduleJournalPath,
+    moduleManifestPath,
+  );
+
+  // Register module management tools so the agent can write/load/unload modules
+  const moduleTools = createModuleTools(moduleLoader, modulesDir, moduleManifestPath);
+  for (const tool of moduleTools) {
+    toolRegistry.register(tool);
+  }
+  console.log(`[boot] registered ${moduleTools.length} module tools`);
+
+  // Restore previously-active modules from manifest (best-effort — failures quarantine, never crash boot)
+  await moduleLoader.loadFromManifest();
+  const loadedModules = moduleLoader.list();
+  if (loadedModules.length > 0) {
+    console.log(`[boot] restored ${loadedModules.length} module(s) from manifest`);
+  }
+
   // ── 7. Context builder ────────────────────────────────────────────────────
   const workspaceDir = path.resolve(config.workspaceDir);
   fs.mkdirSync(workspaceDir, { recursive: true });
@@ -227,6 +258,7 @@ export async function boot(configPath: string): Promise<BootResult> {
   console.log(`[boot] agent '${config.id}' ready — channels: ${channelIds}`);
   console.log(`[boot] workspace: ${workspaceDir}`);
   console.log(`[boot] sessions: ${sessionsDir}`);
+  console.log(`[boot] modules: ${modulesDir} (${moduleLoader.list().length} loaded)`);
 
   // ── Shutdown ──────────────────────────────────────────────────────────────
   const shutdown = async (): Promise<void> => {
@@ -246,6 +278,15 @@ export async function boot(configPath: string): Promise<BootResult> {
         console.error(`[boot] error stopping channel '${channel.id}':`, err);
       }
     }
+
+    // Dispose all loaded modules (calls dispose() on each, unsubscribes tracked handlers)
+    try {
+      await moduleLoader.disposeAll();
+      console.log('[boot] module loader disposed');
+    } catch (err) {
+      console.error('[boot] error disposing module loader:', err);
+    }
+
     clearInterval(healthTimer);
     clearInterval(wdHeartbeatTimer);
     console.log('[boot] shutdown complete');
@@ -269,7 +310,7 @@ export async function boot(configPath: string): Promise<BootResult> {
   }, 60_000);
   wdHeartbeatTimer.unref();
 
-  return { bus, runtime, channels, scheduler, shutdown };
+  return { bus, runtime, channels, scheduler, moduleLoader, shutdown };
 }
 
 // ─── Heartbeat ────────────────────────────────────────────────────────────────
