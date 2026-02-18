@@ -57,6 +57,10 @@ export class InferenceLoop {
    *                       InferenceChunkEvent for each text delta. Subsequent
    *                       iterations (after tool calls) always use route() to
    *                       keep tool-result handling simple.
+   * @param isCancelled    Optional cancellation callback. Checked at the start of
+   *                       each iteration. When it returns true the loop exits early
+   *                       and returns an empty string. Used by SubAgentManager to
+   *                       honour kill() requests between tool calls.
    * @returns              Final text content from the model
    */
   async run(
@@ -68,10 +72,16 @@ export class InferenceLoop {
     context: ToolContext,
     maxIterations: number = DEFAULT_MAX_ITERATIONS,
     streaming: boolean = false,
+    isCancelled?: () => boolean,
   ): Promise<string> {
     const bus = context.bus;
 
     for (let iteration = 0; iteration < maxIterations; iteration++) {
+      // ── 0. Cancellation check (between tool-call iterations) ───────────────
+      if (isCancelled?.()) {
+        return '';
+      }
+
       // ── 1. Build messages from current session history ────────────────────
 
       const history = sessionManager.getHistory(sessionKey);
