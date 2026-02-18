@@ -165,7 +165,7 @@ export class AgentRuntime {
       await this.sessionManager.compact(sessionKey, this.modelRouter);
     }
 
-    // ── 5. Run inference loop ──────────────────────────────────────────────
+    // ── 5. Run inference loop (streaming enabled for progressive display) ──
     const loop = new InferenceLoop();
     const response = await loop.run(
       sessionKey,
@@ -179,6 +179,7 @@ export class AgentRuntime {
         bus: this.bus,
       },
       this.config.maxToolIterations,
+      true, // streaming=true: emit InferenceChunkEvent so channel plugins can stream
     );
 
     // ── 6. Emit response ───────────────────────────────────────────────────

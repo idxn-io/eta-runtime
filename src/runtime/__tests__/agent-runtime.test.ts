@@ -28,6 +28,7 @@ import {
   MessageReceivedEvent,
   MessageSendEvent,
   ErrorEvent,
+  InferenceChunkEvent,
 } from '../../core/event-types.js';
 import { AgentRuntime } from '../agent-runtime.js';
 import type { AgentConfig } from '../types.js';
@@ -75,9 +76,24 @@ function makeSessionManager(sessionsDir: string, contextWindow = 8000): SessionM
   });
 }
 
-/** Create a mock ModelRouter whose route() returns a fixed response */
+/**
+ * Create a mock ModelRouter whose routeStream() yields the response as chunks
+ * and route() also returns the same response for tool-call iterations.
+ *
+ * AgentRuntime passes streaming=true to InferenceLoop, so iteration 0 always
+ * calls routeStream(). Subsequent tool-call iterations call route(). Both are
+ * mocked here.
+ */
 function makeMockRouter(response = 'hello from model'): ModelRouter {
   const router = new ModelRouter();
+
+  // routeStream: yield the full response as a single text chunk + done sentinel
+  vi.spyOn(router, 'routeStream').mockImplementation(async function* () {
+    yield { delta: response, done: false };
+    yield { delta: '', done: true };
+  });
+
+  // route: for tool-call resubmission iterations (streaming=false path)
   vi.spyOn(router, 'route').mockResolvedValue({
     content: response,
     model: 'test-model',
@@ -85,6 +101,7 @@ function makeMockRouter(response = 'hello from model'): ModelRouter {
     stopReason: 'end',
     usage: { inputTokens: 10, outputTokens: 5 },
   });
+
   return router;
 }
 
@@ -250,7 +267,11 @@ describe('AgentRuntime.handleMessage', () => {
     const config = makeConfig(workspaceDir);
     const sm = makeSessionManager(workspaceDir);
     const router = makeMockRouter();
-    vi.spyOn(router, 'route').mockRejectedValue(new Error('provider exploded'));
+    // routeStream is called on iteration 0 — make it throw
+    vi.spyOn(router, 'routeStream').mockImplementation(async function* () {
+      throw new Error('provider exploded');
+      yield { delta: '', done: true }; // unreachable — satisfies generator type
+    });
     const registry = new ToolRegistry();
     const cb = makeMockContextBuilder();
 
@@ -271,19 +292,14 @@ describe('AgentRuntime.handleMessage', () => {
     const config = makeConfig(workspaceDir);
     const sm = makeSessionManager(workspaceDir);
 
-    // router.route resolves after a brief delay so we can interleave
+    // routeStream resolves after a brief delay so we can interleave
     let routeCallCount = 0;
     const router = makeMockRouter();
-    vi.spyOn(router, 'route').mockImplementation(async () => {
+    vi.spyOn(router, 'routeStream').mockImplementation(async function* () {
       routeCallCount++;
       await new Promise((r) => setTimeout(r, 20));
-      return {
-        content: 'delayed response',
-        model: 'test-model',
-        toolCalls: undefined,
-        stopReason: 'end' as const,
-        usage: { inputTokens: 5, outputTokens: 5 },
-      };
+      yield { delta: 'delayed response', done: false };
+      yield { delta: '', done: true };
     });
 
     const registry = new ToolRegistry();
@@ -300,6 +316,121 @@ describe('AgentRuntime.handleMessage', () => {
 
     // Only one inference should have run
     expect(routeCallCount).toBe(1);
+  });
+});
+
+// ─── Streaming ────────────────────────────────────────────────────────────────
+
+describe('AgentRuntime streaming', () => {
+  let workspaceDir: string;
+
+  beforeEach(() => {
+    workspaceDir = makeTmpDir();
+  });
+
+  it('emits InferenceChunkEvent for each streamed text delta', async () => {
+    const bus = new EventBus();
+    const config = makeConfig(workspaceDir);
+    const sm = makeSessionManager(workspaceDir);
+    const router = makeMockRouter();
+
+    // Override routeStream to yield multiple distinct deltas
+    vi.spyOn(router, 'routeStream').mockImplementation(async function* () {
+      yield { delta: 'Hello', done: false };
+      yield { delta: ', world', done: false };
+      yield { delta: '!', done: false };
+      yield { delta: '', done: true };
+    });
+
+    const registry = new ToolRegistry();
+    const cb = makeMockContextBuilder();
+
+    const chunkEvents: InferenceChunkEvent[] = [];
+    bus.subscribe(InferenceChunkEvent, (e) => { chunkEvents.push(e); });
+
+    const runtime = new AgentRuntime(config, bus, sm, router, registry, cb);
+    await runtime.handleMessage(makeIncomingEvent('telegram', '99'));
+
+    // Three text deltas should have produced three chunk events
+    expect(chunkEvents).toHaveLength(3);
+    expect(chunkEvents[0]?.delta).toBe('Hello');
+    expect(chunkEvents[1]?.delta).toBe(', world');
+    expect(chunkEvents[2]?.delta).toBe('!');
+  });
+
+  it('final MessageSendEvent content matches accumulated stream', async () => {
+    const bus = new EventBus();
+    const config = makeConfig(workspaceDir);
+    const sm = makeSessionManager(workspaceDir);
+    const router = makeMockRouter();
+
+    vi.spyOn(router, 'routeStream').mockImplementation(async function* () {
+      yield { delta: 'Part1', done: false };
+      yield { delta: 'Part2', done: false };
+      yield { delta: '', done: true };
+    });
+
+    const registry = new ToolRegistry();
+    const cb = makeMockContextBuilder();
+
+    const sentEvents: MessageSendEvent[] = [];
+    bus.subscribe(MessageSendEvent, (e) => { sentEvents.push(e); });
+
+    const runtime = new AgentRuntime(config, bus, sm, router, registry, cb);
+    await runtime.handleMessage(makeIncomingEvent('telegram', '77'));
+
+    const response = sentEvents.find((e) => e.userId === '77');
+    expect(response?.content).toBe('Part1Part2');
+  });
+
+  it('uses non-streaming route() for tool-call resubmissions', async () => {
+    const bus = new EventBus();
+    const config = makeConfig(workspaceDir);
+    const sm = makeSessionManager(workspaceDir);
+    const router = makeMockRouter();
+
+    // Iteration 0 (streaming): return a tool call
+    vi.spyOn(router, 'routeStream').mockImplementation(async function* () {
+      yield {
+        delta: '',
+        done: false,
+        toolCall: { id: 'tc-1', name: 'session_status', arguments: {} },
+      };
+      yield { delta: '', done: true };
+    });
+
+    // Iteration 1 (non-streaming): final answer
+    vi.spyOn(router, 'route').mockResolvedValue({
+      content: 'status done',
+      model: 'test-model',
+      toolCalls: undefined,
+      stopReason: 'end',
+      usage: { inputTokens: 5, outputTokens: 5 },
+    });
+
+    // Register a stub tool so the loop can execute it
+    const registry = new ToolRegistry();
+    registry.register({
+      name: 'session_status',
+      description: 'Get status',
+      parameters: { type: 'object', required: [] },
+      handler: async () => ({ status: 'success' as const, data: { ok: true } }),
+    });
+
+    const cb = makeMockContextBuilder();
+
+    const sentEvents: MessageSendEvent[] = [];
+    bus.subscribe(MessageSendEvent, (e) => { sentEvents.push(e); });
+
+    const runtime = new AgentRuntime(config, bus, sm, router, registry, cb);
+    await runtime.handleMessage(makeIncomingEvent('telegram', '55'));
+
+    // routeStream called once (iteration 0), route called once (iteration 1)
+    expect(router.routeStream).toHaveBeenCalledTimes(1);
+    expect(router.route).toHaveBeenCalledTimes(1);
+
+    const response = sentEvents.find((e) => e.userId === '55');
+    expect(response?.content).toBe('status done');
   });
 });
 
