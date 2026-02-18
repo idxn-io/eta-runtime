@@ -4,7 +4,7 @@
  * Boot sequence — wires all µOrchestrator components together from a JSON config.
  *
  * Usage:
- *   const { bus, runtime, channels, shutdown } = await boot('./uorchestrator.json');
+ *   const { bus, runtime, channels, scheduler, shutdown } = await boot('./uorchestrator.json');
  *
  * Sequence:
  *   1.  Load + validate JSON config
@@ -14,19 +14,22 @@
  *   5.  Create SessionStore + SessionManager
  *   6.  Create ToolRegistry, register core tools
  *   7.  Create ContextBuilder
- *   8.  Create AgentRuntime, subscribe to MessageReceivedEvent
- *   9.  Create channel plugins (from config.channels)
- *   10. Start all enabled channels
- *   11. Telegram: call setMyCommands + setMyDescription via BotFather API
- *   12. Log boot summary
+ *   8.  Create Scheduler (if config.scheduler present), register cron tools
+ *   9.  Create AgentRuntime, subscribe to MessageReceivedEvent
+ *   10. Create channel plugins (from config.channels)
+ *   11. Start all enabled channels
+ *   12. Start scheduler, auto-create heartbeat job
+ *   13. Telegram: call setMyCommands + setMyDescription via BotFather API
+ *   14. Log boot summary
  *
  * Config file: plain JSON (not JSON5) — read with fs.readFileSync + JSON.parse.
  * Required fields: id, model, contextWindow, workspaceDir, sessionsDir,
  *                  providers, channels.
+ * Optional: scheduler (see SchedulerConfig in scheduler/types.ts)
  *
  * Design:
  * - No singletons — all components instantiated here and returned
- * - shutdown() stops channels, flushes (sessions are already append-on-write)
+ * - shutdown() stops channels + scheduler, flushes (sessions are already append-on-write)
  * - Telegram BotFather setup is best-effort: failure is warned, not fatal
  */
 
@@ -44,6 +47,8 @@ import type { ChannelPlugin } from '../channels/index.js';
 import { AgentRuntime } from './agent-runtime.js';
 import { ContextBuilder } from './context-builder.js';
 import type { AgentConfig, ChannelConfig } from './types.js';
+import { JobStore, Scheduler, createCronTools } from '../scheduler/index.js';
+import type { CronJobDefinition, SchedulerConfig } from '../scheduler/index.js';
 
 // ─── Boot Result ──────────────────────────────────────────────────────────────
 
@@ -51,6 +56,7 @@ export interface BootResult {
   bus: EventBus;
   runtime: AgentRuntime;
   channels: ChannelPlugin[];
+  scheduler: Scheduler | null;
   shutdown: () => Promise<void>;
 }
 
@@ -136,7 +142,39 @@ export async function boot(configPath: string): Promise<BootResult> {
   fs.mkdirSync(workspaceDir, { recursive: true });
   const contextBuilder = new ContextBuilder({ ...config, workspaceDir });
 
-  // ── 8. Agent runtime ──────────────────────────────────────────────────────
+  // ── 8. Scheduler (optional) ───────────────────────────────────────────────
+  let scheduler: Scheduler | null = null;
+  let jobStore: JobStore | null = null;
+
+  if (config.scheduler) {
+    const schedulerConfig = config.scheduler;
+    const schedulerDir = path.resolve(schedulerConfig.schedulerDir);
+    fs.mkdirSync(schedulerDir, { recursive: true });
+
+    jobStore = new JobStore(schedulerDir);
+
+    scheduler = new Scheduler(
+      jobStore,
+      bus,
+      sessionManager,
+      modelRouter,
+      toolRegistry,
+      contextBuilder,
+      { ...config, workspaceDir },
+      schedulerConfig,
+    );
+
+    // Register cron tools — agent can now manage its own schedule
+    const cronTools = createCronTools(jobStore, scheduler);
+    for (const tool of cronTools) {
+      toolRegistry.register(tool);
+    }
+
+    console.log(`[boot] scheduler enabled — dir: ${schedulerDir}`);
+    console.log(`[boot] registered ${cronTools.length} cron tools`);
+  }
+
+  // ── 9. Agent runtime ──────────────────────────────────────────────────────
   const runtime = new AgentRuntime(
     { ...config, workspaceDir },
     bus,
@@ -148,7 +186,7 @@ export async function boot(configPath: string): Promise<BootResult> {
   runtime.subscribe();
   console.log('[boot] agent runtime subscribed to MessageReceivedEvent');
 
-  // ── 9–10. Create + start channel plugins ──────────────────────────────────
+  // ── 10–11. Create + start channel plugins ─────────────────────────────────
   const enabledChannelConfigs = config.channels.filter((c) => c.enabled);
   const channels: ChannelPlugin[] = [];
 
@@ -164,10 +202,17 @@ export async function boot(configPath: string): Promise<BootResult> {
     console.log(`[boot] channel '${channel.id}' started`);
   }
 
-  // ── 11. Telegram BotFather setup ──────────────────────────────────────────
+  // ── 12. Start scheduler + auto-create heartbeat ───────────────────────────
+  if (scheduler !== null && jobStore !== null && config.scheduler) {
+    ensureHeartbeatJob(jobStore, config.scheduler, config);
+    scheduler.start();
+    console.log('[boot] scheduler started');
+  }
+
+  // ── 13. Telegram BotFather setup ──────────────────────────────────────────
   await setupTelegramBot(config, toolRegistry);
 
-  // ── 12. Boot summary ──────────────────────────────────────────────────────
+  // ── 14. Boot summary ──────────────────────────────────────────────────────
   const channelIds = channels.map((c) => c.id).join(', ') || '(none)';
   console.log(`[boot] agent '${config.id}' ready — channels: ${channelIds}`);
   console.log(`[boot] workspace: ${workspaceDir}`);
@@ -176,6 +221,13 @@ export async function boot(configPath: string): Promise<BootResult> {
   // ── Shutdown ──────────────────────────────────────────────────────────────
   const shutdown = async (): Promise<void> => {
     console.log('[boot] shutting down…');
+
+    // Stop scheduler first (stops new jobs from starting)
+    if (scheduler !== null) {
+      scheduler.stop();
+      console.log('[boot] scheduler stopped');
+    }
+
     for (const channel of channels) {
       try {
         await channel.stop();
@@ -187,7 +239,57 @@ export async function boot(configPath: string): Promise<BootResult> {
     console.log('[boot] shutdown complete');
   };
 
-  return { bus, runtime, channels, shutdown };
+  return { bus, runtime, channels, scheduler, shutdown };
+}
+
+// ─── Heartbeat ────────────────────────────────────────────────────────────────
+
+const DEFAULT_HEARTBEAT_PROMPT =
+  'Read HEARTBEAT.md if it exists (workspace context). Follow it strictly. ' +
+  'Do not infer or repeat old tasks from prior chats. ' +
+  'If nothing needs attention, reply HEARTBEAT_OK.';
+
+/**
+ * Auto-create the heartbeat job if it doesn't exist in the store.
+ * The heartbeat fires every `heartbeatIntervalMs` ms (default 30 min) and
+ * injects the heartbeat prompt into the main session.
+ *
+ * The heartbeat is a systemEvent job — it doesn't create isolated sessions,
+ * it injects into the agent's main conversation session.
+ */
+function ensureHeartbeatJob(
+  store: JobStore,
+  schedulerConfig: SchedulerConfig,
+  agentConfig: AgentConfig,
+): void {
+  const existing = store.get('heartbeat');
+  if (existing !== undefined) return;
+
+  const everyMs = schedulerConfig.heartbeatIntervalMs ?? 1_800_000; // 30 min default
+  const text = schedulerConfig.heartbeatPrompt ?? DEFAULT_HEARTBEAT_PROMPT;
+
+  const heartbeat: CronJobDefinition = {
+    id: 'heartbeat',
+    name: 'Heartbeat',
+    schedule: { kind: 'every', everyMs },
+    payload: { kind: 'systemEvent', text },
+    delivery: { mode: 'none' },
+    sessionTarget: 'main',
+    enabled: true,
+    createdAt: Date.now(),
+    mainSessionKey: schedulerConfig.mainSessionKey,
+  };
+
+  try {
+    store.add(heartbeat);
+    console.log(
+      `[boot] auto-created heartbeat job (every ${everyMs / 60_000} min)`,
+    );
+  } catch (err) {
+    console.warn('[boot] heartbeat job already exists or could not be created:', String(err));
+  }
+
+  void agentConfig; // referenced for future use (agent ID in session key)
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -246,6 +348,7 @@ function loadConfig(absPath: string): AgentConfig {
     providers: obj['providers'] as AgentConfig['providers'],
     aliases: (obj['aliases'] as Record<string, string> | undefined) ?? {},
     providerAliases: (obj['providerAliases'] as Record<string, string> | undefined) ?? {},
+    scheduler: applySchedulerDefaults(obj['scheduler'] as Partial<SchedulerConfig> | undefined),
   };
 
   return config;
@@ -257,6 +360,27 @@ function applyPersonaDefaults(persona: Partial<AgentConfig['persona']>): AgentCo
     contextFiles: persona.contextFiles ?? ['AGENTS.md', 'TOOLS.md'],
     memoryFiles: persona.memoryFiles ?? 'auto',
     longTermMemory: persona.longTermMemory ?? true,
+  };
+}
+
+/**
+ * Apply defaults to scheduler config. Returns undefined if no scheduler config present.
+ */
+function applySchedulerDefaults(
+  raw: Partial<SchedulerConfig> | undefined,
+): SchedulerConfig | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!raw.schedulerDir) {
+    console.warn('[boot] config.scheduler.schedulerDir is required for scheduler — scheduler disabled');
+    return undefined;
+  }
+  return {
+    schedulerDir: raw.schedulerDir,
+    tickIntervalMs: raw.tickIntervalMs ?? 15_000,
+    defaultTimeoutSeconds: raw.defaultTimeoutSeconds ?? 300,
+    heartbeatIntervalMs: raw.heartbeatIntervalMs ?? 1_800_000,
+    heartbeatPrompt: raw.heartbeatPrompt,
+    mainSessionKey: raw.mainSessionKey,
   };
 }
 
@@ -384,3 +508,4 @@ function buildBotCommands(
 
   return commands;
 }
+

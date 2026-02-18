@@ -10,6 +10,7 @@ export type {
   PersonaConfig,
   ChannelConfig,
   ProviderConfig,
+  SchedulerConfig,
 } from './types.js';
 
 // ─── Context Builder ──────────────────────────────────────────────────────────
