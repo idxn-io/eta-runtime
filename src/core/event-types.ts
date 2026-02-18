@@ -1,0 +1,226 @@
+/**
+ * src/core/event-types.ts
+ *
+ * Core event class definitions for µOrchestrator.
+ *
+ * Design rules:
+ * - Events are data-only; no business logic lives here
+ * - Each class extends BaseEvent and declares a static eventName for debugging
+ * - Constructor params are the event's data payload; source and sessionKey
+ *   are always the last two params (following BaseEvent's constructor)
+ * - All payload fields are readonly to prevent accidental mutation by handlers
+ *
+ * Adding a new event type:
+ *   1. Define a class here extending BaseEvent
+ *   2. Export it from src/core/index.ts
+ *   3. That's it — no registration step needed
+ */
+
+import { BaseEvent } from './events.js';
+
+// ─── Media Attachment ─────────────────────────────────────────────────────────
+
+/** Attached media payload. Mirrors the architecture doc's media-as-first-class pattern. */
+export interface MediaAttachment {
+  /** MIME type, e.g. "audio/ogg", "image/jpeg" */
+  type: string;
+  /** Raw bytes */
+  data: Buffer;
+  /** Original filename, if available */
+  filename?: string;
+}
+
+// ─── Inbound / Outbound Messages ──────────────────────────────────────────────
+
+/** External message arriving on any channel */
+export class MessageReceivedEvent extends BaseEvent {
+  static readonly eventName = 'MessageReceived';
+
+  constructor(
+    /** Channel identifier, e.g. "telegram", "shortwave" */
+    readonly channel: string,
+    /** Platform-specific user identifier */
+    readonly userId: string,
+    /** Text content of the message */
+    readonly content: string,
+    /** Optional media attachment */
+    readonly media: MediaAttachment | undefined,
+    /** Message ID being replied to, if any */
+    readonly replyTo: string | undefined,
+    source: string,
+    sessionKey?: string,
+  ) {
+    super(source, sessionKey);
+  }
+}
+
+/**
+ * Outbound message to be sent on a channel.
+ * The watchdog pattern targets this event: it can call replaceWith() to
+ * substitute a redacted version before the channel plugin sends it.
+ */
+export class MessageSendEvent extends BaseEvent {
+  static readonly eventName = 'MessageSend';
+
+  constructor(
+    readonly channel: string,
+    readonly userId: string,
+    readonly content: string,
+    readonly media: MediaAttachment | undefined,
+    /**
+     * Optional content classification tag (e.g. "sensitive", "redacted").
+     * Populated by the watchdog or content classifier if applicable.
+     */
+    readonly classification: string | undefined,
+    source: string,
+    sessionKey?: string,
+  ) {
+    super(source, sessionKey);
+  }
+}
+
+// ─── Inference ────────────────────────────────────────────────────────────────
+
+/** Single message in the conversation history sent to a model */
+export interface ConversationMessage {
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  content: string;
+  toolCallId?: string;
+  name?: string;
+}
+
+/** Tool definition passed to an LLM */
+export interface ToolDefinition {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+/** Request to run inference on a conversation */
+export class InferenceRequestEvent extends BaseEvent {
+  static readonly eventName = 'InferenceRequest';
+
+  constructor(
+    readonly sessionKey: string,
+    readonly messages: ConversationMessage[],
+    readonly tools: ToolDefinition[] | undefined,
+    /** Model identifier override. Undefined = use session default. */
+    readonly model: string | undefined,
+    source: string,
+  ) {
+    // sessionKey is both a routing field and the BaseEvent session scope
+    super(source, sessionKey);
+  }
+}
+
+/** Complete inference response from a model */
+export class InferenceResponseEvent extends BaseEvent {
+  static readonly eventName = 'InferenceResponse';
+
+  constructor(
+    readonly sessionKey: string,
+    readonly content: string,
+    readonly toolCalls: ToolCall[] | undefined,
+    source: string,
+  ) {
+    super(source, sessionKey);
+  }
+}
+
+/** Streaming chunk from an inference response (token-by-token) */
+export class InferenceChunkEvent extends BaseEvent {
+  static readonly eventName = 'InferenceChunk';
+
+  constructor(
+    readonly sessionKey: string,
+    /** Incremental text delta for this chunk */
+    readonly delta: string,
+    source: string,
+  ) {
+    super(source, sessionKey);
+  }
+}
+
+// ─── Tool Execution ───────────────────────────────────────────────────────────
+
+/** A tool call as parsed from an InferenceResponse */
+export interface ToolCall {
+  /** Tool call identifier (from the model) */
+  id: string;
+  /** Name of the tool */
+  name: string;
+  /** Parsed arguments */
+  arguments: Record<string, unknown>;
+}
+
+/** Dispatch a tool for execution */
+export class ToolCallEvent extends BaseEvent {
+  static readonly eventName = 'ToolCall';
+
+  constructor(
+    readonly sessionKey: string,
+    readonly tool: string,
+    readonly params: Record<string, unknown>,
+    source: string,
+  ) {
+    super(source, sessionKey);
+  }
+}
+
+/** Result from a tool execution */
+export class ToolResultEvent extends BaseEvent {
+  static readonly eventName = 'ToolResult';
+
+  constructor(
+    readonly sessionKey: string,
+    readonly tool: string,
+    /** Serializable result payload */
+    readonly result: unknown,
+    /** Error message if the tool failed; undefined on success */
+    readonly error: string | undefined,
+    source: string,
+  ) {
+    super(source, sessionKey);
+  }
+}
+
+// ─── Scheduler ────────────────────────────────────────────────────────────────
+
+/** Fired by the scheduler when a cron job triggers */
+export class SchedulerFiredEvent extends BaseEvent {
+  static readonly eventName = 'SchedulerFired';
+
+  constructor(
+    readonly jobId: string,
+    /** Human-readable task description or serialized task payload */
+    readonly task: string,
+    source: string,
+  ) {
+    super(source);
+  }
+}
+
+// ─── Error ────────────────────────────────────────────────────────────────────
+
+/** Severity levels for error events */
+export type ErrorSeverity = 'debug' | 'info' | 'warn' | 'error' | 'fatal';
+
+/**
+ * Scoped error event. Errors are never allowed to cross session boundaries
+ * implicitly — the sessionKey field scopes them to the originating session.
+ * Monitoring systems can subscribe with subscribeAll() to observe all errors.
+ */
+export class ErrorEvent extends BaseEvent {
+  static readonly eventName = 'Error';
+
+  constructor(
+    /** Which component produced the error */
+    readonly errorSource: string,
+    readonly error: Error | string,
+    readonly severity: ErrorSeverity,
+    source: string,
+    sessionKey?: string,
+  ) {
+    super(source, sessionKey);
+  }
+}
