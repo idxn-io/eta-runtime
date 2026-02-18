@@ -1,0 +1,52 @@
+/**
+ * src/tools/index.ts
+ *
+ * Public API barrel export for µOrchestrator's tool layer.
+ *
+ * Also exports `registerCoreTools` — a convenience function that registers
+ * all built-in tools into a ToolRegistry in one call.
+ */
+
+// ─── Types ────────────────────────────────────────────────────────────────────
+export type { ToolDefinition, ToolHandler, ToolContext, ToolResult, JSONSchema } from './types.js';
+
+// Re-export ToolCall from core (tools consumers import from one place)
+export type { ToolCall } from './types.js';
+
+// ─── Registry ─────────────────────────────────────────────────────────────────
+export { ToolRegistry } from './registry.js';
+
+// ─── Inference Loop ───────────────────────────────────────────────────────────
+export { InferenceLoop } from './inference-loop.js';
+
+// ─── Core Tools (individual exports for selective registration) ───────────────
+export { execTool, processTool, backgroundSessions } from './core/exec.js';
+export { readTool, writeTool, editTool } from './core/files.js';
+export { webSearchTool, webFetchTool } from './core/web.js';
+export { sessionStatusTool } from './core/session-status.js';
+
+// ─── registerCoreTools ────────────────────────────────────────────────────────
+
+import type { ToolRegistry } from './registry.js';
+import { execTool, processTool } from './core/exec.js';
+import { readTool, writeTool, editTool } from './core/files.js';
+import { webSearchTool, webFetchTool } from './core/web.js';
+import { sessionStatusTool } from './core/session-status.js';
+
+/**
+ * Register all built-in core tools into the provided registry.
+ *
+ * Call this once at agent startup:
+ *   const registry = new ToolRegistry();
+ *   registerCoreTools(registry);
+ */
+export function registerCoreTools(registry: ToolRegistry): void {
+  registry.register(execTool);
+  registry.register(processTool);
+  registry.register(readTool);
+  registry.register(writeTool);
+  registry.register(editTool);
+  registry.register(webSearchTool);
+  registry.register(webFetchTool);
+  registry.register(sessionStatusTool);
+}
