@@ -152,20 +152,25 @@ export class AgentRuntime {
       });
     }
 
-    // ── 3. Add user message ────────────────────────────────────────────────
+    // ── 3. Slash command intercept ───────────────────────────────────────
+    // Commands starting with / are direct tool invocations — skip inference entirely.
+    const slashResult = await this.trySlashCommand(event, sessionKey, channel, userId);
+    if (slashResult !== null) return;
+
+    // ── 4. Add user message ────────────────────────────────────────────────
     const userContent = this.buildUserContent(event);
     this.sessionManager.addMessage(sessionKey, {
       role: 'user',
       content: userContent,
     });
 
-    // ── 4. Compact if needed ───────────────────────────────────────────────
+    // ── 6. Compact if needed ───────────────────────────────────────────────
     if (this.sessionManager.shouldCompact(sessionKey)) {
       console.log(`[${SOURCE}] compacting session ${sessionKey}`);
       await this.sessionManager.compact(sessionKey, this.modelRouter);
     }
 
-    // ── 5. Run inference loop (streaming enabled for progressive display) ──
+    // ── 7. Run inference loop (streaming enabled for progressive display) ──
     const loop = new InferenceLoop();
     const response = await loop.run(
       sessionKey,
@@ -182,7 +187,7 @@ export class AgentRuntime {
       true, // streaming=true: emit InferenceChunkEvent so channel plugins can stream
     );
 
-    // ── 6. Emit response ───────────────────────────────────────────────────
+    // ── 8. Emit response ───────────────────────────────────────────────────
     this.bus.emitSync(
       new MessageSendEvent(
         channel,
@@ -214,6 +219,110 @@ export class AgentRuntime {
    * Build the user message content from a MessageReceivedEvent.
    * Currently: plain text. Media is appended as a note (full pipeline in M7+).
    */
+  // ─── Slash Command Handler ──────────────────────────────────────────────
+
+  /**
+   * Slash command map: /command → tool name.
+   * Commands are direct tool invocations — zero inference tokens spent.
+   */
+  private static readonly SLASH_COMMANDS: Record<string, string> = {
+    '/status': 'session_status',
+    '/search': 'web_search',
+    '/read': 'read',
+    '/exec': 'exec',
+    '/help': '__help__',
+  };
+
+  /**
+   * Try to handle a message as a slash command.
+   * Returns the response string if handled, null if not a command.
+   */
+  private async trySlashCommand(
+    event: MessageReceivedEvent,
+    sessionKey: string,
+    channel: string,
+    userId: string,
+  ): Promise<string | null> {
+    const text = event.content.trim();
+    if (!text.startsWith('/')) return null;
+
+    // Parse: /command arg1 arg2 ...
+    const spaceIdx = text.indexOf(' ');
+    const command = (spaceIdx === -1 ? text : text.slice(0, spaceIdx)).toLowerCase();
+    const args = spaceIdx === -1 ? '' : text.slice(spaceIdx + 1).trim();
+
+    const toolName = AgentRuntime.SLASH_COMMANDS[command];
+    if (toolName === undefined) return null; // not a registered command
+
+    console.log(`[${SOURCE}] slash command: ${command} → ${toolName}`);
+
+    let responseText: string;
+
+    if (toolName === '__help__') {
+      // Special: list available commands
+      const commands = Object.entries(AgentRuntime.SLASH_COMMANDS)
+        .filter(([, v]) => v !== '__help__')
+        .map(([cmd, tool]) => `${cmd} → ${tool}`)
+        .join('\n');
+      responseText = `Available commands:\n${commands}\n\n/help → this message`;
+    } else {
+      // Build tool params from args
+      const params = this.buildToolParams(toolName, args, sessionKey);
+
+      // Execute the tool directly — no inference
+      const result = await this.toolRegistry.execute(
+        { id: `slash-${command}`, name: toolName, arguments: params },
+        { sessionKey, workspaceDir: this.config.workspaceDir, bus: this.bus },
+      );
+
+      responseText = typeof result.data === 'string'
+        ? result.data
+        : JSON.stringify(result.data, null, 2);
+
+      if (result.status === 'error' && result.error) {
+        responseText = `⚠️ ${result.error}`;
+      }
+    }
+
+    // Emit response directly — no inference needed
+    this.bus.emitSync(
+      new MessageSendEvent(
+        channel,
+        userId,
+        responseText.slice(0, 4000), // Telegram limit safety
+        undefined,
+        undefined,
+        SOURCE,
+        sessionKey,
+      ),
+    );
+
+    return responseText;
+  }
+
+  /**
+   * Build tool parameters from slash command arguments.
+   * Simple parsing: the entire arg string becomes the primary parameter.
+   */
+  private buildToolParams(
+    toolName: string,
+    args: string,
+    sessionKey: string,
+  ): Record<string, unknown> {
+    switch (toolName) {
+      case 'session_status':
+        return { sessionKey };
+      case 'web_search':
+        return { query: args || 'hello' };
+      case 'read':
+        return { path: args || '.' };
+      case 'exec':
+        return { command: args || 'echo "No command provided"' };
+      default:
+        return { input: args };
+    }
+  }
+
   private buildUserContent(event: MessageReceivedEvent): string {
     const parts: string[] = [event.content];
 
