@@ -33,7 +33,8 @@ import {
   InferenceChunkEvent,
 } from '../../core/event-types.js';
 import type { MediaAttachment } from '../../core/event-types.js';
-import type { ChannelCapabilities, ChannelPlugin } from '../types.js';
+import type { ChannelActions, ChannelCapabilities, ChannelPlugin } from '../types.js';
+import { TelegramActions } from './actions.js';
 import { markdownToTelegramHtml, splitMessage } from './formatter.js';
 
 // ─── Config ───────────────────────────────────────────────────────────────────
@@ -118,6 +119,7 @@ export interface BotLike {
       messageId: number,
       reaction: Array<{ type: 'emoji'; emoji: string }>,
     ): Promise<unknown>;
+    deleteMessage(chatId: number, messageId: number): Promise<unknown>;
     getFile(fileId: string): Promise<{ file_path?: string }>;
     sendChatAction(chatId: number, action: string): Promise<unknown>;
   };
@@ -170,6 +172,12 @@ export class TelegramChannelPlugin implements ChannelPlugin {
   private readonly activeStreams = new Map<string, StreamState>();
 
   /**
+   * Proactive actions interface — created in start() once the bot is ready.
+   * Exposed via the `actions` getter for the message tool.
+   */
+  private telegramActions: TelegramActions | null = null;
+
+  /**
    * @param config   Plugin configuration
    * @param botFactory  Optional factory — pass a mock in tests instead of a
    *                    real grammY Bot. When omitted, `new Bot(token)` is used.
@@ -192,6 +200,9 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     this.bot = this.botFactory
       ? this.botFactory(this.config.token)
       : (new Bot(this.config.token) as unknown as BotLike);
+
+    // Create proactive actions interface — available immediately after start()
+    this.telegramActions = new TelegramActions(this.bot);
 
     // Register inbound handlers BEFORE starting polling so no updates are lost
     this.registerBotHandlers();
@@ -276,6 +287,9 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       }
       this.bot = null;
     }
+
+    // Clear actions — bot is no longer available
+    this.telegramActions = null;
   }
 
   // ─── Capabilities ────────────────────────────────────────────────────────
@@ -288,6 +302,19 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       mediaTypes: ['audio', 'image', 'document'],
       formatting: 'html',
     };
+  }
+
+  // ─── Proactive actions ────────────────────────────────────────────────────
+
+  /**
+   * Returns the proactive actions interface after start() has been called,
+   * or null if the plugin hasn't started yet.
+   *
+   * The message tool uses this to send, react, reply, edit, and delete messages
+   * without importing telegram code directly.
+   */
+  get actions(): ChannelActions | null {
+    return this.telegramActions;
   }
 
   // ─── Bot handler registration ─────────────────────────────────────────────
