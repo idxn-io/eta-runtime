@@ -152,6 +152,15 @@ export class AgentRuntime {
       });
     }
 
+    // ── 2b. Build tiered system prompt for cache-aware providers ──────────
+    // Built fresh each turn (volatile tier changes), but static/semi-static
+    // tiers will hit the provider's prompt cache on subsequent turns.
+    const systemPromptTiers = await this.contextBuilder.buildSystemPromptTiered(
+      sessionKey,
+      channel,
+      this.sessionManager,
+    );
+
     // ── 3. Slash command intercept ───────────────────────────────────────
     // Commands starting with / are direct tool invocations — skip inference entirely.
     const slashResult = await this.trySlashCommand(event, sessionKey, channel, userId);
@@ -185,6 +194,8 @@ export class AgentRuntime {
       },
       this.config.maxToolIterations,
       true, // streaming=true: emit InferenceChunkEvent so channel plugins can stream
+      undefined, // isCancelled — not used for main agent sessions
+      systemPromptTiers,
     );
 
     // ── 8. Emit response ───────────────────────────────────────────────────

@@ -109,6 +109,10 @@ function makeMockRouter(response = 'hello from model'): ModelRouter {
 function makeMockContextBuilder(): ContextBuilder {
   return {
     buildSystemPrompt: vi.fn().mockResolvedValue('## Runtime\nmocked system prompt'),
+    buildSystemPromptTiered: vi.fn().mockResolvedValue([
+      { tier: 'static', text: 'mocked static' },
+      { tier: 'volatile', text: 'mocked volatile' },
+    ]),
     buildRuntimeContext: vi.fn().mockReturnValue('## Runtime\nruntime context'),
   } as unknown as ContextBuilder;
 }

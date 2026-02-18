@@ -73,6 +73,7 @@ export class InferenceLoop {
     maxIterations: number = DEFAULT_MAX_ITERATIONS,
     streaming: boolean = false,
     isCancelled?: () => boolean,
+    systemPromptTiers?: import('../providers/types.js').SystemPromptTier[],
   ): Promise<string> {
     const bus = context.bus;
 
@@ -95,6 +96,7 @@ export class InferenceLoop {
         messages,
         tools: tools.length > 0 ? tools : undefined,
         model,
+        systemPromptTiers,
       };
 
       // ── 3. Route to model (streaming for iter 0, non-streaming for rest) ──

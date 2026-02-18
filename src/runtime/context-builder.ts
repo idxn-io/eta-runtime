@@ -30,6 +30,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { AgentConfig } from './types.js';
 import type { SessionManager } from '../sessions/index.js';
+import type { SystemPromptTier } from '../providers/types.js';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -115,6 +116,128 @@ export class ContextBuilder {
     sections.push(runtimeBlock);
 
     return sections.join('\n\n');
+  }
+
+  /**
+   * Build the system prompt as stratified cache tiers for Anthropic prompt caching.
+   *
+   * Tier assignment by edit frequency:
+   * - STATIC: base persona (SOUL.md, IDENTITY.md) + tool schemas — almost never changes
+   * - SEMI-STATIC: workspace context files (USER.md, AGENTS.md, TOOLS.md) + MEMORY.md — changes daily
+   * - VOLATILE: daily memory logs + runtime context — changes every turn
+   *
+   * Providers that support caching (Anthropic) place cache_control breakpoints
+   * on static and semi-static tiers. Volatile content is never cached.
+   *
+   * Order matters: static content goes first (longest matching prefix = best cache hit).
+   */
+  async buildSystemPromptTiered(
+    sessionKey: string,
+    channel: string,
+    sessionManager: SessionManager,
+  ): Promise<SystemPromptTier[]> {
+    const budgetChars = Math.floor(
+      this.config.contextWindow * SYSTEM_PROMPT_BUDGET_FRACTION * CHARS_PER_TOKEN,
+    );
+
+    const tiers: SystemPromptTier[] = [];
+    let usedChars = 0;
+
+    // ── STATIC TIER: Base persona (SOUL.md, IDENTITY.md) ───────────────────
+    // These files almost never change between sessions
+    const staticParts: string[] = [];
+    const basePersona = this.loadBasePersona();
+    if (basePersona) {
+      staticParts.push(basePersona);
+      usedChars += basePersona.length;
+    }
+
+    // Static context files: SOUL.md, IDENTITY.md (if in contextFiles)
+    const staticFiles = new Set(['SOUL.md', 'IDENTITY.md']);
+    for (const relPath of this.config.persona.contextFiles) {
+      if (!staticFiles.has(relPath)) continue;
+      if (usedChars >= budgetChars) break;
+      const content = this.readWorkspaceFile(relPath);
+      if (content === null) continue;
+      const section = this.wrapFileSection(relPath, content);
+      staticParts.push(section);
+      usedChars += section.length;
+    }
+
+    if (staticParts.length > 0) {
+      tiers.push({ tier: 'static', text: staticParts.join('\n\n') });
+    }
+
+    // ── SEMI-STATIC TIER: Workspace files + MEMORY.md ──────────────────────
+    // Changes daily or less frequently
+    const semiStaticParts: string[] = [];
+
+    // Remaining context files (USER.md, AGENTS.md, TOOLS.md, etc.)
+    for (const relPath of this.config.persona.contextFiles) {
+      if (staticFiles.has(relPath)) continue; // already in static tier
+      if (usedChars >= budgetChars) break;
+      const content = this.readWorkspaceFile(relPath);
+      if (content === null) continue;
+      const section = this.wrapFileSection(relPath, content);
+      const available = budgetChars - usedChars;
+      if (section.length > available) {
+        semiStaticParts.push(section.slice(0, available));
+        usedChars = budgetChars;
+      } else {
+        semiStaticParts.push(section);
+        usedChars += section.length;
+      }
+    }
+
+    // MEMORY.md (long-term curated memory)
+    if (this.config.persona.longTermMemory && usedChars < budgetChars) {
+      const memContent = this.readWorkspaceFile('MEMORY.md');
+      if (memContent) {
+        const capped = memContent.slice(0, MEMORY_MD_CHAR_CAP);
+        const section = this.wrapFileSection('MEMORY.md', capped);
+        if (section.length <= budgetChars - usedChars) {
+          semiStaticParts.push(section);
+          usedChars += section.length;
+        }
+      }
+    }
+
+    if (semiStaticParts.length > 0) {
+      tiers.push({ tier: 'semi-static', text: semiStaticParts.join('\n\n') });
+    }
+
+    // ── VOLATILE TIER: Daily logs + runtime context ────────────────────────
+    // Changes every turn — never cached
+    const volatileParts: string[] = [];
+
+    // Daily memory files
+    if (usedChars < budgetChars) {
+      const memoryFiles = this.resolveMemoryFiles(sessionKey);
+      for (const relPath of memoryFiles) {
+        if (usedChars >= budgetChars) break;
+        const content = this.readWorkspaceFile(relPath);
+        if (!content) continue;
+        const section = this.wrapFileSection(relPath, content);
+        const available = budgetChars - usedChars;
+        if (section.length <= available) {
+          volatileParts.push(section);
+          usedChars += section.length;
+        } else {
+          volatileParts.push(section.slice(0, available));
+          usedChars = budgetChars;
+        }
+      }
+    }
+
+    // Runtime context (always included)
+    const runtimeBlock = this.buildRuntimeContext(sessionKey, channel, sessionManager);
+    volatileParts.push(runtimeBlock);
+
+    if (volatileParts.length > 0) {
+      tiers.push({ tier: 'volatile', text: volatileParts.join('\n\n') });
+    }
+
+    return tiers;
   }
 
   /**

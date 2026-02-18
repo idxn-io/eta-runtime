@@ -22,6 +22,7 @@ import type {
   InferenceResult,
   InferenceChunk,
   Message,
+  SystemPromptTier,
 } from './types.js';
 import type { ToolCall } from '../core/index.js';
 
@@ -70,6 +71,7 @@ function toAnthropicMessages(
     switch (msg.role) {
       case 'system':
         // Last system message wins — Anthropic takes a single system string
+        // (Only used as fallback when tiered system prompt is not provided)
         system = msg.content;
         break;
 
@@ -149,6 +151,40 @@ function extractText(content: Anthropic.Messages.ContentBlock[]): string {
     .join('');
 }
 
+/**
+ * Build Anthropic system parameter from tiered prompt blocks.
+ *
+ * Stratified caching: static and semi-static tiers get cache_control breakpoints.
+ * Anthropic caches from the top down — longest matching prefix gets the cache hit.
+ * Static content (SOUL.md, IDENTITY.md, tool schemas) goes first and almost never
+ * changes, so it stays cached across turns. Semi-static (MEMORY.md, USER.md)
+ * changes daily. Volatile (daily logs, runtime context) changes every turn.
+ *
+ * Cache savings: ~90% discount on cached input tokens (10% of full price).
+ * Cache write: 25% surcharge on first request only.
+ *
+ * With a typical 12-15k token system prompt where 8-10k is static,
+ * this reduces per-turn system prompt cost by ~60-70%.
+ */
+function buildTieredSystemParam(
+  tiers: SystemPromptTier[],
+): Anthropic.Messages.TextBlockParam[] {
+  return tiers
+    .filter((t) => t.text.trim().length > 0)
+    .map((tier) => {
+      const block: Anthropic.Messages.TextBlockParam & { cache_control?: { type: string } } = {
+        type: 'text' as const,
+        text: tier.text,
+      };
+      // Static and semi-static tiers get cache breakpoints
+      // Volatile tiers (per-turn) don't — they'd invalidate the cache
+      if (tier.tier === 'static' || tier.tier === 'semi-static') {
+        block.cache_control = { type: 'ephemeral' };
+      }
+      return block;
+    });
+}
+
 export class AnthropicProvider implements LLMProvider {
   readonly id = 'anthropic';
   private client: Anthropic;
@@ -160,6 +196,12 @@ export class AnthropicProvider implements LLMProvider {
 
   async sendMessage(request: InferenceRequest): Promise<InferenceResult> {
     const { messages, system } = toAnthropicMessages(request.messages, request.systemPrompt);
+
+    // Use tiered system prompt for caching when available, fall back to flat string
+    const systemParam: string | Anthropic.Messages.TextBlockParam[] | undefined =
+      request.systemPromptTiers && request.systemPromptTiers.length > 0
+        ? buildTieredSystemParam(request.systemPromptTiers)
+        : system;
 
     const tools: Anthropic.Messages.Tool[] | undefined = request.tools?.map((td) => ({
       name: td.name,
@@ -177,7 +219,7 @@ export class AnthropicProvider implements LLMProvider {
           model: request.model,
           max_tokens: request.maxTokens ?? 4096,
           temperature: request.temperature,
-          system,
+          system: systemParam,
           messages,
           tools: tools && tools.length > 0 ? tools : undefined,
         });
@@ -230,6 +272,12 @@ export class AnthropicProvider implements LLMProvider {
   async *streamMessage(request: InferenceRequest): AsyncIterable<InferenceChunk> {
     const { messages, system } = toAnthropicMessages(request.messages, request.systemPrompt);
 
+    // Use tiered system prompt for caching when available, fall back to flat string
+    const systemParam: string | Anthropic.Messages.TextBlockParam[] | undefined =
+      request.systemPromptTiers && request.systemPromptTiers.length > 0
+        ? buildTieredSystemParam(request.systemPromptTiers)
+        : system;
+
     const tools: Anthropic.Messages.Tool[] | undefined = request.tools?.map((td) => ({
       name: td.name,
       description: td.description,
@@ -243,7 +291,7 @@ export class AnthropicProvider implements LLMProvider {
       model: request.model,
       max_tokens: request.maxTokens ?? 4096,
       temperature: request.temperature,
-      system,
+      system: systemParam,
       messages,
       tools: tools && tools.length > 0 ? tools : undefined,
       stream: true,

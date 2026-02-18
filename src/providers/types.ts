@@ -58,6 +58,14 @@ export interface Message {
 
 // ─── Inference Request / Result ───────────────────────────────────────────────
 
+/** A single tier of the system prompt, ordered by edit frequency for cache efficiency */
+export interface SystemPromptTier {
+  /** Cache tier: static (rarely changes), semi-static (daily), volatile (per-turn) */
+  tier: 'static' | 'semi-static' | 'volatile';
+  /** The text content for this tier */
+  text: string;
+}
+
 /** Request payload sent to a provider */
 export interface InferenceRequest {
   /** Full conversation history including any tool calls/results */
@@ -70,6 +78,13 @@ export interface InferenceRequest {
   temperature?: number;
   /** System-level prompt — providers normalize placement (separate param vs. first message) */
   systemPrompt?: string;
+  /**
+   * Tiered system prompt blocks for providers that support prompt caching.
+   * Ordered by edit frequency: static first (cached aggressively), volatile last.
+   * When present, providers should prefer this over systemPrompt.
+   * Providers that don't support caching fall back to systemPrompt.
+   */
+  systemPromptTiers?: SystemPromptTier[];
 }
 
 /** Complete response from a provider after a full (non-streaming) inference call */
