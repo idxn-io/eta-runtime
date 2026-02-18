@@ -54,6 +54,7 @@ import { JobStore, Scheduler, createCronTools } from '../scheduler/index.js';
 import type { CronJobDefinition, SchedulerConfig } from '../scheduler/index.js';
 import { ModuleLoader, createModuleTools } from '../modules/index.js';
 import { EmbeddingProvider, VectorStore, MemoryIndexer, createMemoryTools } from '../memory/index.js';
+import { SubAgentManager, createSubAgentTools } from '../subagents/index.js';
 
 // ─── Boot Result ──────────────────────────────────────────────────────────────
 
@@ -63,6 +64,7 @@ export interface BootResult {
   channels: ChannelPlugin[];
   scheduler: Scheduler | null;
   moduleLoader: ModuleLoader;
+  subAgentManager: SubAgentManager;
   shutdown: () => Promise<void>;
 }
 
@@ -183,7 +185,28 @@ export async function boot(configPath: string): Promise<BootResult> {
   fs.mkdirSync(workspaceDir, { recursive: true });
   const contextBuilder = new ContextBuilder({ ...config, workspaceDir });
 
-  // ── 7b. Memory subsystem ─────────────────────────────────────────────────
+  // ── 7b. Sub-agent manager ─────────────────────────────────────────────
+  //   Needs bus, sessions, modelRouter, toolRegistry, contextBuilder, agentConfig.
+  //   Created before memory tools so sub-agents can access ALL registered tools
+  //   (the toolRegistry reference is live — tools registered after this point
+  //    are visible to sub-agents because InferenceLoop reads getSchemas() lazily).
+  const subAgentManager = new SubAgentManager(
+    bus,
+    sessionManager,
+    modelRouter,
+    toolRegistry,
+    contextBuilder,
+    { ...config, workspaceDir },
+  );
+
+  const subAgentTools = createSubAgentTools(subAgentManager, sessionManager);
+  for (const tool of subAgentTools) {
+    toolRegistry.register(tool);
+  }
+  console.log('[boot] sub-agent manager ready');
+  console.log(`[boot] registered ${subAgentTools.length} sub-agent tools`);
+
+  // ── 7c. Memory subsystem ─────────────────────────────────────────────────
   //   EmbeddingProvider loads lazily on first search — no model download at boot.
   //   indexAll() is fire-and-forget: boot is NOT blocked by indexing.
   const embeddingProvider = new EmbeddingProvider();
@@ -334,7 +357,7 @@ export async function boot(configPath: string): Promise<BootResult> {
   }, 60_000);
   wdHeartbeatTimer.unref();
 
-  return { bus, runtime, channels, scheduler, moduleLoader, shutdown };
+  return { bus, runtime, channels, scheduler, moduleLoader, subAgentManager, shutdown };
 }
 
 // ─── Heartbeat ────────────────────────────────────────────────────────────────
