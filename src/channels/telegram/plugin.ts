@@ -54,6 +54,9 @@ export interface TelegramChannelConfig {
    * Telegram's edit rate limit is ~20 edits/min per chat.
    */
   streamDebounceMs?: number;
+
+  /** Send "typing..." indicators while processing. Default: true. */
+  typingIndicator?: boolean;
 }
 
 // ─── Telegram-specific send extras ───────────────────────────────────────────
@@ -116,6 +119,7 @@ export interface BotLike {
       reaction: Array<{ type: 'emoji'; emoji: string }>,
     ): Promise<unknown>;
     getFile(fileId: string): Promise<{ file_path?: string }>;
+    sendChatAction(chatId: number, action: string): Promise<unknown>;
   };
   /** Register a typed message handler */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -262,6 +266,10 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     }
     this.activeStreams.clear();
 
+    // Cancel all typing indicator timers
+    for (const [, timer] of this.typingTimers) clearInterval(timer);
+    this.typingTimers.clear();
+
     if (this.bot !== null) {
       if (this.bot.isRunning()) {
         await this.bot.stop();
@@ -328,6 +336,49 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     return `telegram:${userId}`;
   }
 
+  /** Active typing indicator timers per chatId */
+  private readonly typingTimers = new Map<number, ReturnType<typeof setInterval>>();
+
+  /**
+   * Start sending "typing..." indicators to a chat.
+   * Telegram's typing indicator expires after ~5s, so we re-send every 4s.
+   * Automatically cleared when handleSend fires for the same chat.
+   * Disabled when typingIndicator config is false (useful in tests with fake timers).
+   */
+  private startTyping(chatId: number): void {
+    if (this.config.typingIndicator === false) return;
+    // Don't stack timers for the same chat
+    this.stopTyping(chatId);
+
+    if (this.bot === null) return;
+    const bot = this.bot;
+
+    // Send immediately
+    void bot.api.sendChatAction(chatId, 'typing').catch(() => {});
+
+    // Re-send every 4 seconds.
+    // Note: we store the raw timer ID. If tests use fake timers, the test
+    // must call stopTyping or stop() before advancing time to avoid infinite loops.
+    const timer = setInterval(() => {
+      void bot.api.sendChatAction(chatId, 'typing').catch(() => {});
+    }, 4_000);
+
+    // Don't let typing timers keep the process alive during shutdown
+    if (typeof timer === 'object' && 'unref' in timer) {
+      timer.unref();
+    }
+
+    this.typingTimers.set(chatId, timer);
+  }
+
+  private stopTyping(chatId: number): void {
+    const timer = this.typingTimers.get(chatId);
+    if (timer !== undefined) {
+      clearInterval(timer);
+      this.typingTimers.delete(chatId);
+    }
+  }
+
   private emitReceived(
     userId: number,
     chatId: number,
@@ -337,6 +388,10 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     replyTo?: string,
   ): void {
     if (this.bus === null) return;
+
+    // Start typing indicator — cleared when the response is sent
+    this.startTyping(chatId);
+
     const sessionKey = this.buildSessionKey(userId);
     const event = new MessageReceivedEvent(
       'telegram',
@@ -527,6 +582,9 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       console.error('[telegram] cannot resolve chatId for userId:', event.userId);
       return;
     }
+
+    // Stop typing indicator — we're about to send the actual response
+    this.stopTyping(chatId);
 
     // If there's an active stream for this session, finalize it instead of
     // sending a fresh message — edit the placeholder with the complete text.

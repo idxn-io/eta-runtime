@@ -46,6 +46,7 @@ interface MockBotApi {
   editMessageText: Mock;
   setMessageReaction: Mock;
   getFile: Mock;
+  sendChatAction: Mock;
 }
 
 interface MockBot extends BotLike {
@@ -75,6 +76,7 @@ function createMockBot(): MockBot {
     getFile: vi
       .fn()
       .mockResolvedValue({ file_path: 'voice/file_1.oga' }),
+    sendChatAction: vi.fn().mockResolvedValue(true),
   };
 
   const bot: MockBot = {
@@ -135,6 +137,7 @@ function makePlugin(overrides?: { allowlist?: number[]; streamDebounceMs?: numbe
       token: TOKEN,
       allowlist: overrides?.allowlist ?? [ALLOWED_USER],
       streamDebounceMs: overrides?.streamDebounceMs ?? 50,
+      typingIndicator: false,  // disable in tests to avoid infinite timer loops
     },
     () => bot,
   );
