@@ -1,0 +1,14 @@
+[Unit]
+Description=µOrchestrator Watchdog
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/node /opt/example/dev/uorchestrator/dist/watchdog/watchdog.js --config /home/you/.uorchestrator/config.json
+Restart=on-failure
+RestartSec=30
+MemoryMax=1G
+User=eta
+
+[Install]
+WantedBy=default.target

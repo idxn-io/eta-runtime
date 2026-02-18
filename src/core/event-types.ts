@@ -201,6 +201,36 @@ export class SchedulerFiredEvent extends BaseEvent {
   }
 }
 
+// ─── Module Lifecycle (M8/M9) ─────────────────────────────────────────────────
+
+/**
+ * Emitted by the runtime when a dynamic module is successfully loaded.
+ * The watchdog reads the module-load-journal file directly (not this event),
+ * but M9 should also emit this event for observability.
+ */
+export class ModuleLoadedEvent extends BaseEvent {
+  static readonly eventName = 'ModuleLoaded';
+  constructor(
+    readonly moduleId: string,
+    readonly source: string,
+    sessionKey: string,
+    eventSource: string,
+  ) { super(eventSource, sessionKey); }
+}
+
+/**
+ * Emitted by the runtime when a dynamic module is unloaded (cleanly or forced).
+ */
+export class ModuleUnloadedEvent extends BaseEvent {
+  static readonly eventName = 'ModuleUnloaded';
+  constructor(
+    readonly moduleId: string,
+    readonly reason: string,
+    sessionKey: string,
+    eventSource: string,
+  ) { super(eventSource, sessionKey); }
+}
+
 // ─── Error ────────────────────────────────────────────────────────────────────
 
 /** Severity levels for error events */

@@ -25,6 +25,8 @@ export {
   ToolCallEvent,
   ToolResultEvent,
   SchedulerFiredEvent,
+  ModuleLoadedEvent,
+  ModuleUnloadedEvent,
   ErrorEvent,
 } from './event-types.js';
 

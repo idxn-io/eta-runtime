@@ -281,7 +281,7 @@ export class AgentRuntime {
     } else if (toolName === 'session_status') {
       // Execute tool and format nicely
       const result = await this.toolRegistry.execute(
-        { id: `slash-${command}`, name: toolName, arguments: { sessionKey } },
+        { id: `slash_${command.replace(/\//g, '')}`, name: toolName, arguments: { sessionKey } },
         { sessionKey, workspaceDir: this.config.workspaceDir, bus: this.bus },
       );
 

@@ -1,0 +1,178 @@
+#!/usr/bin/env node
+/**
+ * src/watchdog/watchdog.ts — µOrchestrator Watchdog
+ *
+ * Spawns and monitors the runtime. On crash/hang: quarantines the last-loaded
+ * module, writes recovery.json, restarts. Deliberately dumb — no LLM deps.
+ * The one piece that cannot be self-modified.
+ *
+ * CLI: node dist/watchdog/watchdog.js [--config <path>] [--max-restarts 5] [--restart-window 600]
+ */
+
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { quarantineModule } from './manifest.js';
+import type { RecoveryInfo, ModuleLoadJournalEntry } from './types.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+/** Resolved path to the runtime entry point — dist/main.js relative to this file */
+export const MAIN_JS = path.resolve(__dirname, '..', 'main.js');
+const HEARTBEAT_STALE_MS = 180_000; // 3 min — runtime writes heartbeat every 60s
+const HEARTBEAT_CHECK_MS = 30_000;  // poll heartbeat every 30s
+
+// ─── CLI ──────────────────────────────────────────────────────────────────────
+
+export interface WatchdogOptions { configPath: string; maxRestarts: number; windowMs: number; }
+
+export function parseArgs(argv: string[]): WatchdogOptions {
+  let configPath = path.join(process.cwd(), 'uorchestrator.json');
+  let maxRestarts = 5, windowMs = 600_000;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--config' && argv[i + 1])             configPath = path.resolve(argv[++i]!);
+    else if (argv[i] === '--max-restarts' && argv[i + 1])  maxRestarts = parseInt(argv[++i]!, 10);
+    else if (argv[i] === '--restart-window' && argv[i + 1]) windowMs = parseInt(argv[++i]!, 10) * 1_000;
+  }
+  return { configPath, maxRestarts, windowMs };
+}
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+/** Read sessionsDir from the agent config JSON — only field the watchdog needs. */
+export function readSessionsDir(configPath: string): string {
+  const obj = JSON.parse(fs.readFileSync(configPath, 'utf-8')) as Record<string, unknown>;
+  const s = obj['sessionsDir'] as string | undefined;
+  if (!s) throw new Error(`[watchdog] config '${configPath}' missing sessionsDir`);
+  return path.isAbsolute(s) ? s : path.resolve(path.dirname(configPath), s);
+}
+
+/** Last entry from the module-load-journal JSONL file, or null if empty/absent. */
+export function lastJournalEntry(sessionsDir: string): ModuleLoadJournalEntry | null {
+  try {
+    const lines = fs.readFileSync(path.join(sessionsDir, '.module-load-journal'), 'utf-8')
+      .trim().split('\n');
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const l = lines[i]?.trim();
+      if (l) return JSON.parse(l) as ModuleLoadJournalEntry;
+    }
+  } catch { /* file absent or empty */ }
+  return null;
+}
+
+/** True if the runtime's heartbeat timestamp is stale (>180s old). */
+export function isHeartbeatStale(sessionsDir: string): boolean {
+  try {
+    const ts = parseInt(fs.readFileSync(
+      path.join(sessionsDir, '.watchdog-heartbeat'), 'utf-8').trim(), 10);
+    return !isNaN(ts) && Date.now() - ts > HEARTBEAT_STALE_MS;
+  } catch { return false; } // file not yet written — not stale
+}
+
+function fmtExit(code: number | null, signal: string | null): string {
+  return `code=${code ?? 'null'} signal=${signal ?? 'none'}`;
+}
+
+/**
+ * Quarantine the last-loaded module (if any) and write recovery.json.
+ * Called on crash or hang before restarting.
+ */
+export function handleCrash(
+  sessionsDir: string, manifestDir: string,
+  code: number | null, signal: string | null,
+  reason: 'crash' | 'hang' | 'oom', restartCount: number,
+): void {
+  const entry = lastJournalEntry(sessionsDir);
+  let quarantined: string | null = null;
+  if (entry?.action === 'load') {
+    quarantined = entry.moduleId;
+    try {
+      quarantineModule(path.join(manifestDir, 'manifest.json'), entry.moduleId,
+        `${reason}: ${fmtExit(code, signal)}`);
+      console.error(`[watchdog] quarantined module '${entry.moduleId}' (${reason})`);
+    } catch (err) { console.error('[watchdog] quarantine failed:', err); }
+  }
+  const info: RecoveryInfo = {
+    timestamp: Date.now(), reason, exitCode: code, signal,
+    quarantinedModule: quarantined,
+    error: reason === 'hang'
+      ? 'Process heartbeat stale >180s — killed as hung'
+      : `Process exited with ${fmtExit(code, signal)}`,
+    restartCount,
+  };
+  fs.writeFileSync(path.join(sessionsDir, '.recovery.json'), JSON.stringify(info, null, 2));
+  console.error('[watchdog] recovery.json written');
+}
+
+export function waitForExit(child: ChildProcess): Promise<{ code: number | null; signal: string | null }> {
+  return new Promise((resolve) => { child.on('exit', (c, s) => resolve({ code: c, signal: s ?? null })); });
+}
+
+// ─── Main Loop ────────────────────────────────────────────────────────────────
+
+export async function run(opts: WatchdogOptions): Promise<void> {
+  const sessionsDir = readSessionsDir(opts.configPath);
+  const manifestDir = path.join(sessionsDir, 'modules');
+  fs.mkdirSync(manifestDir, { recursive: true });
+
+  let restarts = 0, windowStart = Date.now();
+  let current: ChildProcess | null = null;
+  let hangKilled = false;
+
+  // Forward SIGINT/SIGTERM to child; force-kill if it doesn't exit within 10s
+  for (const sig of ['SIGINT', 'SIGTERM'] as const) {
+    process.on(sig, () => {
+      console.log(`[watchdog] ${sig} — forwarding to child`);
+      current?.kill(sig);
+      setTimeout(() => { current?.kill('SIGKILL'); process.exit(0); }, 10_000).unref();
+    });
+  }
+
+  while (true) {
+    if (Date.now() - windowStart > opts.windowMs) { restarts = 0; windowStart = Date.now(); }
+    if (restarts >= opts.maxRestarts) {
+      console.error(`[watchdog] exceeded max restarts (${opts.maxRestarts}) in window — fatal`);
+      process.exit(1);
+    }
+
+    hangKilled = false;
+    console.log(`[watchdog] spawning runtime (attempt ${restarts + 1}/${opts.maxRestarts})`);
+
+    // stdio: 'inherit' — child shares our file descriptors (stdout/stderr passthrough)
+    const child = spawn('node', [MAIN_JS, opts.configPath], { stdio: 'inherit' });
+    current = child;
+    console.log(`[watchdog] runtime pid=${child.pid}`);
+
+    // Heartbeat monitor — kill child if it stops writing the heartbeat file
+    const hbTimer = setInterval(() => {
+      if (isHeartbeatStale(sessionsDir)) {
+        console.error('[watchdog] heartbeat stale — killing hung runtime');
+        hangKilled = true;
+        handleCrash(sessionsDir, manifestDir, null, 'SIGKILL', 'hang', restarts);
+        child.kill('SIGKILL');
+      }
+    }, HEARTBEAT_CHECK_MS);
+
+    const { code, signal } = await waitForExit(child);
+    clearInterval(hbTimer);
+    current = null;
+
+    if (code === 0) { console.log('[watchdog] runtime exited cleanly — shutting down'); process.exit(0); }
+
+    if (!hangKilled) {
+      console.error(`[watchdog] runtime crashed (${fmtExit(code, signal)})`);
+      handleCrash(sessionsDir, manifestDir, code, signal, 'crash', restarts);
+    }
+    restarts++;
+    await new Promise((r) => setTimeout(r, 2_000)); // brief cooldown before restart
+  }
+}
+
+// ─── Entry Point ──────────────────────────────────────────────────────────────
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  run(parseArgs(process.argv.slice(2))).catch((err: unknown) => {
+    console.error('[watchdog] fatal error:', err);
+    process.exit(1);
+  });
+}
