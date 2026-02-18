@@ -13,6 +13,10 @@
  * - JSON-serialisable — no functions, no Buffers
  */
 
+import type { SchedulerConfig } from '../scheduler/index.js';
+
+export type { SchedulerConfig };
+
 // ─── Persona ──────────────────────────────────────────────────────────────────
 
 /**
@@ -143,4 +147,7 @@ export interface AgentConfig {
    * Optional — most cases are handled by prefix inference.
    */
   providerAliases?: Record<string, string>;
+
+  /** Scheduler configuration (M7). Optional — scheduler is disabled if absent. */
+  scheduler?: SchedulerConfig;
 }
