@@ -26,6 +26,7 @@
 
 import type { EventBus } from '../core/event-bus.js';
 import { MessageReceivedEvent, MessageSendEvent, ErrorEvent } from '../core/event-types.js';
+import type { ContentPart } from '../core/event-types.js';
 import type { ModelRouter } from '../providers/index.js';
 import type { SessionManager } from '../sessions/index.js';
 import type { ToolRegistry } from '../tools/index.js';
@@ -158,6 +159,7 @@ export class AgentRuntime {
     if (slashResult !== null) return;
 
     // ── 4. Add user message ────────────────────────────────────────────────
+    // buildUserContent returns string for text-only messages, ContentPart[] for images
     const userContent = this.buildUserContent(event);
     this.sessionManager.addMessage(sessionKey, {
       role: 'user',
@@ -322,13 +324,41 @@ export class AgentRuntime {
     return responseText;
   }
 
-  private buildUserContent(event: MessageReceivedEvent): string {
-    const parts: string[] = [event.content];
+  /**
+   * Build the user message content from a MessageReceivedEvent.
+   *
+   * - No media: plain string (text only)
+   * - Image media: ContentPart[] with text + image parts
+   * - Audio/document media: plain string with placeholder text
+   *   (M-future: whisper transcription for voice messages)
+   */
+  private buildUserContent(event: MessageReceivedEvent): string | ContentPart[] {
+    const { media } = event;
 
-    if (event.media) {
-      parts.push(`\n[Media attachment: ${event.media.type}, ${event.media.data.length} bytes]`);
+    if (!media) {
+      return event.content;
     }
 
-    return parts.join('');
+    if (media.type.startsWith('image/')) {
+      // Multi-modal: build ContentPart[] with text + image
+      const parts: ContentPart[] = [];
+      if (event.content) {
+        parts.push({ type: 'text', text: event.content });
+      }
+      parts.push({
+        type: 'image',
+        imageBase64: media.data.toString('base64'),
+        mimeType: media.type,
+      });
+      return parts;
+    }
+
+    if (media.type.startsWith('audio/')) {
+      // TODO M-future: whisper transcription for voice messages
+      return `${event.content}\n[Voice message: ${media.data.length} bytes, ${media.type}]`.trim();
+    }
+
+    // Documents and other attachments: text placeholder
+    return `${event.content}\n[Attachment: ${media.type}, ${media.data.length} bytes]`.trim();
   }
 }

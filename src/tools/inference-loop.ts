@@ -32,7 +32,7 @@ import type { SessionMessage } from '../sessions/index.js';
 import type { ModelRouter, InferenceResult, InferenceChunk } from '../providers/index.js';
 import type { Message, ToolResult as ProviderToolResult } from '../providers/index.js';
 import type { EventBus, ToolCall } from '../core/index.js';
-import { ToolCallEvent, ToolResultEvent, InferenceChunkEvent } from '../core/index.js';
+import { ToolCallEvent, ToolResultEvent, InferenceChunkEvent, messageToText } from '../core/index.js';
 import type { ToolRegistry } from './registry.js';
 import type { ToolContext } from './types.js';
 
@@ -189,7 +189,7 @@ export class InferenceLoop {
     for (let i = finalHistory.length - 1; i >= 0; i--) {
       const msg = finalHistory[i];
       if (msg && msg.role === 'assistant' && msg.content) {
-        return msg.content;
+        return messageToText(msg.content);
       }
     }
     return '';

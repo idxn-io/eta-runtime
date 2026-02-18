@@ -18,6 +18,7 @@
  */
 
 import type { ToolDefinition, ToolResult } from '../tools/types.js';
+import { messageToText } from '../core/index.js';
 import type { SessionManager } from '../sessions/index.js';
 import type { SubAgentManager } from './manager.js';
 
@@ -298,7 +299,7 @@ function subagentHistoryTool(
       const history = sessionManager.getHistory(run.sessionKey);
       const messages = history.slice(-limit).map((m) => ({
         role: m.role,
-        content: m.content.slice(0, 1000), // truncate long messages
+        content: messageToText(m.content).slice(0, 1000), // truncate long messages
         toolCalls: m.toolCalls?.map((tc) => ({ id: tc.id, name: tc.name })),
       }));
 

@@ -18,6 +18,44 @@
 
 import { BaseEvent } from './events.js';
 
+// ─── Multi-Modal Content ──────────────────────────────────────────────────────
+
+/**
+ * A single part in a multi-modal message.
+ * Text parts carry the message text; image parts carry base64-encoded image data.
+ */
+export interface ContentPart {
+  type: 'text' | 'image';
+  /** For type: 'text' — the text content */
+  text?: string;
+  /** For type: 'image' — base64-encoded image bytes */
+  imageBase64?: string;
+  /** For type: 'image' — MIME type, e.g. "image/jpeg" */
+  mimeType?: string;
+}
+
+/**
+ * Message content — either a plain string (text-only) or an array of parts
+ * for multi-modal messages (text + images).
+ *
+ * The string form is the default for backwards compatibility.
+ * The array form is used when a message carries image attachments.
+ */
+export type MessageContent = string | ContentPart[];
+
+/**
+ * Extract plain text from a message content value, ignoring image parts.
+ * Use this anywhere that needs a string representation of the content
+ * (e.g. token estimation, compaction summaries, logging).
+ */
+export function messageToText(content: MessageContent): string {
+  if (typeof content === 'string') return content;
+  return content
+    .filter((p) => p.type === 'text')
+    .map((p) => p.text ?? '')
+    .join('');
+}
+
 // ─── Media Attachment ─────────────────────────────────────────────────────────
 
 /** Attached media payload. Mirrors the architecture doc's media-as-first-class pattern. */
@@ -84,7 +122,8 @@ export class MessageSendEvent extends BaseEvent {
 /** Single message in the conversation history sent to a model */
 export interface ConversationMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
-  content: string;
+  /** Text or multi-modal content. Use messageToText() when a string is required. */
+  content: MessageContent;
   toolCallId?: string;
   name?: string;
 }

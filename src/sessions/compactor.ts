@@ -24,7 +24,7 @@
  * - No embedding-based recall (M10)
  */
 
-import { EventBus } from '../core/index.js';
+import { EventBus, messageToText } from '../core/index.js';
 import { SessionCompactedEvent } from './session-events.js';
 import { TokenEstimator } from './token-estimator.js';
 import type { Session, SessionMessage, SessionConfig, CompactionResult } from './types.js';
@@ -156,7 +156,7 @@ export class Compactor {
     router: ModelRouter,
   ): Promise<string> {
     const conversationText = messages
-      .map(m => `[${m.role.toUpperCase()}]: ${m.content}`)
+      .map(m => `[${m.role.toUpperCase()}]: ${messageToText(m.content)}`)
       .join('\n\n');
 
     const prompt =

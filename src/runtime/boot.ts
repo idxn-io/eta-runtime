@@ -41,7 +41,7 @@ import { EventBus } from '../core/event-bus.js';
 import type { RecoveryInfo } from '../watchdog/types.js';
 import { ModelRouter, AnthropicProvider, OpenAICompatProvider } from '../providers/index.js';
 import { SessionStore, SessionManager, TokenEstimator } from '../sessions/index.js';
-import { ToolRegistry, registerCoreTools, createMessageTool } from '../tools/index.js';
+import { ToolRegistry, registerCoreTools, createMessageTool, createImageTool } from '../tools/index.js';
 import {
   BrowserChannelPlugin,
   TelegramChannelPlugin,
@@ -308,6 +308,12 @@ export async function boot(configPath: string): Promise<BootResult> {
   );
   toolRegistry.register(messageTool);
   console.log('[boot] registered message tool');
+
+  // ── 11c. Register image tool with model router ────────────────────────────
+  // The image tool makes one-shot inference calls with vision-capable models.
+  const imageTool = createImageTool(modelRouter, config.model);
+  toolRegistry.register(imageTool);
+  console.log('[boot] registered image tool');
 
   // ── 12. Start scheduler + auto-create heartbeat ───────────────────────────
   if (scheduler !== null && jobStore !== null && config.scheduler) {

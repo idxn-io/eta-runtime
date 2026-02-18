@@ -31,7 +31,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 // Core
-import { EventBus } from '../core/index.js';
+import { EventBus, messageToText } from '../core/index.js';
 
 // Providers
 import { OpenAICompatProvider } from '../providers/openai-compat.js';
@@ -343,11 +343,11 @@ describe.skipIf(!hasKey)('Integration: session compaction end-to-end', () => {
       const summaryMsg = afterHistory.find(
         (m) =>
           m.role === 'system' &&
-          m.content.includes('[Conversation summary'),
+          messageToText(m.content).includes('[Conversation summary'),
       );
       expect(summaryMsg).toBeDefined();
       // Summary body must not be empty
-      const summaryBody = summaryMsg!.content.split('\n\n').slice(1).join('\n\n').trim();
+      const summaryBody = messageToText(summaryMsg!.content).split('\n\n').slice(1).join('\n\n').trim();
       expect(summaryBody.length).toBeGreaterThan(0);
     },
     45_000, // compaction involves one extra API call for the summary
