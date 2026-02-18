@@ -1,0 +1,649 @@
+/**
+ * src/channels/telegram/plugin.ts
+ *
+ * Telegram channel plugin for µOrchestrator.
+ *
+ * Uses grammY (https://grammy.dev) for the Bot API — long polling only.
+ * No webhooks, no web servers; works behind NAT and firewalls.
+ *
+ * Message flow (inbound):
+ *   Telegram update → grammY handler → allowlist check → media download
+ *   → MessageReceivedEvent → event bus → agent runtime
+ *
+ * Message flow (outbound):
+ *   event bus → MessageSendEvent → handleSend → format HTML
+ *   → bot.api.sendMessage (with optional InlineKeyboard)
+ *
+ * Streaming (edit-based):
+ *   InferenceChunkEvent → accumulate delta → debounced editMessageText
+ *   On final MessageSendEvent → cancel timer → editMessageText with complete text
+ *
+ * Auth: user ID allowlist. Messages from unlisted IDs are silently dropped.
+ *
+ * Dependency rule: imports only from core/ and sibling files.
+ * Must NOT import from providers/, sessions/, or tools/.
+ */
+
+import { Bot, InlineKeyboard } from 'grammy';
+import type { Context, Filter } from 'grammy';
+import type { EventBus, Unsubscribe } from '../../core/event-bus.js';
+import {
+  MessageReceivedEvent,
+  MessageSendEvent,
+  InferenceChunkEvent,
+} from '../../core/event-types.js';
+import type { MediaAttachment } from '../../core/event-types.js';
+import type { ChannelCapabilities, ChannelPlugin } from '../types.js';
+import { markdownToTelegramHtml, splitMessage } from './formatter.js';
+
+// ─── Config ───────────────────────────────────────────────────────────────────
+
+export interface TelegramChannelConfig {
+  /** Bot token from @BotFather */
+  token: string;
+
+  /**
+   * Telegram user IDs allowed to interact with this bot.
+   * Any message from an ID not in this list is silently dropped.
+   */
+  allowlist: readonly number[];
+
+  /**
+   * Debounce interval (ms) between streaming edits.
+   * Default: 500. Lower = more responsive, higher = fewer API calls.
+   * Telegram's edit rate limit is ~20 edits/min per chat.
+   */
+  streamDebounceMs?: number;
+}
+
+// ─── Telegram-specific send extras ───────────────────────────────────────────
+
+/**
+ * Optional Telegram-specific fields that callers may attach to a
+ * MessageSendEvent before emitting it on the bus.
+ *
+ * The base MessageSendEvent is defined in core/ and has no platform-specific
+ * fields. Rather than modifying core types, we use an intersection type with
+ * an `as` cast at the point of consumption. This is a deliberate trade-off:
+ * the plugin owns the contract for its own extras; nothing else needs to know.
+ */
+interface TelegramSendExtras {
+  /** Explicit chatId override. Falls back to the userId→chatId lookup map. */
+  readonly chatId?: number;
+  /** Inline keyboard layout — rows of {text, callbackData} button descriptors */
+  readonly buttons?: ReadonlyArray<ReadonlyArray<{ text: string; callbackData: string }>>;
+  /** Telegram message ID to reply to (triggers the reply bubble in the UI) */
+  readonly replyToMessageId?: number;
+}
+
+type TelegramMessageSendEvent = MessageSendEvent & TelegramSendExtras;
+
+// ─── Internal streaming state ─────────────────────────────────────────────────
+
+interface StreamState {
+  chatId: number;
+  /** ID of the placeholder message sent on first chunk */
+  messageId: number;
+  /** Accumulated text so far */
+  accumulated: string;
+  /** Pending debounce timer, if any */
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+// ─── Bot abstraction (enables injection in tests) ─────────────────────────────
+
+/**
+ * Minimal interface for the grammY Bot that the plugin needs.
+ * Using this interface rather than `Bot` directly lets tests inject a mock
+ * without going through vi.mock module-level hoisting.
+ */
+export interface BotLike {
+  api: {
+    sendMessage(
+      chatId: number,
+      text: string,
+      other?: Record<string, unknown>,
+    ): Promise<{ message_id: number }>;
+    editMessageText(
+      chatId: number,
+      messageId: number,
+      text: string,
+      other?: Record<string, unknown>,
+    ): Promise<unknown>;
+    setMessageReaction(
+      chatId: number,
+      messageId: number,
+      reaction: Array<{ type: 'emoji'; emoji: string }>,
+    ): Promise<unknown>;
+    getFile(fileId: string): Promise<{ file_path?: string }>;
+  };
+  /** Register a typed message handler */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  on(filter: string, handler: (ctx: any) => Promise<void>): void;
+  /** Start long polling — resolves only when stopped */
+  start(): Promise<void>;
+  /** Stop long polling */
+  stop(): Promise<void>;
+  /** True if polling is active */
+  isRunning(): boolean;
+}
+
+// ─── TelegramChannelPlugin ────────────────────────────────────────────────────
+
+export class TelegramChannelPlugin implements ChannelPlugin {
+  readonly id = 'telegram' as const;
+
+  private readonly config: TelegramChannelConfig;
+  private readonly debounceMs: number;
+
+  /**
+   * The grammY Bot instance (or an injected mock).
+   * Null until start() is called, null again after stop().
+   */
+  private bot: BotLike | null = null;
+
+  /** Optional factory for injecting a test double. When undefined, creates a real Bot. */
+  private readonly botFactory: ((token: string) => BotLike) | undefined;
+
+  /** Event bus reference — set in start(), cleared in stop() */
+  private bus: EventBus | null = null;
+
+  /** Unsubscribe callbacks for bus subscriptions registered in start() */
+  private unsubs: Unsubscribe[] = [];
+
+  /**
+   * Map userId (string) → chatId (number).
+   * Populated whenever a user sends a message; used to route outbound messages.
+   * In Telegram DMs, chatId === userId, but we track it explicitly in case
+   * the bot is later extended to support group chats.
+   */
+  private readonly userChatMap = new Map<string, number>();
+
+  /**
+   * Active streaming sessions: sessionKey → StreamState.
+   * Created on first InferenceChunkEvent; destroyed on final MessageSendEvent.
+   */
+  private readonly activeStreams = new Map<string, StreamState>();
+
+  /**
+   * @param config   Plugin configuration
+   * @param botFactory  Optional factory — pass a mock in tests instead of a
+   *                    real grammY Bot. When omitted, `new Bot(token)` is used.
+   */
+  constructor(
+    config: TelegramChannelConfig,
+    botFactory?: (token: string) => BotLike,
+  ) {
+    this.config = config;
+    this.debounceMs = config.streamDebounceMs ?? 500;
+    this.botFactory = botFactory;
+  }
+
+  // ─── Lifecycle ───────────────────────────────────────────────────────────
+
+  async start(bus: EventBus): Promise<void> {
+    this.bus = bus;
+
+    // Create the bot (or use the injected factory)
+    this.bot = this.botFactory
+      ? this.botFactory(this.config.token)
+      : (new Bot(this.config.token) as unknown as BotLike);
+
+    // Register inbound handlers BEFORE starting polling so no updates are lost
+    this.registerBotHandlers();
+
+    // Subscribe to outbound events on the bus
+    const unsubSend = bus.subscribe(MessageSendEvent, (event) => {
+      void this.handleSend(event);
+    });
+    const unsubChunk = bus.subscribe(InferenceChunkEvent, (event) => {
+      void this.handleChunk(event);
+    });
+    this.unsubs = [unsubSend, unsubChunk];
+
+    // Start long polling — do NOT await; the promise only resolves when stopped.
+    // Errors during polling are logged but never re-thrown to the event bus.
+    this.bot.start().catch((err: unknown) => {
+      console.error('[telegram] long polling error:', err);
+    });
+  }
+
+  async stop(): Promise<void> {
+    // Unsubscribe from bus first — no more events processed after this point
+    for (const unsub of this.unsubs) unsub();
+    this.unsubs = [];
+    this.bus = null;
+
+    // Cancel any pending debounce timers
+    for (const [, state] of this.activeStreams) {
+      if (state.timer !== null) clearTimeout(state.timer);
+    }
+    this.activeStreams.clear();
+
+    if (this.bot !== null) {
+      if (this.bot.isRunning()) {
+        await this.bot.stop();
+      }
+      this.bot = null;
+    }
+  }
+
+  // ─── Capabilities ────────────────────────────────────────────────────────
+
+  capabilities(): ChannelCapabilities {
+    return {
+      reactions: true,
+      inlineButtons: true,
+      streaming: true,
+      mediaTypes: ['audio', 'image', 'document'],
+      formatting: 'html',
+    };
+  }
+
+  // ─── Bot handler registration ─────────────────────────────────────────────
+
+  private registerBotHandlers(): void {
+    if (this.bot === null) return;
+
+    // Text messages
+    this.bot.on('message:text', (ctx: Filter<Context, 'message:text'>) => {
+      return this.handleTextMessage(ctx);
+    });
+
+    // Voice notes
+    this.bot.on('message:voice', (ctx: Filter<Context, 'message:voice'>) => {
+      return this.handleVoiceMessage(ctx);
+    });
+
+    // Photos (album or single)
+    this.bot.on('message:photo', (ctx: Filter<Context, 'message:photo'>) => {
+      return this.handlePhotoMessage(ctx);
+    });
+
+    // Documents (generic files)
+    this.bot.on('message:document', (ctx: Filter<Context, 'message:document'>) => {
+      return this.handleDocumentMessage(ctx);
+    });
+
+    // Inline keyboard button presses
+    this.bot.on('callback_query:data', (ctx: Filter<Context, 'callback_query:data'>) => {
+      return this.handleCallbackQuery(ctx);
+    });
+  }
+
+  // ─── Inbound handlers ────────────────────────────────────────────────────
+
+  private isAllowed(userId: number): boolean {
+    return this.config.allowlist.includes(userId);
+  }
+
+  private rememberUser(userId: number, chatId: number): void {
+    this.userChatMap.set(userId.toString(), chatId);
+  }
+
+  private buildSessionKey(userId: number): string {
+    // Deterministic session key scopes this user's inference stream
+    return `telegram:${userId}`;
+  }
+
+  private emitReceived(
+    userId: number,
+    chatId: number,
+    messageId: number,
+    content: string,
+    media?: MediaAttachment,
+    replyTo?: string,
+  ): void {
+    if (this.bus === null) return;
+    const sessionKey = this.buildSessionKey(userId);
+    const event = new MessageReceivedEvent(
+      'telegram',
+      userId.toString(),
+      content,
+      media,
+      replyTo,
+      'telegram-plugin',
+      sessionKey,
+    );
+    // Store Telegram-specific metadata on the event object for downstream
+    // consumers that understand the telegram channel.
+    // This is an escape hatch; the core event type has no metadata field.
+    // We go through `unknown` to satisfy TypeScript's type-overlap check.
+    (event as unknown as Record<string, unknown>)['metadata'] = {
+      messageId,
+      chatId,
+    };
+    void this.bus.emit(event);
+  }
+
+  private async handleTextMessage(ctx: Filter<Context, 'message:text'>): Promise<void> {
+    const userId = ctx.from?.id;
+    if (userId === undefined || !this.isAllowed(userId)) return;
+
+    const chatId = ctx.chat.id;
+    this.rememberUser(userId, chatId);
+
+    const replyTo = ctx.message.reply_to_message?.message_id?.toString();
+
+    this.emitReceived(
+      userId,
+      chatId,
+      ctx.message.message_id,
+      ctx.message.text,
+      undefined,
+      replyTo,
+    );
+  }
+
+  private async handleVoiceMessage(ctx: Filter<Context, 'message:voice'>): Promise<void> {
+    const userId = ctx.from?.id;
+    if (userId === undefined || !this.isAllowed(userId)) return;
+
+    const chatId = ctx.chat.id;
+    this.rememberUser(userId, chatId);
+
+    let media: MediaAttachment | undefined;
+    try {
+      media = await this.downloadFile(ctx.message.voice.file_id, 'audio/ogg');
+    } catch (err) {
+      console.error('[telegram] failed to download voice file:', err);
+    }
+
+    this.emitReceived(
+      userId,
+      chatId,
+      ctx.message.message_id,
+      ctx.message.caption ?? '',
+      media,
+      ctx.message.reply_to_message?.message_id?.toString(),
+    );
+  }
+
+  private async handlePhotoMessage(ctx: Filter<Context, 'message:photo'>): Promise<void> {
+    const userId = ctx.from?.id;
+    if (userId === undefined || !this.isAllowed(userId)) return;
+
+    const chatId = ctx.chat.id;
+    this.rememberUser(userId, chatId);
+
+    // Use the largest available photo size
+    const photos = ctx.message.photo;
+    const largest = photos[photos.length - 1];
+
+    let media: MediaAttachment | undefined;
+    if (largest) {
+      try {
+        media = await this.downloadFile(largest.file_id, 'image/jpeg');
+      } catch (err) {
+        console.error('[telegram] failed to download photo:', err);
+      }
+    }
+
+    this.emitReceived(
+      userId,
+      chatId,
+      ctx.message.message_id,
+      ctx.message.caption ?? '',
+      media,
+      ctx.message.reply_to_message?.message_id?.toString(),
+    );
+  }
+
+  private async handleDocumentMessage(ctx: Filter<Context, 'message:document'>): Promise<void> {
+    const userId = ctx.from?.id;
+    if (userId === undefined || !this.isAllowed(userId)) return;
+
+    const chatId = ctx.chat.id;
+    this.rememberUser(userId, chatId);
+
+    const doc = ctx.message.document;
+    const mimeType = doc.mime_type ?? 'application/octet-stream';
+
+    let media: MediaAttachment | undefined;
+    try {
+      media = await this.downloadFile(doc.file_id, mimeType, doc.file_name);
+    } catch (err) {
+      console.error('[telegram] failed to download document:', err);
+    }
+
+    this.emitReceived(
+      userId,
+      chatId,
+      ctx.message.message_id,
+      ctx.message.caption ?? '',
+      media,
+      ctx.message.reply_to_message?.message_id?.toString(),
+    );
+  }
+
+  private async handleCallbackQuery(
+    ctx: Filter<Context, 'callback_query:data'>,
+  ): Promise<void> {
+    const userId = ctx.from?.id;
+    if (userId === undefined || !this.isAllowed(userId)) return;
+
+    const chatId = ctx.callbackQuery.message?.chat.id;
+    if (chatId === undefined) return;
+
+    this.rememberUser(userId, chatId);
+
+    // Emit the callback data as a text message event
+    this.emitReceived(
+      userId,
+      chatId,
+      ctx.callbackQuery.message?.message_id ?? 0,
+      ctx.callbackQuery.data,
+    );
+
+    // Acknowledge the callback so Telegram removes the loading indicator
+    await ctx.answerCallbackQuery();
+  }
+
+  // ─── File download ───────────────────────────────────────────────────────
+
+  private async downloadFile(
+    fileId: string,
+    mimeType: string,
+    filename?: string,
+  ): Promise<MediaAttachment> {
+    if (this.bot === null) throw new Error('bot not started');
+
+    const fileInfo = await this.bot.api.getFile(fileId);
+    if (!fileInfo.file_path) throw new Error(`no file_path for fileId ${fileId}`);
+
+    // Extract the token from config for the download URL
+    const url = `https://api.telegram.org/file/bot${this.config.token}/${fileInfo.file_path}`;
+    const resp = await fetch(url);
+    if (!resp.ok) throw new Error(`download failed: HTTP ${resp.status}`);
+
+    const data = Buffer.from(await resp.arrayBuffer());
+    return { type: mimeType, data, filename };
+  }
+
+  // ─── Outbound: MessageSendEvent ───────────────────────────────────────────
+
+  /**
+   * Deliver an outbound message to a Telegram user.
+   *
+   * Checks event.channel === 'telegram' (or empty string for broadcast).
+   * Looks up chatId from the userChatMap, or uses event.chatId override.
+   * Formats content as HTML, splits at 4096 chars, sends via Bot API.
+   */
+  async handleSend(event: MessageSendEvent): Promise<void> {
+    if (event.channel !== 'telegram' && event.channel !== '') return;
+    if (this.bot === null) return;
+
+    const tgEvent = event as TelegramMessageSendEvent;
+
+    // Resolve chatId — explicit override wins, then map lookup, then parse userId
+    const chatId =
+      tgEvent.chatId ??
+      this.userChatMap.get(event.userId) ??
+      parseInt(event.userId, 10);
+
+    if (isNaN(chatId)) {
+      console.error('[telegram] cannot resolve chatId for userId:', event.userId);
+      return;
+    }
+
+    // If there's an active stream for this session, finalize it instead of
+    // sending a fresh message — edit the placeholder with the complete text.
+    const sessionKey = this.buildSessionKey(parseInt(event.userId, 10) || 0);
+    const stream = this.activeStreams.get(sessionKey);
+
+    if (stream !== null && stream !== undefined && stream.chatId === chatId) {
+      // Cancel pending debounce
+      if (stream.timer !== null) {
+        clearTimeout(stream.timer);
+        stream.timer = null;
+      }
+      this.activeStreams.delete(sessionKey);
+
+      // Edit the placeholder with the final formatted content
+      const html = markdownToTelegramHtml(event.content);
+      try {
+        await this.bot.api.editMessageText(chatId, stream.messageId, html, {
+          parse_mode: 'HTML',
+        });
+      } catch (err) {
+        // Message may have been deleted or too old — fall through to send new
+        console.error('[telegram] editMessageText failed (finalizing stream):', err);
+        await this.sendNewMessage(chatId, event.content, tgEvent);
+      }
+      return;
+    }
+
+    await this.sendNewMessage(chatId, event.content, tgEvent);
+  }
+
+  private async sendNewMessage(
+    chatId: number,
+    content: string,
+    tgEvent: TelegramMessageSendEvent,
+  ): Promise<void> {
+    if (this.bot === null) return;
+
+    const html = markdownToTelegramHtml(content);
+    const chunks = splitMessage(html);
+
+    for (let i = 0; i < chunks.length; i++) {
+      const isLast = i === chunks.length - 1;
+      const other: Record<string, unknown> = { parse_mode: 'HTML' };
+
+      if (tgEvent.replyToMessageId !== undefined && i === 0) {
+        other['reply_parameters'] = { message_id: tgEvent.replyToMessageId };
+      }
+
+      if (isLast && tgEvent.buttons !== undefined && tgEvent.buttons.length > 0) {
+        const kb = new InlineKeyboard();
+        for (const row of tgEvent.buttons) {
+          for (const btn of row) {
+            kb.text(btn.text, btn.callbackData);
+          }
+          kb.row();
+        }
+        other['reply_markup'] = kb;
+      }
+
+      try {
+        await this.bot.api.sendMessage(chatId, chunks[i] ?? '', other);
+      } catch (err) {
+        console.error(`[telegram] sendMessage failed (chunk ${i + 1}/${chunks.length}):`, err);
+      }
+    }
+  }
+
+  // ─── Streaming (InferenceChunkEvent) ─────────────────────────────────────
+
+  private async handleChunk(event: InferenceChunkEvent): Promise<void> {
+    if (this.bot === null) return;
+
+    const sessionKey = event.sessionKey;
+    if (!sessionKey) return;
+
+    // Derive chatId from the session key (format: "telegram:<userId>")
+    const chatId = this.resolveChatIdFromSession(sessionKey);
+    if (chatId === null) return;
+
+    let state = this.activeStreams.get(sessionKey);
+
+    if (state === undefined) {
+      // First chunk — send the initial placeholder message
+      try {
+        const sent = await this.bot.api.sendMessage(chatId, '…');
+        state = {
+          chatId,
+          messageId: sent.message_id,
+          accumulated: '',
+          timer: null,
+        };
+        this.activeStreams.set(sessionKey, state);
+      } catch (err) {
+        console.error('[telegram] failed to send streaming placeholder:', err);
+        return;
+      }
+    }
+
+    state.accumulated += event.delta;
+
+    // Schedule a debounced edit
+    if (state.timer !== null) clearTimeout(state.timer);
+    state.timer = setTimeout(() => {
+      void this.flushStreamEdit(sessionKey);
+    }, this.debounceMs);
+  }
+
+  private async flushStreamEdit(sessionKey: string): Promise<void> {
+    if (this.bot === null) return;
+    const state = this.activeStreams.get(sessionKey);
+    if (state === undefined) return;
+    state.timer = null;
+
+    const html = markdownToTelegramHtml(state.accumulated);
+    try {
+      await this.bot.api.editMessageText(state.chatId, state.messageId, html, {
+        parse_mode: 'HTML',
+      });
+    } catch (err) {
+      // Throttling or deleted message — log and continue accumulating
+      console.error('[telegram] editMessageText during stream failed:', err);
+    }
+  }
+
+  /**
+   * Resolve a chatId from a session key of the form "telegram:<userId>".
+   * Falls back to the userChatMap. Returns null if the chatId cannot be determined.
+   */
+  private resolveChatIdFromSession(sessionKey: string): number | null {
+    const prefix = 'telegram:';
+    if (sessionKey.startsWith(prefix)) {
+      const userId = sessionKey.slice(prefix.length);
+      const mapped = this.userChatMap.get(userId);
+      if (mapped !== undefined) return mapped;
+
+      const parsed = parseInt(userId, 10);
+      if (!isNaN(parsed)) return parsed;
+    }
+    return null;
+  }
+
+  // ─── Reactions ───────────────────────────────────────────────────────────
+
+  /**
+   * Set an emoji reaction on a message.
+   * Exposed as a public utility for the agent runtime.
+   */
+  async react(chatId: number, messageId: number, emoji: string): Promise<void> {
+    if (this.bot === null) {
+      console.error('[telegram] react() called before start()');
+      return;
+    }
+    try {
+      await this.bot.api.setMessageReaction(chatId, messageId, [
+        { type: 'emoji', emoji },
+      ]);
+    } catch (err) {
+      console.error('[telegram] setMessageReaction failed:', err);
+    }
+  }
+}
