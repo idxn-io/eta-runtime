@@ -104,7 +104,7 @@ export class AgentRuntime {
         new MessageSendEvent(
           event.channel,
           event.userId,
-          '⚠️ An error occurred processing your message. Please try again.',
+          `⚠️ Error: ${error.message.slice(0, 200)}`,
           undefined,
           undefined,
           SOURCE,

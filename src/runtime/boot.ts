@@ -236,8 +236,19 @@ export async function boot(configPath: string): Promise<BootResult> {
         console.error(`[boot] error stopping channel '${channel.id}':`, err);
       }
     }
+    clearInterval(healthTimer);
     console.log('[boot] shutdown complete');
   };
+
+  // ── 15. Health heartbeat — periodic log to prove the process is alive ────
+  const bootTime = Date.now();
+  const healthTimer = setInterval(() => {
+    const uptimeMin = Math.floor((Date.now() - bootTime) / 60_000);
+    const memMB = Math.round(process.memoryUsage().heapUsed / 1_048_576);
+    console.log(`[health] uptime=${uptimeMin}m heap=${memMB}MB pid=${process.pid}`);
+  }, 300_000); // every 5 minutes
+  // Don't let the health timer keep the process alive during shutdown
+  healthTimer.unref();
 
   return { bus, runtime, channels, scheduler, shutdown };
 }

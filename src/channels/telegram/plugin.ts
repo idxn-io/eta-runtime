@@ -201,11 +201,53 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     });
     this.unsubs = [unsubSend, unsubChunk];
 
-    // Start long polling — do NOT await; the promise only resolves when stopped.
-    // Errors during polling are logged but never re-thrown to the event bus.
-    this.bot.start().catch((err: unknown) => {
-      console.error('[telegram] long polling error:', err);
-    });
+    // Start long polling with auto-restart on failure.
+    // grammY's bot.start() resolves when bot.stop() is called.
+    // If it rejects (network error, auth failure), we restart after a delay.
+    this.startPollingWithRestart();
+  }
+
+  /**
+   * Start long polling with exponential backoff restart on failure.
+   * This is the stability core — the bot must survive network blips,
+   * Telegram API outages, and transient errors without human intervention.
+   */
+  private startPollingWithRestart(): void {
+    if (this.bot === null) return;
+
+    const MIN_RESTART_DELAY = 5_000;
+    const MAX_RESTART_DELAY = 300_000; // 5 minutes
+    let restartDelay = MIN_RESTART_DELAY;
+
+    const startPolling = (): void => {
+      if (this.bot === null) return; // stopped
+
+      this.bot.start().then(
+        () => {
+          // Normal stop (bot.stop() was called) — don't restart
+          console.log('[telegram] polling stopped normally');
+        },
+        (err: unknown) => {
+          if (this.bot === null) return; // stopped during error
+
+          console.error(`[telegram] polling failed, restarting in ${Math.round(restartDelay / 1000)}s:`, err);
+
+          setTimeout(() => {
+            if (this.bot === null) return; // stopped during delay
+            console.log('[telegram] restarting polling...');
+            restartDelay = Math.min(restartDelay * 2, MAX_RESTART_DELAY);
+            startPolling();
+          }, restartDelay);
+        },
+      );
+
+      // Reset backoff on successful connection (after a short warmup)
+      setTimeout(() => {
+        restartDelay = MIN_RESTART_DELAY;
+      }, 30_000);
+    };
+
+    startPolling();
   }
 
   async stop(): Promise<void> {
