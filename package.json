@@ -4,7 +4,7 @@
   "type": "module",
   "private": true,
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && cp -r src/channels/browser/static dist/channels/browser/static",
     "test": "vitest run",
     "test:watch": "vitest"
   },
@@ -16,6 +16,7 @@
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.76.0",
+    "esbuild": "^0.27.3",
     "grammy": "^1.40.0",
     "linkedom": "^0.18.12",
     "openai": "^6.22.0",
