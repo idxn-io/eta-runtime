@@ -51,6 +51,7 @@ import type { ChannelActions } from '../channels/types.js';
 import { AgentRuntime } from './agent-runtime.js';
 import { ContextBuilder } from './context-builder.js';
 import type { AgentConfig, ChannelConfig } from './types.js';
+import { VoiceTranscriber } from '../voice/index.js';
 import { JobStore, Scheduler, createCronTools } from '../scheduler/index.js';
 import type { CronJobDefinition, SchedulerConfig } from '../scheduler/index.js';
 import { ModuleLoader, createModuleTools } from '../modules/index.js';
@@ -260,7 +261,14 @@ export async function boot(configPath: string): Promise<BootResult> {
     console.log(`[boot] registered ${cronTools.length} cron tools`);
   }
 
-  // ── 9. Agent runtime ──────────────────────────────────────────────────────
+  // ── 9. Voice transcriber (optional, M14) ─────────────────────────────────
+  let voiceTranscriber: VoiceTranscriber | undefined;
+  if (config.voice?.enabled) {
+    voiceTranscriber = new VoiceTranscriber(config.voice.model);
+    console.log(`[boot] voice transcription enabled — model: ${config.voice.model ?? 'Xenova/whisper-tiny.en'}`);
+  }
+
+  // ── 10. Agent runtime ──────────────────────────────────────────────────────
   const runtime = new AgentRuntime(
     { ...config, workspaceDir },
     bus,
@@ -268,6 +276,7 @@ export async function boot(configPath: string): Promise<BootResult> {
     modelRouter,
     toolRegistry,
     contextBuilder,
+    voiceTranscriber,
   );
   runtime.subscribe();
   console.log('[boot] agent runtime subscribed to MessageReceivedEvent');

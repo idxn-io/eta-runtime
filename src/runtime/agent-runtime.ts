@@ -33,6 +33,7 @@ import type { ToolRegistry } from '../tools/index.js';
 import { InferenceLoop } from '../tools/index.js';
 import type { AgentConfig } from './types.js';
 import type { ContextBuilder } from './context-builder.js';
+import type { VoiceTranscriber } from '../voice/index.js';
 
 const SOURCE = 'agent-runtime';
 
@@ -49,6 +50,7 @@ export class AgentRuntime {
     private readonly modelRouter: ModelRouter,
     private readonly toolRegistry: ToolRegistry,
     private readonly contextBuilder: ContextBuilder,
+    private readonly voiceTranscriber?: VoiceTranscriber,
   ) {}
 
   // ─── Subscription ───────────────────────────────────────────────────────────
@@ -168,8 +170,8 @@ export class AgentRuntime {
     if (slashResult !== null) return;
 
     // ── 4. Add user message ────────────────────────────────────────────────
-    // buildUserContent returns string for text-only messages, ContentPart[] for images
-    const userContent = this.buildUserContent(event);
+    // buildUserContent returns string for text-only, ContentPart[] for images, async for voice
+    const userContent = await this.buildUserContent(event);
     this.sessionManager.addMessage(sessionKey, {
       role: 'user',
       content: userContent,
@@ -339,19 +341,19 @@ export class AgentRuntime {
    * Build the user message content from a MessageReceivedEvent.
    *
    * - No media: plain string (text only)
-   * - Image media: ContentPart[] with text + image parts
-   * - Audio/document media: plain string with placeholder text
-   *   (M-future: whisper transcription for voice messages)
+   * - Image media: ContentPart[] with text + image parts (vision pipeline)
+   * - Audio media: transcription via Whisper if configured, else placeholder
+   * - Document media: plain string with placeholder text
    */
-  private buildUserContent(event: MessageReceivedEvent): string | ContentPart[] {
+  private async buildUserContent(event: MessageReceivedEvent): Promise<string | ContentPart[]> {
     const { media } = event;
 
     if (!media) {
       return event.content;
     }
 
+    // Images → multi-modal ContentPart[] for vision-capable models
     if (media.type.startsWith('image/')) {
-      // Multi-modal: build ContentPart[] with text + image
       const parts: ContentPart[] = [];
       if (event.content) {
         parts.push({ type: 'text', text: event.content });
@@ -364,8 +366,18 @@ export class AgentRuntime {
       return parts;
     }
 
+    // Audio → transcription via Whisper if configured
     if (media.type.startsWith('audio/')) {
-      // TODO M-future: whisper transcription for voice messages
+      if (this.voiceTranscriber !== undefined) {
+        try {
+          const transcript = await this.voiceTranscriber.transcribe(media.data);
+          return `${event.content}\n[Voice message transcript: "${transcript}"]`.trim();
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn(`[${SOURCE}] voice transcription failed: ${msg}`);
+          return `${event.content}\n[Voice message: ${media.data.length} bytes, ${media.type} — transcription failed]`.trim();
+        }
+      }
       return `${event.content}\n[Voice message: ${media.data.length} bytes, ${media.type}]`.trim();
     }
 
