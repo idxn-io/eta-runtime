@@ -120,15 +120,8 @@ export class ModuleLoader {
       throw new Error(`[ModuleLoader] Failed to import '${compiledPath}': ${String(err)}`);
     }
 
-    // Step 4: Validate the default export
-    const mod = this.validateDefaultExport(moduleId, raw);
-
-    // Validate that the module's id field matches the requested moduleId
-    if (mod.id !== moduleId) {
-      const reason = `Module id mismatch: expected '${moduleId}', got '${mod.id}'`;
-      this.quarantine(moduleId, compiledPath, reason);
-      throw new Error(`[ModuleLoader] ${reason}`);
-    }
+    // Step 4: Validate the default export (throws on invalid modules)
+    const mod = await this.validateAndExtract(moduleId, compiledPath, raw);
 
     // Step 5: Build a subscription-tracking bus wrapper for this module
     const unsubscribers: Unsubscribe[] = [];
@@ -319,6 +312,36 @@ export class ModuleLoader {
   }
 
   // ─── Private helpers ─────────────────────────────────────────────────────────
+
+  /**
+   * Validate a raw dynamic import result, extract the default export,
+   * and check that the module id matches the requested moduleId.
+   * Quarantines the module on any failure.
+   */
+  private async validateAndExtract(
+    moduleId: string,
+    compiledPath: string,
+    raw: unknown,
+  ): Promise<RuntimeModule> {
+    try {
+      const mod = this.validateDefaultExport(moduleId, raw);
+
+      if (mod.id !== moduleId) {
+        const reason = `Module id mismatch: expected '${moduleId}', got '${mod.id}'`;
+        this.quarantine(moduleId, compiledPath, reason);
+        throw new Error(`[ModuleLoader] ${reason}`);
+      }
+
+      return mod;
+    } catch (err) {
+      // Quarantine if not already done by the id-mismatch branch above
+      const manifest = readManifest(this.manifestPath);
+      if (!manifest.modules[moduleId] || manifest.modules[moduleId].state !== 'quarantined') {
+        this.quarantine(moduleId, compiledPath, `Validation failed: ${String(err)}`);
+      }
+      throw err;
+    }
+  }
 
   /**
    * Validate that a dynamic import's default export is a RuntimeModule.

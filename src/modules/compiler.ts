@@ -28,14 +28,14 @@ import * as fs from 'node:fs';
 const COMPILE_TIMEOUT_MS = 10_000;
 
 // esbuild packages to mark external — don't bundle them into module output
-const EXTERNAL_PACKAGES = [
-  // Node.js builtins
+// External packages list — only used when bundle=true.
+// With bundle: false (our default), imports are left as-is, so no externals needed.
+// This array is kept for documentation purposes and for any future bundle-mode use.
+const _EXTERNAL_PACKAGES = [
   'node:*',
-  // Provider SDKs
   '@anthropic-ai/*',
   'grammy',
   'openai',
-  // Other runtime deps
   'ws',
   'linkedom',
 ];
@@ -71,13 +71,13 @@ export async function compileModule(
     format: 'esm',
     platform: 'node',
     target: 'node20',
-    bundle: false,     // Modules import from runtime, not self-contained bundles
+    // bundle: false → transform-only mode. All imports are left as-is (no resolution).
+    // 'external' option cannot be used without bundling — not needed here because
+    // nothing is bundled anyway. Imports remain as bare specifiers in the output.
+    bundle: false,
     sourcemap: true,   // Source maps for debugging
-    external: EXTERNAL_PACKAGES,
-    // Treat TypeScript errors as warnings — let the runtime catch runtime errors.
-    // This mirrors esbuild's philosophy: it's a bundler, not a type checker.
-    // Type errors in modules should not crash the compiler.
-    logLevel: 'error',
+    // 'silent' to avoid duplicate stderr logging (errors are in the rejected promise)
+    logLevel: 'silent',
   });
 
   const timeoutPromise = new Promise<never>((_, reject) => {
