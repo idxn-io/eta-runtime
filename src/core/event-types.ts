@@ -101,14 +101,15 @@ export class InferenceRequestEvent extends BaseEvent {
   static readonly eventName = 'InferenceRequest';
 
   constructor(
-    readonly sessionKey: string,
+    // Fix #3: sessionKey is NOT re-declared readonly here — BaseEvent already
+    // owns that field. Passing it to super() sets the one canonical field.
+    sessionKey: string,
     readonly messages: ConversationMessage[],
     readonly tools: ToolDefinition[] | undefined,
     /** Model identifier override. Undefined = use session default. */
     readonly model: string | undefined,
     source: string,
   ) {
-    // sessionKey is both a routing field and the BaseEvent session scope
     super(source, sessionKey);
   }
 }

@@ -172,11 +172,14 @@ export class EventBus {
     const key = event.constructor as EventClass<BaseEvent>;
     const typed = this.subscribers.get(key) ?? [];
 
-    // Merge typed + catch-all into a single priority-ordered list
-    // We merge two already-sorted arrays; simple two-pointer merge is O(n+m)
-    const merged = mergeSorted(typed, this.catchAll);
+    // Fix #1: skip merge allocation when catchAll is empty (the common case).
+    // Only pay the O(n+m) merge cost when both lists are non-empty.
+    const subscribers: ReadonlyArray<Subscriber<BaseEvent> | CatchAllSubscriber> =
+      this.catchAll.length === 0 ? typed
+      : typed.length === 0       ? this.catchAll
+      : mergeSorted(typed, this.catchAll);
 
-    for (const sub of merged) {
+    for (const sub of subscribers) {
       // Check propagation before each handler
       if (event.propagationStopped) break;
 
@@ -188,7 +191,17 @@ export class EventBus {
       // Run the handler with error isolation
       try {
         if (sync) {
-          void (sub.handler as EventHandler<BaseEvent>)(event);
+          // Fix #2: fire-and-forget but catch rejections — an unhandled promise
+          // rejection here would otherwise surface at the process level.
+          const result = (sub.handler as EventHandler<BaseEvent>)(event);
+          if (result instanceof Promise) {
+            result.catch((err: unknown) => {
+              console.error(
+                `[EventBus] Async handler error on ${key.name ?? 'Event'} (priority=${sub.priority}):`,
+                err,
+              );
+            });
+          }
         } else {
           await (sub.handler as EventHandler<BaseEvent>)(event);
         }

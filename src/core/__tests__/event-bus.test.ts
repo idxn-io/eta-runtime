@@ -538,6 +538,67 @@ describe('EventBus — emitSync', () => {
     });
     expect(() => bus.emitSync(new PingEvent('sync-async'))).not.toThrow();
   });
+
+  // Fix #2: async handlers kicked off by emitSync that reject must not produce
+  // unhandled promise rejections — they must be caught and routed to console.error.
+  it('catches and logs rejections from async handlers without crashing', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const afterHandler = vi.fn();
+
+    bus.subscribe(PingEvent, async () => {
+      throw new Error('emitSync-async-rejection');
+    }, 10);
+    bus.subscribe(PingEvent, afterHandler, 20);
+
+    // emitSync must not throw synchronously
+    expect(() => bus.emitSync(new PingEvent('rejecting'))).not.toThrow();
+
+    // Yield to the microtask queue so the async handler's rejection propagates
+    // and the .catch() callback has time to run.
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Error must have been routed to console.error, not leaked as unhandled
+    expect(spy).toHaveBeenCalledOnce();
+    expect((spy.mock.calls[0] as unknown[])[0]).toMatch(/\[EventBus\].*Async handler error/);
+
+    spy.mockRestore();
+  });
+});
+
+// ─── Suite 12b: merge allocation fast-path ────────────────────────────────────
+
+describe('EventBus — merge allocation fast-path (fix #1)', () => {
+  // Behavioral verification: with zero catch-all subscribers the bus must
+  // still dispatch correctly to typed handlers. This exercises the branch
+  // that skips mergeSorted and iterates `typed` directly.
+  it('dispatches typed handlers when catchAll list is empty', async () => {
+    const received: string[] = [];
+    bus.subscribe(PingEvent, (ev) => { received.push(ev.payload); }, 10);
+    bus.subscribe(PingEvent, (ev) => { received.push(ev.payload + '!'); }, 20);
+
+    await bus.emit(new PingEvent('no-catchall'));
+    expect(received).toEqual(['no-catchall', 'no-catchall!']);
+  });
+
+  it('dispatches catch-all handlers when typed list is empty', async () => {
+    const received: string[] = [];
+    bus.subscribeAll((ev) => { received.push(ev.constructor.name); });
+
+    // Emit PingEvent with no typed PingEvent subscriber registered
+    await bus.emit(new PingEvent('only-catchall'));
+    expect(received).toEqual(['PingEvent']);
+  });
+
+  it('priority order is preserved whether merging or using fast-path', async () => {
+    const order: string[] = [];
+    // Two typed subscribers, no catch-all → fast path (typed array only)
+    bus.subscribe(PingEvent, () => { order.push('p10'); }, 10);
+    bus.subscribe(PingEvent, () => { order.push('p5'); }, 5);
+    bus.subscribe(PingEvent, () => { order.push('p20'); }, 20);
+
+    await bus.emit(new PingEvent('order-check'));
+    expect(order).toEqual(['p5', 'p10', 'p20']);
+  });
 });
 
 // ─── Suite 13: Concrete event types ───────────────────────────────────────────
