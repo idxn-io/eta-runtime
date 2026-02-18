@@ -14,6 +14,8 @@
  *   5.  Create SessionStore + SessionManager
  *   6.  Create ToolRegistry, register core tools
  *   7.  Create ContextBuilder
+ *   7b. Create EmbeddingProvider, VectorStore, MemoryIndexer; register memory tools;
+ *       fire-and-forget indexAll()
  *   8.  Create Scheduler (if config.scheduler present), register cron tools
  *   9.  Create AgentRuntime, subscribe to MessageReceivedEvent
  *   10. Create channel plugins (from config.channels)
@@ -51,6 +53,7 @@ import type { AgentConfig, ChannelConfig } from './types.js';
 import { JobStore, Scheduler, createCronTools } from '../scheduler/index.js';
 import type { CronJobDefinition, SchedulerConfig } from '../scheduler/index.js';
 import { ModuleLoader, createModuleTools } from '../modules/index.js';
+import { EmbeddingProvider, VectorStore, MemoryIndexer, createMemoryTools } from '../memory/index.js';
 
 // ─── Boot Result ──────────────────────────────────────────────────────────────
 
@@ -179,6 +182,27 @@ export async function boot(configPath: string): Promise<BootResult> {
   const workspaceDir = path.resolve(config.workspaceDir);
   fs.mkdirSync(workspaceDir, { recursive: true });
   const contextBuilder = new ContextBuilder({ ...config, workspaceDir });
+
+  // ── 7b. Memory subsystem ─────────────────────────────────────────────────
+  //   EmbeddingProvider loads lazily on first search — no model download at boot.
+  //   indexAll() is fire-and-forget: boot is NOT blocked by indexing.
+  const embeddingProvider = new EmbeddingProvider();
+  const vectorStore = new VectorStore();
+  const memoryIndexer = new MemoryIndexer(workspaceDir, embeddingProvider, vectorStore);
+
+  const memoryTools = createMemoryTools(embeddingProvider, vectorStore, memoryIndexer);
+  for (const tool of memoryTools) {
+    toolRegistry.register(tool);
+  }
+  console.log(`[boot] registered ${memoryTools.length} memory tools`);
+
+  // Fire-and-forget: index all memory files in the background.
+  // Any error is logged but does NOT crash boot or the agent.
+  memoryIndexer.indexAll().then(({ files, chunks }) => {
+    console.log(`[boot] memory indexed: ${files} files, ${chunks} chunks`);
+  }).catch((err) => {
+    console.warn('[boot] memory indexing failed (non-fatal):', String(err));
+  });
 
   // ── 8. Scheduler (optional) ───────────────────────────────────────────────
   let scheduler: Scheduler | null = null;
