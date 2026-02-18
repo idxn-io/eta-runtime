@@ -1,0 +1,247 @@
+/**
+ * src/sessions/session-manager.ts
+ *
+ * SessionManager — the primary interface for all session operations.
+ *
+ * Responsibilities:
+ * - getOrCreate: load from disk or create fresh, with in-memory cache
+ * - addMessage: estimate tokens, append to store, update metadata, emit bus flags
+ * - getHistory: return message slice for model context building
+ * - getTokenBudget: report used/limit/remaining token counts
+ * - shouldCompact: test if the session is approaching the context window limit
+ * - compact: delegate to Compactor, then rewrite session, emit compaction event
+ *
+ * Design notes:
+ * - In-memory cache (Map) avoids repeated disk reads within a process lifecycle
+ * - Cache is updated on every addMessage so it stays authoritative
+ * - emitSync is used for StateChangeFlag.SESSION notifications — fire-and-forget
+ *   because message persistence is synchronous and ordering with handlers isn't critical
+ * - compact() is async because it calls the model router for summarisation
+ * - No singleton — instantiate per process. Test isolation is trivial.
+ */
+
+import { EventBus, StateChangeFlag, markDirty } from '../core/index.js';
+import type { Session, SessionMessage, SessionConfig } from './types.js';
+import { SessionStore } from './session-store.js';
+import { TokenEstimator } from './token-estimator.js';
+import { Compactor } from './compactor.js';
+import { SessionCreatedEvent, SessionArchivedEvent } from './session-events.js';
+import type { ModelRouter } from '../providers/index.js';
+
+// ─── SessionManager ────────────────────────────────────────────────────────────
+
+export class SessionManager {
+  /** In-memory session cache — keyed by session key */
+  private readonly cache = new Map<string, Session>();
+
+  constructor(
+    private readonly store: SessionStore,
+    private readonly estimator: TokenEstimator,
+    private readonly bus: EventBus,
+    private readonly config: SessionConfig,
+  ) {}
+
+  // ─── Get or Create ──────────────────────────────────────────────────────────
+
+  /**
+   * Load an existing session or create a new one.
+   *
+   * First call for a given key: load from disk → cache → return.
+   * Subsequent calls: return from cache directly.
+   * Brand new session: create on disk → cache → emit SessionCreatedEvent → return.
+   */
+  getOrCreate(key: string, agentId: string): Session {
+    // Return from cache if already loaded
+    const cached = this.cache.get(key);
+    if (cached !== undefined) return cached;
+
+    // Try to load from disk
+    const existing = this.store.load(key);
+    if (existing !== null) {
+      this.cache.set(key, existing);
+      return existing;
+    }
+
+    // Create a new session
+    const session = this.store.create(key, agentId);
+    this.cache.set(key, session);
+
+    this.bus.emitSync(new SessionCreatedEvent(key, agentId, 'session-manager'));
+
+    return session;
+  }
+
+  // ─── Add Message ────────────────────────────────────────────────────────────
+
+  /**
+   * Add a message to a session.
+   *
+   * Computes tokenEstimate, assigns an id and timestamp, appends to the JSONL
+   * store, updates in-memory metadata, and emits a StateChangeFlag.SESSION
+   * dirty notification on the event bus.
+   *
+   * Throws if the session doesn't exist (call getOrCreate first).
+   *
+   * @param key     Session key
+   * @param message Partial message (id, timestamp, tokenEstimate are generated here)
+   * @returns       The fully-formed SessionMessage that was persisted
+   */
+  addMessage(
+    key: string,
+    message: Omit<SessionMessage, 'id' | 'timestamp' | 'tokenEstimate'>,
+  ): SessionMessage {
+    const session = this.cache.get(key);
+    if (session === undefined) {
+      throw new Error(
+        `SessionManager: session '${key}' not found — call getOrCreate first`,
+      );
+    }
+
+    const tokenEstimate = this.estimator.estimate(message.content);
+
+    const fullMessage: SessionMessage = {
+      ...message,
+      id: crypto.randomUUID(),
+      timestamp: Date.now(),
+      tokenEstimate,
+    };
+
+    // Persist to JSONL (append-only)
+    this.store.append(key, fullMessage);
+
+    // Update in-memory session
+    session.messages.push(fullMessage);
+    session.lastActiveAt = fullMessage.timestamp;
+    session.metadata.totalTokens += tokenEstimate;
+    session.metadata.messageCount += 1;
+
+    // Keep meta sidecar in sync
+    this.store.saveMeta(key, session);
+
+    // Notify subsystems that session state changed
+    let flags = StateChangeFlag.NONE;
+    flags = markDirty(flags, StateChangeFlag.SESSION);
+    this.bus.emitSync(new SessionStateDirtyEvent(key, flags, 'session-manager'));
+
+    return fullMessage;
+  }
+
+  // ─── Get History ────────────────────────────────────────────────────────────
+
+  /**
+   * Return the message history for a session, optionally limited to the last N messages.
+   *
+   * Returns a shallow copy of the slice — callers cannot accidentally mutate
+   * the in-memory session state.
+   */
+  getHistory(key: string, limit?: number): SessionMessage[] {
+    const session = this.cache.get(key) ?? this.store.load(key);
+    if (session === null) return [];
+
+    const messages = session.messages;
+    if (limit === undefined || limit >= messages.length) {
+      return [...messages];
+    }
+
+    return messages.slice(messages.length - limit);
+  }
+
+  // ─── Token Budget ────────────────────────────────────────────────────────────
+
+  /**
+   * Return the current token budget for a session.
+   * Used by the agent runtime to decide how much history to include in a request.
+   */
+  getTokenBudget(key: string): { used: number; limit: number; remaining: number } {
+    const session = this.cache.get(key) ?? this.store.load(key);
+    const used = session?.metadata.totalTokens ?? 0;
+    const limit = this.config.contextWindow;
+    return { used, limit, remaining: Math.max(0, limit - used) };
+  }
+
+  // ─── Should Compact ──────────────────────────────────────────────────────────
+
+  /**
+   * Returns true when the session's token usage exceeds the soft threshold.
+   * Callers should call compact() when this returns true.
+   */
+  shouldCompact(key: string): boolean {
+    const session = this.cache.get(key) ?? this.store.load(key);
+    if (session === null) return false;
+
+    const threshold = this.config.contextWindow * this.config.softThreshold;
+    return session.metadata.totalTokens > threshold;
+  }
+
+  // ─── Compact ─────────────────────────────────────────────────────────────────
+
+  /**
+   * Compact a session by summarising old messages and keeping recent ones.
+   *
+   * Delegates to Compactor for the strategy. After compaction:
+   * - The session's message array is replaced with [summary, ...recent]
+   * - The full JSONL file is rewritten (this is the only rewrite path)
+   * - Metadata is updated and persisted
+   * - SessionCompactedEvent is emitted on the bus (by Compactor)
+   *
+   * Throws if the session doesn't exist.
+   */
+  async compact(key: string, router: ModelRouter): Promise<void> {
+    const session = this.cache.get(key);
+    if (session === undefined) {
+      throw new Error(
+        `SessionManager: cannot compact session '${key}' — not found in cache`,
+      );
+    }
+
+    const compactor = new Compactor(this.bus, this.config);
+    const result = await compactor.compact(session, router);
+
+    // compactor.compact() mutates session.messages in place and
+    // has already emitted SessionCompactedEvent — just persist the result
+    session.metadata.compactionCount += 1;
+    session.metadata.lastCompactedAt = Date.now();
+    session.metadata.totalTokens = this.estimator.estimateMessages(session.messages);
+    session.metadata.messageCount = session.messages.length;
+
+    // Full rewrite — the only time we do this
+    this.store.save(key, session);
+
+    void result; // result is used by Compactor internally; we acknowledge it here
+  }
+
+  // ─── Archive ─────────────────────────────────────────────────────────────────
+
+  /**
+   * Archive a session — moves it to the archive directory and removes from cache.
+   * Emits SessionArchivedEvent.
+   */
+  archive(key: string): void {
+    this.store.archive(key);
+    this.cache.delete(key);
+    this.bus.emitSync(new SessionArchivedEvent(key, 'session-manager'));
+  }
+}
+
+// ─── Internal Event ───────────────────────────────────────────────────────────
+
+/**
+ * Internal event: notifies subscribers that session state flags changed.
+ * Not exported from the sessions barrel — internal dispatch mechanism.
+ * Consumers that need coarse "session changed" signals subscribe to this.
+ */
+import { BaseEvent } from '../core/index.js';
+
+class SessionStateDirtyEvent extends BaseEvent {
+  static readonly eventName = 'SessionStateDirty';
+
+  constructor(
+    readonly sessionKey: string,
+    readonly flags: StateChangeFlag,
+    source: string,
+  ) {
+    super(source, sessionKey);
+  }
+}
+
+export type { SessionStateDirtyEvent };

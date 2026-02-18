@@ -1,0 +1,38 @@
+/**
+ * src/sessions/index.ts
+ *
+ * Public API barrel export for µOrchestrator's session management module.
+ * Import session types and classes from 'src/sessions' or relative paths.
+ */
+
+// ─── Types ────────────────────────────────────────────────────────────────────
+export type {
+  Session,
+  SessionMessage,
+  SessionToolCall,
+  SessionToolResult,
+  SessionMetadata,
+  SessionSummary,
+  SessionConfig,
+  CompactionResult,
+} from './types.js';
+
+// ─── Token Estimator ──────────────────────────────────────────────────────────
+export { TokenEstimator } from './token-estimator.js';
+
+// ─── Session Store ────────────────────────────────────────────────────────────
+export { SessionStore } from './session-store.js';
+export type { SessionListFilter } from './session-store.js';
+
+// ─── Session Manager ──────────────────────────────────────────────────────────
+export { SessionManager } from './session-manager.js';
+
+// ─── Compactor ────────────────────────────────────────────────────────────────
+export { Compactor } from './compactor.js';
+
+// ─── Session Events ───────────────────────────────────────────────────────────
+export {
+  SessionCreatedEvent,
+  SessionCompactedEvent,
+  SessionArchivedEvent,
+} from './session-events.js';

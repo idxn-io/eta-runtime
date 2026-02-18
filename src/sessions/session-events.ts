@@ -1,0 +1,76 @@
+/**
+ * src/sessions/session-events.ts
+ *
+ * Session lifecycle events for µOrchestrator.
+ *
+ * These extend BaseEvent following the same patterns established in M0:
+ * - Data-only — no business logic
+ * - Static eventName for debug logging
+ * - Constructor payload fields are readonly; source + sessionKey last
+ *
+ * Events are emitted by SessionManager (created, archived) and Compactor
+ * (compacted). They allow other subsystems (monitoring, analytics, UI layers)
+ * to react to session lifecycle changes without coupling to session internals.
+ */
+
+import { BaseEvent } from '../core/index.js';
+
+// ─── Session Created ──────────────────────────────────────────────────────────
+
+/**
+ * Emitted when a new session is created for the first time.
+ * Not emitted when an existing session is loaded from disk.
+ */
+export class SessionCreatedEvent extends BaseEvent {
+  static readonly eventName = 'SessionCreated';
+
+  constructor(
+    /** The canonical session key, e.g. "main:telegram:123456789" */
+    readonly sessionKey: string,
+    /** The agent that owns this session */
+    readonly agentId: string,
+    source: string,
+  ) {
+    super(source, sessionKey);
+  }
+}
+
+// ─── Session Compacted ────────────────────────────────────────────────────────
+
+/**
+ * Emitted after a session's message history has been compacted.
+ * Carries the summary inserted and statistics about what was removed.
+ */
+export class SessionCompactedEvent extends BaseEvent {
+  static readonly eventName = 'SessionCompacted';
+
+  constructor(
+    readonly sessionKey: string,
+    /** The summary text that replaced the removed messages */
+    readonly summary: string,
+    /** Number of messages replaced by the summary */
+    readonly removedCount: number,
+    /** Number of recent messages preserved verbatim */
+    readonly preservedCount: number,
+    source: string,
+  ) {
+    super(source, sessionKey);
+  }
+}
+
+// ─── Session Archived ─────────────────────────────────────────────────────────
+
+/**
+ * Emitted when a session is archived (moved to the archive subdirectory).
+ * The session is no longer active after this event.
+ */
+export class SessionArchivedEvent extends BaseEvent {
+  static readonly eventName = 'SessionArchived';
+
+  constructor(
+    readonly sessionKey: string,
+    source: string,
+  ) {
+    super(source, sessionKey);
+  }
+}
