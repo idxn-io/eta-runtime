@@ -1,0 +1,146 @@
+/**
+ * src/runtime/types.ts
+ *
+ * AgentConfig and related configuration types for M6 Agent Runtime.
+ *
+ * These types describe the shape of the JSON configuration file that the
+ * boot sequence reads. All optional fields have sensible defaults applied
+ * during boot.
+ *
+ * Design:
+ * - Plain interfaces — no classes, no Zod schema (keep deps minimal for now)
+ * - Validated at boot time by validateConfig()
+ * - JSON-serialisable — no functions, no Buffers
+ */
+
+// ─── Persona ──────────────────────────────────────────────────────────────────
+
+/**
+ * Describes how the agent's system prompt is assembled.
+ *
+ * Files listed in contextFiles and memoryFiles are read from workspaceDir
+ * at session creation time.
+ */
+export interface PersonaConfig {
+  /**
+   * Base system prompt text injected first.
+   * May be a literal string or a path relative to workspaceDir (detected by
+   * file extension .md/.txt — anything ending with those is read from disk).
+   */
+  basePrompt?: string;
+
+  /**
+   * Workspace files to inject into the system prompt, in order.
+   * Paths are relative to workspaceDir.
+   * e.g. ["AGENTS.md", "SOUL.md", "USER.md", "TOOLS.md"]
+   */
+  contextFiles: string[];
+
+  /**
+   * Memory files to inject.
+   * "auto" → ContextBuilder resolves today's and yesterday's daily log files
+   *           automatically from memory/YYYY-MM-DD.md pattern.
+   * string[] → explicit list of paths relative to workspaceDir.
+   */
+  memoryFiles: 'auto' | string[];
+
+  /**
+   * Whether to inject MEMORY.md (long-term curated memory).
+   * Should only be true for main sessions (not sub-agents).
+   */
+  longTermMemory: boolean;
+}
+
+// ─── Channel Config ───────────────────────────────────────────────────────────
+
+/**
+ * Base config shared by all channel types. Extended by channel-specific fields.
+ * The [key: string]: unknown index allows channel-specific extras (token, port, etc.)
+ * without a discriminated union explosion.
+ */
+export interface ChannelConfig {
+  type: 'telegram' | 'browser';
+  enabled: boolean;
+  [key: string]: unknown;
+}
+
+// ─── Provider Config ──────────────────────────────────────────────────────────
+
+export interface ProviderConfig {
+  /** Unique identifier referenced by aliases, e.g. "anthropic", "nvidia" */
+  id: string;
+  type: 'anthropic' | 'openai-compat';
+  apiKey: string;
+  /** Required for openai-compat providers (xAI, NVIDIA NIM, Ollama, etc.) */
+  baseUrl?: string;
+  /** The provider's default model ID when no alias is specified */
+  defaultModel?: string;
+}
+
+// ─── AgentConfig ──────────────────────────────────────────────────────────────
+
+/**
+ * Full agent configuration. Loaded from uorchestrator.json (or path arg).
+ *
+ * Required fields: id, model, contextWindow, workspaceDir, sessionsDir,
+ *                  providers, channels.
+ *
+ * Optional fields have sensible defaults applied in boot.ts.
+ */
+export interface AgentConfig {
+  /** Stable agent identifier, e.g. "spiral" */
+  id: string;
+
+  /** Display name shown in context / BotFather description */
+  name: string;
+
+  /** Primary model identifier (alias or full model ID) */
+  model: string;
+
+  /** Fallback models tried in order if primary fails */
+  fallbacks?: string[];
+
+  /** Context window size in tokens for the primary model */
+  contextWindow: number;
+
+  /**
+   * Soft threshold fraction (0–1) at which session compaction triggers.
+   * Default: 0.8
+   */
+  compactionThreshold: number;
+
+  /**
+   * Maximum inference loop iterations before giving up.
+   * Default: 25
+   */
+  maxToolIterations: number;
+
+  /** Absolute path to workspace root (markdown memory files) */
+  workspaceDir: string;
+
+  /** Absolute path to session storage directory */
+  sessionsDir: string;
+
+  /** Persona / system prompt configuration */
+  persona: PersonaConfig;
+
+  /** Channel plugin configurations */
+  channels: ChannelConfig[];
+
+  /** Provider adapter configurations */
+  providers: ProviderConfig[];
+
+  /**
+   * Model alias map.
+   * Keys are short names ("opus", "kimi"), values are full model IDs.
+   * Provider is inferred from the model ID prefix or explicit providerAliases.
+   */
+  aliases: Record<string, string>;
+
+  /**
+   * Maps alias → provider ID for aliases whose model IDs don't follow
+   * the standard prefix conventions (claude-* → anthropic).
+   * Optional — most cases are handled by prefix inference.
+   */
+  providerAliases?: Record<string, string>;
+}
