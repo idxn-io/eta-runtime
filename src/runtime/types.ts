@@ -84,7 +84,7 @@ export interface ProviderConfig {
 // ─── AgentConfig ──────────────────────────────────────────────────────────────
 
 /**
- * Full agent configuration. Loaded from uorchestrator.json (or path arg).
+ * Full agent configuration. Loaded from eta.json (or path arg).
  *
  * Required fields: id, model, contextWindow, workspaceDir, sessionsDir,
  *                  providers, channels.

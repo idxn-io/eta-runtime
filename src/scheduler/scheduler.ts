@@ -1,7 +1,7 @@
 /**
  * src/scheduler/scheduler.ts
  *
- * Scheduler — the autonomous execution engine for µOrchestrator.
+ * Scheduler — the autonomous execution engine for Eta.
  *
  * The scheduler makes the agent autonomous: cron jobs, heartbeats, and one-shot
  * timers all flow through here. It checks for due jobs every 15 seconds (configurable)

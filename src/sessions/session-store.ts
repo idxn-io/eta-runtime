@@ -1,7 +1,7 @@
 /**
  * src/sessions/session-store.ts
  *
- * JSONL-based persistence layer for µOrchestrator sessions.
+ * JSONL-based persistence layer for Eta sessions.
  *
  * Storage layout:
  *   <sessionsDir>/

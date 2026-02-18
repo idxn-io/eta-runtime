@@ -1,7 +1,7 @@
 /**
  * src/sessions/index.ts
  *
- * Public API barrel export for µOrchestrator's session management module.
+ * Public API barrel export for Eta's session management module.
  * Import session types and classes from 'src/sessions' or relative paths.
  */
 

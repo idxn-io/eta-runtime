@@ -1,7 +1,7 @@
 /**
  * src/channels/index.ts
  *
- * Public API barrel export for µOrchestrator's channels module.
+ * Public API barrel export for Eta's channels module.
  */
 
 // ─── Shared types ─────────────────────────────────────────────────────────────

@@ -1,8 +1,8 @@
 /**
  * src/core/index.ts
  *
- * Public API barrel export for µOrchestrator's core module.
- * Import everything you need from '@uorchestrator/core' (or 'src/core').
+ * Public API barrel export for Eta's core module.
+ * Import everything you need from '@eta/core' (or 'src/core').
  */
 
 // ─── Event Base ───────────────────────────────────────────────────────────────

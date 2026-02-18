@@ -143,7 +143,7 @@ export const webFetchTool: ToolDefinition = {
     try {
       response = await fetch(url, {
         headers: {
-          'User-Agent': 'Mozilla/5.0 (compatible; µOrchestrator/1.0)',
+          'User-Agent': 'Mozilla/5.0 (compatible; Eta/1.0)',
           Accept: 'text/html,application/xhtml+xml,text/plain,*/*',
         },
         redirect: 'follow',

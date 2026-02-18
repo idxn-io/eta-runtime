@@ -1,7 +1,7 @@
 /**
  * src/channels/telegram/plugin.ts
  *
- * Telegram channel plugin for µOrchestrator.
+ * Telegram channel plugin for Eta.
  *
  * Uses grammY (https://grammy.dev) for the Bot API — long polling only.
  * No webhooks, no web servers; works behind NAT and firewalls.

@@ -1,7 +1,7 @@
 /**
  * src/__tests__/integration.test.ts
  *
- * End-to-end integration tests for the µOrchestrator inference loop and session
+ * End-to-end integration tests for the Eta inference loop and session
  * compaction, running against a real NVIDIA NIM endpoint.
  *
  * Usage:

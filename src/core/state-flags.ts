@@ -1,7 +1,7 @@
 /**
  * src/core/state-flags.ts
  *
- * Bitflag dirty-tracking system for µOrchestrator.
+ * Bitflag dirty-tracking system for Eta.
  *
  * Mirrors the graphcs DirtyFlag pattern: each subsystem declares which flags
  * it cares about; the scheduler only invokes systems when their relevant flags

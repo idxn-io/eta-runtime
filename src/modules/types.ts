@@ -1,7 +1,7 @@
 /**
  * src/modules/types.ts
  *
- * Module interface contracts for the µOrchestrator module system.
+ * Module interface contracts for the Eta module system.
  *
  * Every dynamically-loadable module must export a default object that
  * conforms to RuntimeModule. The loader calls init() at load time and

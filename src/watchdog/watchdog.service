@@ -1,10 +1,10 @@
 [Unit]
-Description=µOrchestrator Watchdog
+Description=Eta Watchdog
 After=network.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/node /opt/example/dev/uorchestrator/dist/watchdog/watchdog.js --config /home/you/.uorchestrator/config.json
+ExecStart=/usr/bin/node /opt/example/dev/eta/dist/watchdog/watchdog.js --config /home/you/.eta/config.json
 Restart=on-failure
 RestartSec=30
 MemoryMax=1G

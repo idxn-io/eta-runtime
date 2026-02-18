@@ -1,7 +1,7 @@
 /**
  * src/tools/index.ts
  *
- * Public API barrel export for µOrchestrator's tool layer.
+ * Public API barrel export for Eta's tool layer.
  *
  * Also exports `registerCoreTools` — a convenience function that registers
  * all built-in tools into a ToolRegistry in one call.

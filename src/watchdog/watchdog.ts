@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * src/watchdog/watchdog.ts — µOrchestrator Watchdog
+ * src/watchdog/watchdog.ts — Eta Watchdog
  *
  * Spawns and monitors the runtime. On crash/hang: quarantines the last-loaded
  * module, writes recovery.json, restarts. Deliberately dumb — no LLM deps.
@@ -27,7 +27,7 @@ const HEARTBEAT_CHECK_MS = 30_000;  // poll heartbeat every 30s
 export interface WatchdogOptions { configPath: string; maxRestarts: number; windowMs: number; }
 
 export function parseArgs(argv: string[]): WatchdogOptions {
-  let configPath = path.join(process.cwd(), 'uorchestrator.json');
+  let configPath = path.join(process.cwd(), 'eta.json');
   let maxRestarts = 5, windowMs = 600_000;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--config' && argv[i + 1])             configPath = path.resolve(argv[++i]!);

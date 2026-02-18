@@ -1,7 +1,7 @@
 /**
  * src/channels/types.ts
  *
- * Shared interface definitions for µOrchestrator channel plugins.
+ * Shared interface definitions for Eta channel plugins.
  *
  * All channel plugins (browser, telegram, shortwave, …) implement ChannelPlugin.
  * The plugin is responsible for:

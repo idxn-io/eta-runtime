@@ -1,7 +1,7 @@
 /**
  * src/sessions/session-events.ts
  *
- * Session lifecycle events for µOrchestrator.
+ * Session lifecycle events for Eta.
  *
  * These extend BaseEvent following the same patterns established in M0:
  * - Data-only — no business logic

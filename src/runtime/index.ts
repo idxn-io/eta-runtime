@@ -1,7 +1,7 @@
 /**
  * src/runtime/index.ts
  *
- * Public API barrel export for µOrchestrator's runtime module.
+ * Public API barrel export for Eta's runtime module.
  */
 
 // ─── Types ────────────────────────────────────────────────────────────────────

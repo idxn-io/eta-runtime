@@ -1,7 +1,7 @@
 /**
  * src/core/event-bus.ts
  *
- * µOrchestrator's typed event bus — the spine of the system.
+ * Eta's typed event bus — the spine of the system.
  * Every component communicates exclusively through this bus.
  *
  * Key design decisions (from graphcs EventDispatcher heritage):

@@ -1,7 +1,7 @@
 /**
  * src/sessions/compactor.ts
  *
- * v1 compaction strategy for µOrchestrator sessions.
+ * v1 compaction strategy for Eta sessions.
  *
  * Strategy:
  * 1. Identify the system prompt (first message with role=system), if present

@@ -1,7 +1,7 @@
 /**
  * src/sessions/token-estimator.ts
  *
- * Heuristic token estimator for µOrchestrator's session manager.
+ * Heuristic token estimator for Eta's session manager.
  *
  * Why heuristic? Accurate tokenisation requires the model-specific tokeniser
  * (tiktoken for OpenAI models, the Anthropic tokeniser for Claude, etc.). Those

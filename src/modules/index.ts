@@ -1,7 +1,7 @@
 /**
  * src/modules/index.ts
  *
- * Public API barrel export for µOrchestrator's module system.
+ * Public API barrel export for Eta's module system.
  */
 
 // ─── Types ────────────────────────────────────────────────────────────────────

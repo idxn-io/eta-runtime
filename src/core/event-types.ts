@@ -1,7 +1,7 @@
 /**
  * src/core/event-types.ts
  *
- * Core event class definitions for µOrchestrator.
+ * Core event class definitions for Eta.
  *
  * Design rules:
  * - Events are data-only; no business logic lives here

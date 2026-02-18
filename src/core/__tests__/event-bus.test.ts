@@ -1,7 +1,7 @@
 /**
  * src/core/__tests__/event-bus.test.ts
  *
- * Test suite for µOrchestrator's event bus.
+ * Test suite for Eta's event bus.
  *
  * Coverage matrix (per spec):
  *  ✓ Basic emit/receive

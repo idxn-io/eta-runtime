@@ -1,7 +1,7 @@
 /**
  * src/scheduler/index.ts
  *
- * Public API barrel export for µOrchestrator's scheduler module (M7).
+ * Public API barrel export for Eta's scheduler module (M7).
  *
  * External consumers (boot.ts, tests) import from this barrel.
  * Internal imports within scheduler/ use direct relative paths.

@@ -70,7 +70,7 @@ describe('parseArgs', () => {
     const opts = parseArgs([]);
     expect(opts.maxRestarts).toBe(5);
     expect(opts.windowMs).toBe(600_000);
-    expect(opts.configPath).toContain('uorchestrator.json');
+    expect(opts.configPath).toContain('eta.json');
   });
 
   it('parses --config flag', () => {

@@ -2,12 +2,12 @@
 /**
  * src/main.ts
  *
- * µOrchestrator CLI entry point.
+ * Eta CLI entry point.
  *
  * Usage:
  *   node dist/main.js [config-path]
  *
- * config-path defaults to './uorchestrator.json' if not supplied.
+ * config-path defaults to './eta.json' if not supplied.
  *
  * Stability:
  * - Graceful shutdown on SIGINT (Ctrl+C) and SIGTERM (systemd stop)
@@ -17,7 +17,7 @@
 
 import { boot } from './runtime/boot.js';
 
-const configPath = process.argv[2] ?? './uorchestrator.json';
+const configPath = process.argv[2] ?? './eta.json';
 
 // ─── Global error handlers — the process must not die silently ─────────────
 

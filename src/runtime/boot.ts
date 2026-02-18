@@ -1,10 +1,10 @@
 /**
  * src/runtime/boot.ts
  *
- * Boot sequence — wires all µOrchestrator components together from a JSON config.
+ * Boot sequence — wires all Eta components together from a JSON config.
  *
  * Usage:
- *   const { bus, runtime, channels, scheduler, shutdown } = await boot('./uorchestrator.json');
+ *   const { bus, runtime, channels, scheduler, shutdown } = await boot('./eta.json');
  *
  * Sequence:
  *   1.  Load + validate JSON config
@@ -68,7 +68,7 @@ export interface BootResult {
 /**
  * Boot the agent from a config file path.
  *
- * @param configPath  Absolute or relative path to uorchestrator.json
+ * @param configPath  Absolute or relative path to eta.json
  */
 export async function boot(configPath: string): Promise<BootResult> {
   const absConfigPath = path.resolve(configPath);
@@ -581,7 +581,7 @@ async function setupTelegramBot(config: AgentConfig, toolRegistry: ToolRegistry)
 
     await bot.api.setMyCommands(commands);
 
-    const description = `${config.name ?? config.id} — µOrchestrator agent. Use /status for session info.`;
+    const description = `${config.name ?? config.id} — Eta agent. Use /status for session info.`;
     await bot.api.setMyDescription(description);
 
     console.log(`[boot] telegram BotFather: registered ${commands.length} commands`);

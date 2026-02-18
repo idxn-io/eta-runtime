@@ -1,7 +1,7 @@
 /**
  * src/watchdog/types.ts
  *
- * Shared types between the watchdog and the µOrchestrator runtime.
+ * Shared types between the watchdog and the Eta runtime.
  * This file is the only coupling point between the two processes.
  *
  * Design:

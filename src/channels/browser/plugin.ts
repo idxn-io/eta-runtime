@@ -1,7 +1,7 @@
 /**
  * src/channels/browser/plugin.ts
  *
- * Browser channel plugin — WebSocket-backed chat interface for µOrchestrator.
+ * Browser channel plugin — WebSocket-backed chat interface for Eta.
  *
  * Message flow:
  *   Browser → WS → plugin → MessageReceivedEvent → event bus → agent runtime

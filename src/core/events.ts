@@ -1,7 +1,7 @@
 /**
  * src/core/events.ts
  *
- * Base event type system for µOrchestrator's typed event bus.
+ * Base event type system for Eta's typed event bus.
  * Every inter-component message is a class extending BaseEvent.
  *
  * Design notes:

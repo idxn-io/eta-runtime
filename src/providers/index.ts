@@ -1,7 +1,7 @@
 /**
  * src/providers/index.ts
  *
- * Public API barrel export for µOrchestrator's providers module.
+ * Public API barrel export for Eta's providers module.
  */
 
 // ─── Types ────────────────────────────────────────────────────────────────────

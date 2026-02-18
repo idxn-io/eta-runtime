@@ -29,7 +29,7 @@ function makeTmpDir(): string {
 }
 
 function writeConfig(dir: string, config: unknown): string {
-  const filePath = path.join(dir, 'uorchestrator.json');
+  const filePath = path.join(dir, 'eta.json');
   fs.writeFileSync(filePath, JSON.stringify(config, null, 2));
   return filePath;
 }
@@ -84,13 +84,13 @@ describe('boot() validation', () => {
   });
 
   it('throws when config file does not exist', async () => {
-    await expect(boot('/no/such/path/uorchestrator.json')).rejects.toThrow(
+    await expect(boot('/no/such/path/eta.json')).rejects.toThrow(
       /cannot read config/i,
     );
   });
 
   it('throws when config file contains invalid JSON', async () => {
-    const filePath = path.join(tmpDir, 'uorchestrator.json');
+    const filePath = path.join(tmpDir, 'eta.json');
     fs.writeFileSync(filePath, '{ not valid json ]');
 
     await expect(boot(filePath)).rejects.toThrow(/not valid JSON/i);
