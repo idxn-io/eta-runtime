@@ -490,32 +490,14 @@ async function setupTelegramBot(config: AgentConfig, toolRegistry: ToolRegistry)
  *   session_status → /status
  */
 function buildBotCommands(
-  toolRegistry: ToolRegistry,
+  _toolRegistry: ToolRegistry,
 ): Array<{ command: string; description: string }> {
-  const commandMap: Record<string, string> = {
-    session_status: 'status',
-    exec: 'exec',
-    read: 'read',
-    web_search: 'search',
-  };
-
-  const commands: Array<{ command: string; description: string }> = [];
-
-  for (const tool of toolRegistry.list()) {
-    const command = commandMap[tool.name];
-    if (command) {
-      commands.push({
-        command,
-        // Telegram requires descriptions ≤ 256 chars
-        description: tool.description.slice(0, 256),
-      });
-    }
-  }
-
-  // Always include /help if not already there
-  if (!commands.some((c) => c.command === 'help')) {
-    commands.push({ command: 'help', description: 'Show available commands and tools' });
-  }
+  // Operational commands only — tools are the agent's business, not the user's.
+  const commands: Array<{ command: string; description: string }> = [
+    { command: 'status', description: 'Session info — model, tokens, uptime' },
+    { command: 'reset', description: 'Clear conversation and start fresh' },
+    { command: 'help', description: 'Show available commands' },
+  ];
 
   return commands;
 }

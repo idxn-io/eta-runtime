@@ -225,12 +225,12 @@ export class AgentRuntime {
    * Slash command map: /command → tool name.
    * Commands are direct tool invocations — zero inference tokens spent.
    */
+  /** Operational slash commands — user-facing, not tool-forwarding. */
   private static readonly SLASH_COMMANDS: Record<string, string> = {
     '/status': 'session_status',
-    '/search': 'web_search',
-    '/read': 'read',
-    '/exec': 'exec',
+    '/start': '__start__',
     '/help': '__help__',
+    '/reset': '__reset__',
   };
 
   /**
@@ -258,30 +258,52 @@ export class AgentRuntime {
 
     let responseText: string;
 
-    if (toolName === '__help__') {
-      // Special: list available commands
-      const commands = Object.entries(AgentRuntime.SLASH_COMMANDS)
-        .filter(([, v]) => v !== '__help__')
-        .map(([cmd, tool]) => `${cmd} → ${tool}`)
-        .join('\n');
-      responseText = `Available commands:\n${commands}\n\n/help → this message`;
-    } else {
-      // Build tool params from args
-      const params = this.buildToolParams(toolName, args, sessionKey);
-
-      // Execute the tool directly — no inference
+    if (toolName === '__start__') {
+      responseText = `🌀 ${this.config.name ?? this.config.id}\nModel: ${this.config.model}\nReady.`;
+    } else if (toolName === '__help__') {
+      responseText = [
+        `🌀 ${this.config.name ?? this.config.id}`,
+        '',
+        '/status — session info',
+        '/reset — clear conversation',
+        '/help — this message',
+        '',
+        `Model: ${this.config.model} | Context: ${this.config.contextWindow.toLocaleString()} tokens`,
+      ].join('\n');
+    } else if (toolName === '__reset__') {
+      // Archive the current session and start fresh on next message
+      try {
+        await this.sessionManager.archive(sessionKey);
+        responseText = '🔄 Session cleared. Next message starts fresh.';
+      } catch {
+        responseText = '🔄 Session reset. Next message starts fresh.';
+      }
+    } else if (toolName === 'session_status') {
+      // Execute tool and format nicely
       const result = await this.toolRegistry.execute(
-        { id: `slash-${command}`, name: toolName, arguments: params },
+        { id: `slash-${command}`, name: toolName, arguments: { sessionKey } },
         { sessionKey, workspaceDir: this.config.workspaceDir, bus: this.bus },
       );
 
-      responseText = typeof result.data === 'string'
-        ? result.data
-        : JSON.stringify(result.data, null, 2);
-
-      if (result.status === 'error' && result.error) {
-        responseText = `⚠️ ${result.error}`;
+      if (result.status === 'error') {
+        responseText = `⚠️ ${result.error ?? 'Unknown error'}`;
+      } else {
+        const d = result.data as Record<string, unknown>;
+        const session = this.sessionManager.getOrCreate(sessionKey, this.config.id);
+        const budget = this.sessionManager.getTokenBudget(sessionKey);
+        responseText = [
+          `🌀 ${this.config.name ?? this.config.id}`,
+          `📅 ${d['date']} ${d['time']} ${d['timezone']}`,
+          '',
+          `🧠 Model: ${this.config.model}`,
+          `💬 Messages: ${session.metadata.messageCount}`,
+          `📊 Tokens: ${budget.used.toLocaleString()} / ${budget.limit.toLocaleString()} (${Math.round(budget.used / budget.limit * 100)}%)`,
+          `🔑 Session: ${sessionKey}`,
+          `⏱️ Uptime: ${Math.floor((Date.now() - (session.createdAt ?? Date.now())) / 60_000)}m`,
+        ].join('\n');
       }
+    } else {
+      responseText = `Unknown command: ${command}`;
     }
 
     // Emit response directly — no inference needed
@@ -298,29 +320,6 @@ export class AgentRuntime {
     );
 
     return responseText;
-  }
-
-  /**
-   * Build tool parameters from slash command arguments.
-   * Simple parsing: the entire arg string becomes the primary parameter.
-   */
-  private buildToolParams(
-    toolName: string,
-    args: string,
-    sessionKey: string,
-  ): Record<string, unknown> {
-    switch (toolName) {
-      case 'session_status':
-        return { sessionKey };
-      case 'web_search':
-        return { query: args || 'hello' };
-      case 'read':
-        return { path: args || '.' };
-      case 'exec':
-        return { command: args || 'echo "No command provided"' };
-      default:
-        return { input: args };
-    }
   }
 
   private buildUserContent(event: MessageReceivedEvent): string {
