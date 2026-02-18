@@ -317,6 +317,11 @@ describe('ModelRouterSystem — event bus integration', () => {
     vi.spyOn(console, 'log').mockImplementation(() => {});
   });
 
+  // EventBus.emit() uses `await sub.handler(event)` in its dispatch loop, so the
+  // entire async handler chain — including the for-await over the stream and all
+  // subsequent bus.emit() calls — is fully resolved before emit() returns.
+  // No setTimeout/tick tricks needed; the await on bus.emit() is sufficient.
+
   it('InferenceRequestEvent → InferenceResponseEvent flow', async () => {
     const provider = makeMockProvider('anthropic', {
       streamMessage: vi.fn().mockImplementation(async function* () {
@@ -336,11 +341,6 @@ describe('ModelRouterSystem — event bus integration', () => {
     await bus.emit(
       new InferenceRequestEvent('session-1', [], undefined, 'haiku', 'test'),
     );
-
-    // Give async handlers a tick to complete
-    await new Promise((r) => setTimeout(r, 0));
-    // Need a bit more time for the async stream to complete
-    await new Promise((r) => setTimeout(r, 10));
 
     expect(responses).toHaveLength(1);
     expect(responses[0].content).toBe('hello world');
@@ -367,8 +367,6 @@ describe('ModelRouterSystem — event bus integration', () => {
       new InferenceRequestEvent('session-2', [], undefined, 'gpt-4o', 'test'),
     );
 
-    await new Promise((r) => setTimeout(r, 20));
-
     expect(chunks.map((c) => c.delta)).toEqual(['A', 'B', 'C']);
     expect(chunks.every((c) => c.sessionKey === 'session-2')).toBe(true);
   });
@@ -393,8 +391,6 @@ describe('ModelRouterSystem — event bus integration', () => {
       new InferenceRequestEvent('session-err', [], undefined, 'claude-3-5-haiku', 'test'),
     );
 
-    await new Promise((r) => setTimeout(r, 20));
-
     expect(errors).toHaveLength(1);
     expect(errors[0].sessionKey).toBe('session-err');
     expect(errors[0].severity).toBe('error');
@@ -413,8 +409,35 @@ describe('ModelRouterSystem — event bus integration', () => {
     await bus.emit(
       new InferenceRequestEvent('session-abc', [], undefined, 'claude-3-5-haiku', 'test'),
     );
-    await new Promise((r) => setTimeout(r, 20));
 
     expect(responses[0]?.sessionKey).toBe('session-abc');
+  });
+
+  it('records estimated stream usage in router after streaming completes', async () => {
+    const provider = makeMockProvider('anthropic', {
+      streamMessage: vi.fn().mockImplementation(async function* () {
+        // 'hello world' = 11 chars → Math.ceil(11/4) = 3 estimated tokens
+        yield { delta: 'hello', done: false } satisfies InferenceChunk;
+        yield { delta: ' world', done: false } satisfies InferenceChunk;
+        yield { delta: '', done: true } satisfies InferenceChunk;
+      }),
+    });
+    router.registerProvider(provider);
+    router.registerAlias('haiku', 'claude-3-5-haiku', 'anthropic');
+
+    const _system = new ModelRouterSystem(router, bus);
+
+    await bus.emit(
+      new InferenceRequestEvent('session-usage', [], undefined, 'haiku', 'test'),
+    );
+
+    const log = router.peekUsageLog();
+    expect(log).toHaveLength(1);
+    expect(log[0].provider).toBe('anthropic');
+    expect(log[0].model).toBe('claude-3-5-haiku');
+    // inputTokens is 0 (unavailable from streaming)
+    expect(log[0].inputTokens).toBe(0);
+    // outputTokens estimated: Math.ceil('hello world'.length / 4) = Math.ceil(11/4) = 3
+    expect(log[0].outputTokens).toBe(3);
   });
 });

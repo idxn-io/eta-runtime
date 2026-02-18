@@ -77,6 +77,12 @@ export class ModelRouterSystem {
     try {
       const providerMessages = toProviderMessages(event.messages);
 
+      // Resolve the model upfront so we have provider metadata for usage tracking.
+      // If routeStream internally falls back to a different provider, usage will
+      // still be logged under the primary — acceptable until M2+ surfaces per-
+      // response provider metadata from response headers.
+      const { provider, modelId } = this.router.resolveModel(model);
+
       // Use streaming path — emit chunks then final response
       const stream = this.router.routeStream({
         messages: providerMessages,
@@ -111,6 +117,11 @@ export class ModelRouterSystem {
           }
         }
       }
+
+      // Record estimated stream usage. ~4 chars ≈ 1 token; inputTokens is 0
+      // (unavailable from streaming) — will be replaced with real data in M2+.
+      const estimatedOutputTokens = Math.ceil(fullContent.length / 4);
+      this.router.recordStreamUsage(provider.id, modelId, estimatedOutputTokens);
 
       // Emit the complete response
       await this.bus.emit(

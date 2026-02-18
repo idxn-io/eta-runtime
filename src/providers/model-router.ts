@@ -186,6 +186,34 @@ export class ModelRouter {
     return this.usageLog;
   }
 
+  /**
+   * Record estimated usage for a completed streaming request.
+   *
+   * Streaming responses don't return an InferenceResult with token counts, so
+   * we estimate outputTokens from the accumulated content length (~4 chars/token).
+   * inputTokens is logged as 0 (unknown) until M2+ session layer can supply real
+   * counts from provider response headers or trailer metadata.
+   *
+   * @param providerId             The provider that handled the stream
+   * @param model                  The resolved model ID (not the alias)
+   * @param estimatedOutputTokens  Math.ceil(fullContent.length / 4)
+   */
+  recordStreamUsage(providerId: string, model: string, estimatedOutputTokens: number): void {
+    const entry: UsageEntry = {
+      timestamp: Date.now(),
+      model,
+      provider: providerId,
+      // inputTokens is unavailable from streaming — placeholder until real header data (M2+)
+      inputTokens: 0,
+      outputTokens: estimatedOutputTokens,
+    };
+    this.usageLog.push(entry);
+    console.log(
+      `[ModelRouter] stream usage provider=${providerId} model=${model} ` +
+        `in=0(est) out=${estimatedOutputTokens}(est)`,
+    );
+  }
+
   // ─── Internals ─────────────────────────────────────────────────────────────
 
   /**
