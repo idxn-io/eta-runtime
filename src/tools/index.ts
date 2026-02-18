@@ -24,6 +24,7 @@ export { execTool, processTool, backgroundSessions } from './core/exec.js';
 export { readTool, writeTool, editTool } from './core/files.js';
 export { webSearchTool, webFetchTool } from './core/web.js';
 export { sessionStatusTool } from './core/session-status.js';
+export { createMessageTool } from './core/message.js';
 
 // ─── registerCoreTools ────────────────────────────────────────────────────────
 

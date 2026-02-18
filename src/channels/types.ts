@@ -17,6 +17,51 @@
 import type { EventBus } from '../core/event-bus.js';
 import type { MessageSendEvent } from '../core/event-types.js';
 
+// ─── Proactive Channel Actions ────────────────────────────────────────────────
+
+/**
+ * Options for sending a message proactively.
+ */
+export interface SendOptions {
+  /** Reply to this message ID */
+  replyTo?: string;
+  /** Send silently (no notification) */
+  silent?: boolean;
+  /** Parse mode for formatting */
+  parseMode?: 'markdown' | 'html' | 'plain';
+  /** Inline keyboard buttons */
+  buttons?: Array<Array<{ text: string; callbackData?: string; url?: string }>>;
+}
+
+/**
+ * Result of a successful proactive send.
+ */
+export interface SendResult {
+  messageId: string;
+  chatId: string;
+  timestamp: number;
+}
+
+/**
+ * Interface for proactive channel actions — sending, reacting, replying, etc.
+ *
+ * Implemented by channel plugins that support outbound-initiated messaging.
+ * The message tool calls into this interface rather than importing channel
+ * code directly, preserving the tools ← channels dependency rule.
+ */
+export interface ChannelActions {
+  /** Send a message to a specific target (chat/user/channel) */
+  send(target: string, content: string, options?: SendOptions): Promise<SendResult>;
+  /** React to a message with an emoji */
+  react?(messageId: string, chatId: string, emoji: string): Promise<void>;
+  /** Reply to a specific message */
+  reply?(messageId: string, chatId: string, content: string): Promise<void>;
+  /** Delete a message */
+  delete?(messageId: string, chatId: string): Promise<void>;
+  /** Edit a sent message */
+  edit?(messageId: string, chatId: string, content: string): Promise<void>;
+}
+
 // ─── Capabilities ─────────────────────────────────────────────────────────────
 
 /**
@@ -91,4 +136,11 @@ export interface ChannelPlugin {
 
   /** Return this channel's capability profile */
   capabilities(): ChannelCapabilities;
+
+  /**
+   * Optional proactive actions interface.
+   * Plugins that support outbound-initiated messaging implement this.
+   * Returns null if the plugin has not started yet or does not support proactive actions.
+   */
+  readonly actions?: ChannelActions | null;
 }

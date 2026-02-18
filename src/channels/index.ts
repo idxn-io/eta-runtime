@@ -5,7 +5,7 @@
  */
 
 // ─── Shared types ─────────────────────────────────────────────────────────────
-export type { ChannelPlugin, ChannelCapabilities } from './types.js';
+export type { ChannelPlugin, ChannelCapabilities, ChannelActions, SendOptions, SendResult } from './types.js';
 
 // ─── Browser channel ─────────────────────────────────────────────────────────
 export { BrowserChannelPlugin } from './browser/index.js';

@@ -45,6 +45,7 @@ interface MockBotApi {
   sendMessage: Mock;
   editMessageText: Mock;
   setMessageReaction: Mock;
+  deleteMessage: Mock;
   getFile: Mock;
   sendChatAction: Mock;
 }
@@ -76,6 +77,7 @@ function createMockBot(): MockBot {
     getFile: vi
       .fn()
       .mockResolvedValue({ file_path: 'voice/file_1.oga' }),
+    deleteMessage: vi.fn().mockResolvedValue(true),
     sendChatAction: vi.fn().mockResolvedValue(true),
   };
 

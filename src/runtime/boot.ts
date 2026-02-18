@@ -41,12 +41,13 @@ import { EventBus } from '../core/event-bus.js';
 import type { RecoveryInfo } from '../watchdog/types.js';
 import { ModelRouter, AnthropicProvider, OpenAICompatProvider } from '../providers/index.js';
 import { SessionStore, SessionManager, TokenEstimator } from '../sessions/index.js';
-import { ToolRegistry, registerCoreTools } from '../tools/index.js';
+import { ToolRegistry, registerCoreTools, createMessageTool } from '../tools/index.js';
 import {
   BrowserChannelPlugin,
   TelegramChannelPlugin,
 } from '../channels/index.js';
 import type { ChannelPlugin } from '../channels/index.js';
+import type { ChannelActions } from '../channels/types.js';
 import { AgentRuntime } from './agent-runtime.js';
 import { ContextBuilder } from './context-builder.js';
 import type { AgentConfig, ChannelConfig } from './types.js';
@@ -289,6 +290,24 @@ export async function boot(configPath: string): Promise<BootResult> {
     await channel.start(bus);
     console.log(`[boot] channel '${channel.id}' started`);
   }
+
+  // ── 11b. Register message tool with channel actions ───────────────────────
+  // Collect channel actions from each started plugin.
+  // Only channels that implement the optional `actions` getter are included.
+  // The Map is built once here; the getter captures it by reference so
+  // channel actions added after boot (unlikely but possible) are visible.
+  const channelActionsMap = new Map<string, ChannelActions>();
+  for (const channel of channels) {
+    if ('actions' in channel && channel.actions != null) {
+      channelActionsMap.set(channel.id, channel.actions);
+    }
+  }
+
+  const messageTool = createMessageTool(
+    (channelId: string) => channelActionsMap.get(channelId) ?? null,
+  );
+  toolRegistry.register(messageTool);
+  console.log('[boot] registered message tool');
 
   // ── 12. Start scheduler + auto-create heartbeat ───────────────────────────
   if (scheduler !== null && jobStore !== null && config.scheduler) {
