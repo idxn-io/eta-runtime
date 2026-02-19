@@ -22,7 +22,6 @@ import type { ChildProcess } from 'node:child_process';
 
 import {
   parseArgs,
-  readSessionsDir,
   lastJournalEntry,
   isHeartbeatStale,
   handleCrash,
@@ -70,12 +69,18 @@ describe('parseArgs', () => {
     const opts = parseArgs([]);
     expect(opts.maxRestarts).toBe(5);
     expect(opts.windowMs).toBe(600_000);
-    expect(opts.configPath).toContain('eta.json');
+    expect(opts.entryPath).toContain('eta.js');
+    expect(opts.sessionsDir).toContain('sessions');
   });
 
-  it('parses --config flag', () => {
-    const opts = parseArgs(['--config', '/tmp/my-config.json']);
-    expect(opts.configPath).toBe('/tmp/my-config.json');
+  it('parses --entry flag', () => {
+    const opts = parseArgs(['--entry', '/tmp/my-eta.js']);
+    expect(opts.entryPath).toBe('/tmp/my-eta.js');
+  });
+
+  it('parses --sessions-dir flag', () => {
+    const opts = parseArgs(['--sessions-dir', '/tmp/my-sessions']);
+    expect(opts.sessionsDir).toBe('/tmp/my-sessions');
   });
 
   it('parses --max-restarts flag', () => {
@@ -89,33 +94,11 @@ describe('parseArgs', () => {
   });
 
   it('parses all flags together', () => {
-    const opts = parseArgs(['--config', '/tmp/cfg.json', '--max-restarts', '2', '--restart-window', '60']);
-    expect(opts.configPath).toBe('/tmp/cfg.json');
+    const opts = parseArgs(['--entry', '/tmp/eta.js', '--sessions-dir', '/tmp/sess', '--max-restarts', '2', '--restart-window', '60']);
+    expect(opts.entryPath).toBe('/tmp/eta.js');
+    expect(opts.sessionsDir).toBe('/tmp/sess');
     expect(opts.maxRestarts).toBe(2);
     expect(opts.windowMs).toBe(60_000);
-  });
-});
-
-// ─── readSessionsDir ──────────────────────────────────────────────────────────
-
-describe('readSessionsDir', () => {
-  it('reads sessionsDir from config file', () => {
-    const sessionsDir = path.join(tmpDir, 'sessions');
-    const configPath = writeConfig(sessionsDir);
-    expect(readSessionsDir(configPath)).toBe(sessionsDir);
-  });
-
-  it('resolves relative sessionsDir relative to config file', () => {
-    const configPath = path.join(tmpDir, 'config.json');
-    fs.writeFileSync(configPath, JSON.stringify({ sessionsDir: './sessions', id: 'x', model: 'x', contextWindow: 1, workspaceDir: '.', providers: [], channels: [] }));
-    const result = readSessionsDir(configPath);
-    expect(result).toBe(path.resolve(tmpDir, 'sessions'));
-  });
-
-  it('throws if sessionsDir is missing from config', () => {
-    const configPath = path.join(tmpDir, 'bad-config.json');
-    fs.writeFileSync(configPath, JSON.stringify({ id: 'x' }));
-    expect(() => readSessionsDir(configPath)).toThrow('missing sessionsDir');
   });
 });
 

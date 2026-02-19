@@ -6,7 +6,11 @@
  * module, writes recovery.json, restarts. Deliberately dumb — no LLM deps.
  * The one piece that cannot be self-modified.
  *
- * CLI: node dist/watchdog/watchdog.js [--config <path>] [--max-restarts 5] [--restart-window 600]
+ * CLI: node dist/watchdog/watchdog.js [--entry <path>] [--sessions-dir <path>]
+ *        [--max-restarts 5] [--restart-window 600]
+ *
+ * --entry: path to the runtime entry script (e.g. ~/.eta/eta.js)
+ * --sessions-dir: where sessions, heartbeat, and module journal live
  */
 
 import * as fs from 'node:fs';
@@ -16,36 +20,35 @@ import { fileURLToPath } from 'node:url';
 import { quarantineModule } from './manifest.js';
 import type { RecoveryInfo, ModuleLoadJournalEntry } from './types.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-/** Resolved path to the runtime entry point — dist/main.js relative to this file */
-export const MAIN_JS = path.resolve(__dirname, '..', 'main.js');
 const HEARTBEAT_STALE_MS = 180_000; // 3 min — runtime writes heartbeat every 60s
 const HEARTBEAT_CHECK_MS = 30_000;  // poll heartbeat every 30s
 
 // ─── CLI ──────────────────────────────────────────────────────────────────────
 
-export interface WatchdogOptions { configPath: string; maxRestarts: number; windowMs: number; }
+export interface WatchdogOptions {
+  /** Path to the runtime entry script (eta.js) */
+  entryPath: string;
+  /** Path to the sessions directory */
+  sessionsDir: string;
+  maxRestarts: number;
+  windowMs: number;
+}
 
 export function parseArgs(argv: string[]): WatchdogOptions {
-  let configPath = path.join(process.cwd(), 'eta.json');
+  const homeDir = process.env.HOME ?? '/home/you';
+  let entryPath = path.join(homeDir, '.eta', 'eta.js');
+  let sessionsDir = path.join(homeDir, '.eta', 'sessions');
   let maxRestarts = 5, windowMs = 600_000;
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === '--config' && argv[i + 1])             configPath = path.resolve(argv[++i]!);
+    if (argv[i] === '--entry' && argv[i + 1])              entryPath = path.resolve(argv[++i]!);
+    else if (argv[i] === '--sessions-dir' && argv[i + 1])  sessionsDir = path.resolve(argv[++i]!);
     else if (argv[i] === '--max-restarts' && argv[i + 1])  maxRestarts = parseInt(argv[++i]!, 10);
     else if (argv[i] === '--restart-window' && argv[i + 1]) windowMs = parseInt(argv[++i]!, 10) * 1_000;
   }
-  return { configPath, maxRestarts, windowMs };
+  return { entryPath, sessionsDir, maxRestarts, windowMs };
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
-
-/** Read sessionsDir from the agent config JSON — only field the watchdog needs. */
-export function readSessionsDir(configPath: string): string {
-  const obj = JSON.parse(fs.readFileSync(configPath, 'utf-8')) as Record<string, unknown>;
-  const s = obj['sessionsDir'] as string | undefined;
-  if (!s) throw new Error(`[watchdog] config '${configPath}' missing sessionsDir`);
-  return path.isAbsolute(s) ? s : path.resolve(path.dirname(configPath), s);
-}
 
 /** Last entry from the module-load-journal JSONL file, or null if empty/absent. */
 export function lastJournalEntry(sessionsDir: string): ModuleLoadJournalEntry | null {
@@ -111,7 +114,7 @@ export function waitForExit(child: ChildProcess): Promise<{ code: number | null;
 // ─── Main Loop ────────────────────────────────────────────────────────────────
 
 export async function run(opts: WatchdogOptions): Promise<void> {
-  const sessionsDir = readSessionsDir(opts.configPath);
+  const { sessionsDir, entryPath } = opts;
   const manifestDir = path.join(sessionsDir, 'modules');
   fs.mkdirSync(manifestDir, { recursive: true });
 
@@ -136,10 +139,10 @@ export async function run(opts: WatchdogOptions): Promise<void> {
     }
 
     hangKilled = false;
-    console.log(`[watchdog] spawning runtime (attempt ${restarts + 1}/${opts.maxRestarts})`);
+    console.log(`[watchdog] spawning runtime: ${entryPath} (attempt ${restarts + 1}/${opts.maxRestarts})`);
 
     // stdio: 'inherit' — child shares our file descriptors (stdout/stderr passthrough)
-    const child = spawn('node', [MAIN_JS, opts.configPath], { stdio: 'inherit' });
+    const child = spawn('node', [entryPath], { stdio: 'inherit' });
     current = child;
     console.log(`[watchdog] runtime pid=${child.pid}`);
 
