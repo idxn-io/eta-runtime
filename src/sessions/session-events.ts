@@ -74,3 +74,45 @@ export class SessionArchivedEvent extends BaseEvent {
     super(source, sessionKey);
   }
 }
+
+// ─── Session History Request ──────────────────────────────────────────────────
+
+/**
+ * Request for session history messages.
+ * Responded to by SessionManager with SessionHistoryResponseEvent.
+ */
+export class SessionHistoryRequestEvent extends BaseEvent {
+  static readonly eventName = 'SessionHistoryRequest';
+
+  constructor(
+    readonly sessionKey: string,
+    source: string,
+    /** Maximum number of recent messages to return (optional) */
+    readonly limit?: number,
+    /** Unique ID to correlate request with response */
+    readonly requestId?: string,
+  ) {
+    super(source, sessionKey);
+  }
+}
+
+// ─── Session History Response ─────────────────────────────────────────────────
+
+import type { SessionMessage } from './types.js';
+
+/**
+ * Response to SessionHistoryRequestEvent containing message history.
+ */
+export class SessionHistoryResponseEvent extends BaseEvent {
+  static readonly eventName = 'SessionHistoryResponse';
+
+  constructor(
+    readonly sessionKey: string,
+    readonly messages: SessionMessage[],
+    source: string,
+    /** Request ID from the corresponding SessionHistoryRequestEvent */
+    readonly requestId?: string,
+  ) {
+    super(source, sessionKey);
+  }
+}

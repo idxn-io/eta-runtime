@@ -35,4 +35,6 @@ export {
   SessionCreatedEvent,
   SessionCompactedEvent,
   SessionArchivedEvent,
+  SessionHistoryRequestEvent,
+  SessionHistoryResponseEvent,
 } from './session-events.js';

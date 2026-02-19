@@ -61,6 +61,10 @@ export class InferenceLoop {
    *                       each iteration. When it returns true the loop exits early
    *                       and returns an empty string. Used by SubAgentManager to
    *                       honour kill() requests between tool calls.
+   * @param onProgress     Optional progress callback. Called when meaningful progress
+   *                       is detected (e.g., subagent reporting to parent session).
+   *                       When called, resets the iteration budget to allow continued
+   *                       execution as long as progress is being made.
    * @returns              Final text content from the model
    */
   async run(
@@ -74,10 +78,13 @@ export class InferenceLoop {
     streaming: boolean = false,
     isCancelled?: () => boolean,
     systemPromptTiers?: import('../providers/types.js').SystemPromptTier[],
+    onProgress?: (toolName: string, args: any) => boolean,
   ): Promise<string> {
     const bus = context.bus;
+    let iteration = 0;
+    let iterationBudget = maxIterations;
 
-    for (let iteration = 0; iteration < maxIterations; iteration++) {
+    while (iteration < iterationBudget) {
       // ── 0. Cancellation check (between tool-call iterations) ───────────────
       if (isCancelled?.()) {
         return '';
@@ -140,6 +147,15 @@ export class InferenceLoop {
 
         const toolResult = await registry.execute(toolCall, context);
 
+        // Check for progress and reset iteration budget if detected
+        if (onProgress && onProgress(toolCall.name, toolCall.arguments)) {
+          console.log(
+            `[InferenceLoop] progress detected via ${toolCall.name} - resetting iteration budget`
+          );
+          iteration = 0; // Reset iteration counter
+          iterationBudget = maxIterations; // Reset budget
+        }
+
         // Emit observability event after execution
         bus.emitSync(
           new ToolResultEvent(
@@ -180,11 +196,12 @@ export class InferenceLoop {
       });
 
       // Continue loop — model will see the tool results in the next iteration
+      iteration++;
     }
 
     // Iteration limit hit — return last content or a sentinel
     console.warn(
-      `[InferenceLoop] max iterations (${maxIterations}) reached for session ${sessionKey}`,
+      `[InferenceLoop] max iterations (${iterationBudget}) reached for session ${sessionKey}`,
     );
     const finalHistory = sessionManager.getHistory(sessionKey);
     // Return last assistant message content as best-effort

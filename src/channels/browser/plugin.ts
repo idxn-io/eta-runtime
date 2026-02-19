@@ -25,7 +25,13 @@ import {
   MessageReceivedEvent,
   MessageSendEvent,
   InferenceChunkEvent,
+  messageToText,
 } from '../../core/event-types.js';
+import {
+  SessionHistoryRequestEvent,
+  SessionHistoryResponseEvent,
+} from '../../sessions/session-events.js';
+import type { SessionMessage } from '../../sessions/types.js';
 import type { ChannelCapabilities, ChannelPlugin } from '../types.js';
 import { BrowserServer } from './server.js';
 import type { BrowserServerConfig, ClientMessage } from './server.js';
@@ -51,6 +57,9 @@ export class BrowserChannelPlugin implements ChannelPlugin {
 
   /** Per-connection auth state: ws → authenticated */
   private readonly authState = new Map<WebSocket, boolean>();
+
+  /** Per-session message history (circular buffer, ~50 messages) */
+  private readonly sessionHistory = new Map<string, SessionMessage[]>();
 
   /** Event bus reference — set in start(), cleared in stop() */
   private bus: EventBus | null = null;
@@ -81,7 +90,39 @@ export class BrowserChannelPlugin implements ChannelPlugin {
       this.server.broadcast({ type: 'chunk', delta: event.delta });
     });
 
-    this.unsubs = [unsubSend, unsubChunk];
+    // Wire up session history request handling
+    const unsubHistoryReq = bus.subscribe(SessionHistoryRequestEvent, (event) => {
+      void this.handleHistoryRequest(event);
+    });
+
+    // Track messages for session history (listen to both inbound and outbound)
+    const unsubMessageReceived = bus.subscribe(MessageReceivedEvent, (event) => {
+      if (event.channel === 'browser') {
+        const contentText = messageToText(event.content);
+        this.trackMessage(event.sessionKey, {
+          id: `user-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+          role: 'user',
+          content: event.content,
+          timestamp: Date.now(),
+          tokenEstimate: Math.ceil(contentText.length / 4),
+        });
+      }
+    });
+
+    const unsubMessageSent = bus.subscribe(MessageSendEvent, (event) => {
+      if (event.channel === 'browser' || event.channel === '') {
+        const contentText = messageToText(event.content);
+        this.trackMessage(event.sessionKey, {
+          id: `assistant-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+          role: 'assistant',
+          content: event.content,
+          timestamp: Date.now(),
+          tokenEstimate: Math.ceil(contentText.length / 4),
+        });
+      }
+    });
+
+    this.unsubs = [unsubSend, unsubChunk, unsubHistoryReq, unsubMessageReceived, unsubMessageSent];
 
     // Hook up inbound message handler before starting
     this.server.onMessage = (ws, msg) => {
@@ -98,6 +139,7 @@ export class BrowserChannelPlugin implements ChannelPlugin {
     this.bus = null;
 
     this.authState.clear();
+    this.sessionHistory.clear();
     await this.server.stop();
   }
 
@@ -148,6 +190,9 @@ export class BrowserChannelPlugin implements ChannelPlugin {
       this.server.clients.add(ws);
       this.server.send(ws, { type: 'auth', status: 'ok' });
 
+      // Send session history after successful auth
+      void this.sendSessionHistory(ws);
+
       // If the auth message also carried content, process it now
       if (msg.content.trim() === '') return;
     }
@@ -171,5 +216,60 @@ export class BrowserChannelPlugin implements ChannelPlugin {
     // Constant-time comparison would be ideal for production; for this
     // milestone the simple comparison is explicitly acceptable per spec.
     return token === this.config.token;
+  }
+
+  // ─── Session History Management ────────────────────────────────────────────
+
+  private trackMessage(sessionKey: string, message: SessionMessage): void {
+    const history = this.sessionHistory.get(sessionKey) ?? [];
+    history.push(message);
+
+    // Keep circular buffer of ~50 messages
+    const MAX_HISTORY = 50;
+    if (history.length > MAX_HISTORY) {
+      history.splice(0, history.length - MAX_HISTORY);
+    }
+
+    this.sessionHistory.set(sessionKey, history);
+  }
+
+  private async handleHistoryRequest(event: SessionHistoryRequestEvent): Promise<void> {
+    const history = this.sessionHistory.get(event.sessionKey) ?? [];
+    const limit = event.limit ?? history.length;
+    const messages = history.slice(-limit);
+
+    if (this.bus) {
+      const response = new SessionHistoryResponseEvent(
+        event.sessionKey,
+        messages,
+        'browser-channel',
+        event.requestId,
+      );
+      await this.bus.emit(response);
+    }
+  }
+
+  private async sendSessionHistory(ws: WebSocket): Promise<void> {
+    // Send history for all tracked sessions
+    // In practice, browser channel typically has one main session
+    for (const [sessionKey, history] of this.sessionHistory.entries()) {
+      for (const message of history) {
+        if (message.role === 'user') {
+          this.server.send(ws, { 
+            type: 'history', 
+            role: 'user', 
+            content: messageToText(message.content),
+            timestamp: message.timestamp 
+          });
+        } else if (message.role === 'assistant') {
+          this.server.send(ws, { 
+            type: 'history', 
+            role: 'assistant', 
+            content: messageToText(message.content),
+            timestamp: message.timestamp 
+          });
+        }
+      }
+    }
   }
 }

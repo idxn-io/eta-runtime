@@ -30,6 +30,7 @@ import { InferenceLoop } from '../tools/index.js';
 import type { ContextBuilder } from '../runtime/context-builder.js';
 import type { AgentConfig } from '../runtime/types.js';
 import type { SubAgentConfig, SubAgentRun } from './types.js';
+import type { ChannelActions } from '../channels/types.js';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -60,6 +61,7 @@ export class SubAgentManager {
     private readonly toolRegistry: ToolRegistry,
     private readonly contextBuilder: ContextBuilder,
     private readonly agentConfig: AgentConfig,
+    private readonly getChannelActions: (channelId: string) => ChannelActions | null,
   ) {}
 
   // ─── spawn() ────────────────────────────────────────────────────────────────
@@ -138,6 +140,19 @@ export class SubAgentManager {
     const loop = new InferenceLoop();
     const isCancelled = () => this.cancelledRuns.has(run.runId);
 
+    // Progress detection: reset iteration budget when subagent reports to parent
+    const onProgress = (toolName: string, args: any): boolean => {
+      // Detect message tool calls to parent session (progress reporting)
+      if (toolName === 'message' && args.action === 'send' && args.target) {
+        // Check if target matches parent session user ID or session key
+        const parentUser = run.parentSessionKey.split(':').pop();
+        if (args.target === parentUser || args.target === run.parentSessionKey) {
+          return true; // This is progress - reset iteration budget
+        }
+      }
+      return false; // Not progress
+    };
+
     const inferencePromise = loop.run(
       run.sessionKey,
       run.model,
@@ -152,6 +167,8 @@ export class SubAgentManager {
       this.agentConfig.maxToolIterations,
       false, // no streaming
       isCancelled,
+      undefined, // systemPromptTiers
+      onProgress,
     );
 
     if (timeoutSeconds > 0) {
@@ -356,30 +373,29 @@ export class SubAgentManager {
   // ─── Private: announceToParent ───────────────────────────────────────────────
 
   /**
-   * Inject a user-role message into the parent session so the main agent
-   * sees the sub-agent result on its next inference turn.
-   *
-   * Creating the parent session if it doesn't yet exist (edge case: the
-   * parent session was reset between spawn and completion).
+   * Send a completion message to the parent session via the appropriate channel.
+   * This uses the message tool to send via channel plugins (Telegram, browser, etc.)
+   * rather than directly injecting into session history.
+   * 
+   * The message includes metadata to identify it as subagent-sourced and allow
+   * channel-specific styling/filtering.
    */
-  private announceToParent(run: SubAgentRun): void {
+  private async announceToParent(run: SubAgentRun): Promise<void> {
     let content: string;
+    let icon: string;
 
     switch (run.status) {
       case 'done':
-        content =
-          `[Sub-agent "${run.label}" completed]\n` +
-          `Result: ${run.result ?? '(no output)'}`;
+        icon = '✅';
+        content = `Sub-agent "${run.label}" completed\n${run.result ?? '(no output)'}`;
         break;
       case 'timeout':
-        content =
-          `[Sub-agent "${run.label}" timed out]\n` +
-          `Error: ${run.error ?? 'Timed out'}`;
+        icon = '⏰';
+        content = `Sub-agent "${run.label}" timed out\n${run.error ?? 'Timed out'}`;
         break;
       case 'failed':
-        content =
-          `[Sub-agent "${run.label}" failed]\n` +
-          `Error: ${run.error ?? 'Unknown error'}`;
+        icon = '❌';
+        content = `Sub-agent "${run.label}" failed\n${run.error ?? 'Unknown error'}`;
         break;
       default:
         // 'killed' and 'running' should not reach here
@@ -387,24 +403,82 @@ export class SubAgentManager {
     }
 
     try {
-      // Ensure parent session exists before injecting
+      // Parse parent session key to extract channel and target
+      // Format: "main:<channel>:<userId>" or "agent:main:<channel>:<userId>"
+      const sessionParts = run.parentSessionKey.split(':');
+      let channel: string;
+      let target: string;
+
+      if (sessionParts.length >= 3) {
+        // Handle both "main:telegram:123" and "agent:main:telegram:123" formats
+        const channelIndex = sessionParts.length === 3 ? 1 : 2;
+        const targetIndex = sessionParts.length === 3 ? 2 : 3;
+        
+        channel = sessionParts[channelIndex];
+        target = sessionParts[targetIndex];
+      } else {
+        console.error(
+          `[${SOURCE}] invalid parent session key format: ${run.parentSessionKey}`,
+        );
+        return;
+      }
+
+      // Get channel actions
+      const channelActions = this.getChannelActions(channel);
+      if (!channelActions) {
+        console.warn(
+          `[${SOURCE}] channel '${channel}' not available, falling back to session injection`,
+        );
+        this.fallbackToSessionInjection(run, content, icon);
+        return;
+      }
+
+      // Send via channel
+      const fullMessage = `${icon} ${content}`;
+      await channelActions.send(target, fullMessage, { 
+        silent: true // Don't send notification sound for subagent completions
+      });
+
+      console.log(
+        `[${SOURCE}] announced sub-agent ${run.runId} result via channel ${channel} to ${target}`,
+      );
+    } catch (err) {
+      // Non-fatal — if channel send fails, fall back to session injection
+      console.warn(
+        `[${SOURCE}] failed to announce via channel, falling back to session injection:`,
+        err,
+      );
+      const fullContent = content.includes('✅') || content.includes('❌') || content.includes('⏰') 
+        ? content 
+        : `[Sub-agent "${run.label}"] ${content}`;
+      this.fallbackToSessionInjection(run, fullContent);
+    }
+  }
+
+  /**
+   * Fallback method: inject completion message directly into session history
+   * when channel-based delivery fails.
+   */
+  private fallbackToSessionInjection(run: SubAgentRun, content: string, icon?: string): void {
+    try {
+      // Ensure parent session exists
       const parentHistory = this.sessionManager.getHistory(run.parentSessionKey);
       if (parentHistory.length === 0) {
         this.sessionManager.getOrCreate(run.parentSessionKey, this.agentConfig.id);
       }
 
+      const fullContent = icon ? `${icon} ${content}` : content;
       this.sessionManager.addMessage(run.parentSessionKey, {
         role: 'user',
-        content,
+        content: fullContent,
       });
 
       console.log(
-        `[${SOURCE}] announced sub-agent ${run.runId} result to parent ${run.parentSessionKey}`,
+        `[${SOURCE}] announced sub-agent ${run.runId} result to parent ${run.parentSessionKey} (session injection fallback)`,
       );
     } catch (err) {
-      // Non-fatal — if we can't announce, log it and move on
       console.error(
-        `[${SOURCE}] failed to announce to parent session '${run.parentSessionKey}':`,
+        `[${SOURCE}] fallback session injection failed for '${run.parentSessionKey}':`,
         err,
       );
     }

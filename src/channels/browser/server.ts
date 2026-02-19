@@ -43,7 +43,8 @@ export type ServerMessage =
   | { type: 'message'; content: string; final: boolean }
   | { type: 'chunk'; delta: string }
   | { type: 'error'; error: string }
-  | { type: 'auth'; status: 'ok' | 'denied' };
+  | { type: 'auth'; status: 'ok' | 'denied' }
+  | { type: 'history'; role: 'user' | 'assistant'; content: string; timestamp: number };
 
 // ─── BrowserServer ────────────────────────────────────────────────────────────
 

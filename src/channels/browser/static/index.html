@@ -119,6 +119,15 @@
       margin-bottom: 4px;
     }
 
+    .msg.history {
+      opacity: 0.7;
+      border-color: color-mix(in srgb, var(--border) 50%, transparent);
+    }
+
+    .msg.history .meta {
+      color: color-mix(in srgb, var(--muted) 60%, transparent);
+    }
+
     /* ── Auth pane ───────────────────────────────────────────── */
     #auth-pane {
       position: fixed;
@@ -165,7 +174,7 @@
       background: var(--surface);
     }
 
-    input[type="text"], input[type="password"] {
+    input[type="text"], input[type="password"], textarea {
       background: var(--bg);
       border: 1px solid var(--border);
       border-radius: 6px;
@@ -178,7 +187,15 @@
       transition: border-color 0.2s;
     }
 
-    input:focus { border-color: var(--accent); }
+    textarea {
+      resize: none;
+      min-height: 36px;
+      max-height: 200px;
+      overflow-y: auto;
+      line-height: 1.4;
+    }
+
+    input:focus, textarea:focus { border-color: var(--accent); }
 
     button {
       background: var(--accent);
@@ -203,7 +220,7 @@
 <!-- ── Auth overlay ──────────────────────────────────────────── -->
 <div id="auth-pane">
   <div id="auth-box">
-    <h2>µOrchestrator</h2>
+    <h2>Eta</h2>
     <p>Enter your access token to connect.</p>
     <input id="token-input" type="password" placeholder="Access token" autocomplete="off" />
     <div id="auth-error"></div>
@@ -213,7 +230,7 @@
 
 <!-- ── Main layout ────────────────────────────────────────────── -->
 <header>
-  <h1>µOrchestrator</h1>
+  <h1>Eta</h1>
   <div id="status-indicator">
     <div id="status-dot" class="disconnected"></div>
     <span id="status-text">Disconnected</span>
@@ -223,7 +240,7 @@
 <div id="messages"></div>
 
 <div id="input-row">
-  <input id="msg-input" type="text" placeholder="Type a message…" autocomplete="off" disabled />
+  <textarea id="msg-input" placeholder="Type a message… (Shift+Enter for new line)" autocomplete="off" disabled rows="1"></textarea>
   <button id="send-btn" disabled>Send</button>
 </div>
 
@@ -348,6 +365,11 @@ function handleServerMessage(msg) {
       }
       break;
 
+    case 'history':
+      // Load historical message without scrolling to bottom
+      appendHistoryMessage(msg.role, msg.content, msg.timestamp);
+      break;
+
     case 'chunk':
       appendChunk(msg.delta);
       break;
@@ -378,11 +400,31 @@ function sendMessage() {
   appendMessage('user', text);
   ws.send(JSON.stringify({ type: 'message', content: text }));
   msgInput.value = '';
+  // Reset textarea height after sending
+  msgInput.style.height = '36px';
 }
 
 sendBtn.addEventListener('click', sendMessage);
 msgInput.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(); }
+  if (e.key === 'Enter' && !e.shiftKey) { 
+    e.preventDefault(); 
+    sendMessage(); 
+  }
+});
+
+// Auto-resize textarea based on content
+msgInput.addEventListener('input', () => {
+  // Reset height to calculate new height
+  msgInput.style.height = 'auto';
+  
+  // Calculate new height based on scrollHeight
+  const newHeight = Math.min(msgInput.scrollHeight, 200); // max 200px
+  msgInput.style.height = newHeight + 'px';
+  
+  // Ensure minimum height
+  if (newHeight < 36) {
+    msgInput.style.height = '36px';
+  }
 });
 
 // ── Streaming helpers ──────────────────────────────────────────
@@ -415,13 +457,26 @@ function appendMessage(role, content) {
   scrollToBottom();
 }
 
-function createMessageEl(role, content) {
+function appendHistoryMessage(role, content, timestamp) {
+  const el = createMessageEl(role, content, timestamp);
+  el.classList.add('history');
+  messages.appendChild(el);
+  // Don't scroll to bottom for history messages
+}
+
+function createMessageEl(role, content, timestamp) {
   const el = document.createElement('div');
   el.className = `msg ${role}`;
 
   const meta = document.createElement('div');
   meta.className = 'meta';
-  meta.textContent = role === 'user' ? 'you' : 'agent';
+  let metaText = role === 'user' ? 'you' : 'agent';
+  if (timestamp) {
+    const date = new Date(timestamp);
+    const timeStr = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    metaText += ` · ${timeStr}`;
+  }
+  meta.textContent = metaText;
   el.appendChild(meta);
 
   const body = document.createElement('div');
