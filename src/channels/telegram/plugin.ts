@@ -736,6 +736,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       return;
     }
 
+
     await this.sendNewMessage(chatId, event.content, tgEvent);
   }
 
