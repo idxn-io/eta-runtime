@@ -124,4 +124,11 @@ export interface EtaConfig {
 
   /** Scheduler configuration */
   scheduler?: SchedulerConfig;
+
+  /** Voice transcription (M14) — transcribe incoming audio via Whisper */
+  voice?: {
+    enabled: boolean;
+    /** HuggingFace model ID. Default: 'Xenova/whisper-tiny.en' */
+    model?: string;
+  };
 }

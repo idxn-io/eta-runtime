@@ -502,6 +502,7 @@ function etaConfigToAgentConfig(eta: EtaConfig): AgentConfig {
       ...ch,
     })),
     scheduler: eta.scheduler,
+    voice: eta.voice,
   } as AgentConfig;
 }
 
