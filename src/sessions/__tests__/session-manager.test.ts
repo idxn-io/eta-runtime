@@ -320,6 +320,86 @@ describe('SessionManager — shouldCompact', () => {
     const { manager } = makeManager(tmpDir);
     expect(manager.shouldCompact('unknown:session')).toBe(false);
   });
+
+  it('uses lastKnownInputTokens when available (prefers real count over heuristic)', () => {
+    // contextWindow=200000, softThreshold=0.7 → threshold=140000
+    const { manager } = makeManager(tmpDir, { contextWindow: 200000, softThreshold: 0.7 });
+    manager.getOrCreate('real:tokens', 'agent-a');
+    // Heuristic says only ~25 tokens (100 chars / 4)
+    manager.addMessage('real:tokens', { role: 'user', content: 'A'.repeat(100) });
+
+    // Without real token data, heuristic says ~25 tokens → no compaction
+    expect(manager.shouldCompact('real:tokens')).toBe(false);
+
+    // Now simulate provider reporting 150000 real input tokens
+    manager.updateTokenUsage('real:tokens', 150000);
+
+    // 150000 > 140000 threshold → should compact
+    expect(manager.shouldCompact('real:tokens')).toBe(true);
+  });
+
+  it('falls back to heuristic when lastKnownInputTokens is not set', () => {
+    const { manager } = makeManager(tmpDir, { contextWindow: 100, softThreshold: 0.8 });
+    manager.getOrCreate('heuristic:only', 'agent-a');
+    // 85 tokens (340 chars / 4) > threshold of 80
+    manager.addMessage('heuristic:only', { role: 'user', content: 'A'.repeat(340) });
+
+    // No updateTokenUsage called → falls back to heuristic
+    expect(manager.shouldCompact('heuristic:only')).toBe(true);
+  });
+});
+
+// ─── updateTokenUsage ─────────────────────────────────────────────────────────
+
+describe('SessionManager — updateTokenUsage', () => {
+  let tmpDir: string;
+
+  beforeEach(() => { tmpDir = makeTmpDir(); });
+  afterEach(() => removeTmpDir(tmpDir));
+
+  it('stores lastKnownInputTokens in session metadata', () => {
+    const { manager } = makeManager(tmpDir);
+    const session = manager.getOrCreate('usage:test', 'agent-a');
+
+    expect(session.metadata.lastKnownInputTokens).toBeUndefined();
+
+    manager.updateTokenUsage('usage:test', 50000);
+
+    expect(session.metadata.lastKnownInputTokens).toBe(50000);
+  });
+
+  it('updates getTokenBudget to use real count', () => {
+    const { manager } = makeManager(tmpDir, { contextWindow: 200000 });
+    manager.getOrCreate('budget:real', 'agent-a');
+    manager.addMessage('budget:real', { role: 'user', content: 'hello' });
+
+    const beforeUpdate = manager.getTokenBudget('budget:real');
+    // Heuristic: ~2 tokens for "hello"
+    expect(beforeUpdate.used).toBeLessThan(100);
+
+    manager.updateTokenUsage('budget:real', 80000);
+
+    const afterUpdate = manager.getTokenBudget('budget:real');
+    expect(afterUpdate.used).toBe(80000);
+    expect(afterUpdate.remaining).toBe(120000);
+  });
+
+  it('is a no-op for unknown session', () => {
+    const { manager } = makeManager(tmpDir);
+    // Should not throw
+    manager.updateTokenUsage('nonexistent:session', 50000);
+  });
+
+  it('persists to meta sidecar file', () => {
+    const { manager } = makeManager(tmpDir);
+    manager.getOrCreate('persist:meta', 'agent-a');
+    manager.updateTokenUsage('persist:meta', 75000);
+
+    // Read the meta file directly
+    const metaPath = path.join(tmpDir, 'persist_meta.meta.json');
+    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8'));
+    expect(meta.metadata.lastKnownInputTokens).toBe(75000);
+  });
 });
 
 // ─── compact ─────────────────────────────────────────────────────────────────

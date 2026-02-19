@@ -39,6 +39,7 @@ function makeMockSessionManager(): SessionManager {
     shouldCompact: vi.fn().mockReturnValue(false),
     compact: vi.fn().mockResolvedValue(undefined),
     getTokenBudget: vi.fn().mockReturnValue({ used: 0, limit: 200_000, remaining: 200_000 }),
+    updateTokenUsage: vi.fn(),
     archive: vi.fn(),
   } as unknown as SessionManager;
 }

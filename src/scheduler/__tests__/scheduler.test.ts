@@ -35,6 +35,7 @@ function makeMocks() {
     shouldCompact: vi.fn().mockReturnValue(false),
     compact: vi.fn().mockResolvedValue(undefined),
     getTokenBudget: vi.fn().mockReturnValue({ used: 0, limit: 200000, remaining: 200000 }),
+    updateTokenUsage: vi.fn(),
   };
 
   const modelRouter = {
