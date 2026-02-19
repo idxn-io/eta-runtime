@@ -67,9 +67,10 @@ export interface PersonaConfig {
    * Memory files to inject.
    * "auto" → ContextBuilder resolves today's and yesterday's daily log files
    *           automatically from memory/YYYY-MM-DD.md pattern.
+   * "today" → Only today's daily log (saves ~6K+ tokens vs auto).
    * string[] → explicit list of paths relative to workspaceDir.
    */
-  memoryFiles: 'auto' | string[];
+  memoryFiles: 'auto' | 'today' | string[];
 
   /**
    * Whether to inject MEMORY.md (long-term curated memory).

@@ -95,8 +95,8 @@ export interface PersonaConfig {
   basePrompt?: string;
   /** Additional context files injected into system prompt */
   contextFiles?: string[];
-  /** "auto" = today + yesterday daily logs, or explicit list */
-  memoryFiles?: 'auto' | string[];
+  /** "auto" = today + yesterday daily logs, "today" = today only, or explicit list */
+  memoryFiles?: 'auto' | 'today' | string[];
   /** Enable MEMORY.md long-term memory injection */
   longTermMemory?: boolean;
 }

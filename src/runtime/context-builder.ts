@@ -344,20 +344,23 @@ export class ContextBuilder {
   private resolveMemoryFiles(_sessionKey: string): string[] {
     const { memoryFiles } = this.config.persona;
 
-    if (memoryFiles !== 'auto') {
+    if (memoryFiles !== 'auto' && memoryFiles !== 'today') {
       return memoryFiles;
     }
 
     const files: string[] = [];
-
-    // Today and yesterday in America/New_York
     const now = new Date();
-    for (const offsetDays of [0, 1]) {
-      const d = new Date(now);
-      d.setDate(d.getDate() - offsetDays);
-      // Format YYYY-MM-DD in ET
-      const nyStr = d.toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
-      files.push(`memory/${nyStr}.md`);
+
+    // Today in America/New_York
+    const todayStr = now.toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+    files.push(`memory/${todayStr}.md`);
+
+    // "auto" also includes yesterday
+    if (memoryFiles === 'auto') {
+      const yesterday = new Date(now);
+      yesterday.setDate(yesterday.getDate() - 1);
+      const yesterdayStr = yesterday.toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
+      files.push(`memory/${yesterdayStr}.md`);
     }
 
     return files;
