@@ -38,6 +38,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { EventBus } from '../core/event-bus.js';
+import { MessageReceivedEvent } from '../core/event-types.js';
 import type { RecoveryInfo } from '../watchdog/types.js';
 import { ModelRouter, AnthropicProvider, OpenAICompatProvider } from '../providers/index.js';
 import { SessionStore, SessionManager, TokenEstimator } from '../sessions/index.js';
@@ -70,7 +71,7 @@ export interface BootResult {
   scheduler: Scheduler | null;
   moduleLoader: ModuleLoader;
   subAgentManager: SubAgentManager;
-  shutdown: (reason?: string) => Promise<void>;
+  shutdown: (reason?: string, wake?: string) => Promise<void>;
 }
 
 // ─── boot() ───────────────────────────────────────────────────────────────────
@@ -363,8 +364,17 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
   console.log(`[boot] modules: ${modulesDir} (${moduleLoader.list().length} loaded)`);
 
   // ── Shutdown ──────────────────────────────────────────────────────────────
-  const shutdown = async (reason?: string): Promise<void> => {
+  const shutdown = async (reason?: string, wake?: string): Promise<void> => {
     console.log('[boot] shutting down…');
+
+    // Write wake file if a wake message was provided — triggers inference on next boot
+    if (wake) {
+      try {
+        const wakePath = path.join(sessionsDir, '.wake');
+        fs.writeFileSync(wakePath, wake, 'utf-8');
+        console.log(`[boot] wake file written: "${wake.slice(0, 80)}"`);
+      } catch { /* non-fatal */ }
+    }
 
     // Send shutdown notice to the main Telegram session before stopping
     try {
@@ -427,6 +437,46 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
     try { fs.writeFileSync(watchdogHeartbeatPath, Date.now().toString()); } catch { /* non-fatal */ }
   }, 60_000);
   wdHeartbeatTimer.unref();
+
+  // ── 17. Wake trigger — resume inference after restart ────────────────────
+  //
+  // If a .wake file exists in the sessions dir, emit a MessageReceivedEvent
+  // to trigger the inference loop on the main session. The file contents
+  // become the message (allows pre-restart context to carry over).
+  // If the file doesn't exist, no wake trigger fires — normal idle boot.
+  //
+  // Write the file before restart: echo "Resuming X task" > ~/.eta/sessions/.wake
+  const wakePath = path.join(sessionsDir, '.wake');
+  const mainSessionKey = config.scheduler?.mainSessionKey;
+  if (fs.existsSync(wakePath) && mainSessionKey) {
+    let wakeMessage = 'You just restarted. Check HEARTBEAT.md and resume any pending work.';
+    try {
+      const custom = fs.readFileSync(wakePath, 'utf-8').trim();
+      if (custom.length > 0) wakeMessage = custom;
+    } catch { /* use default */ }
+
+    // Delete the file immediately so it doesn't re-trigger on next restart
+    try { fs.unlinkSync(wakePath); } catch { /* already gone */ }
+
+    // Delay slightly to let channels fully connect before firing inference
+    const wakeTimer = setTimeout(() => {
+      const userId = mainSessionKey.split(':').pop() ?? 'system';
+      const localKey = mainSessionKey.replace(/^main:/, '');
+      console.log(`[boot] wake trigger firing: "${wakeMessage.slice(0, 80)}..."`);
+      void bus.emit(
+        new MessageReceivedEvent(
+          mainSessionKey.includes('telegram') ? 'telegram' : 'system',
+          userId,
+          wakeMessage,
+          undefined,
+          undefined,
+          'boot-wake-trigger',
+          localKey,
+        ),
+      );
+    }, 5_000);
+    wakeTimer.unref();
+  }
 
   return { bus, runtime, channels, scheduler, moduleLoader, subAgentManager, shutdown };
 }
