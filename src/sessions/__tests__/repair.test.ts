@@ -211,3 +211,86 @@ describe('repairHistory', () => {
     expect(() => JSON.parse(injected.content as string)).not.toThrow();
   });
 });
+
+// ─── Pass 2: Stray tool message removal ─────────────────────────────────────
+
+/** Helper: make a tool message with custom content/error flags */
+function makeToolMsg(
+  entries: Array<{ toolCallId: string; content: string; isError?: boolean }>,
+): SessionMessage {
+  const toolResults = entries.map((e) => ({
+    toolCallId: e.toolCallId,
+    content: e.content,
+    isError: e.isError ?? false,
+  }));
+  return makeMessage({
+    role: 'tool',
+    content: JSON.stringify(toolResults.map((r) => ({ toolCallId: r.toolCallId, content: r.content }))),
+    toolResults,
+  });
+}
+
+describe('repairHistory — stray tool messages', () => {
+  it('removes a stray tool message after crash recovery user messages', () => {
+    // Real scenario: assistant calls tool → crash → repair injects synthetic →
+    // crash recovery user messages injected → late tool result arrives on disk
+    const messages: SessionMessage[] = [
+      makeAssistantWithTools(['tool-A']),
+      // Repair (from a prior boot) injected synthetic result here:
+      makeToolMsg([{ toolCallId: 'tool-A', content: 'Error: interrupted', isError: true }]),
+      // Crash recovery messages:
+      makeMessage({ role: 'user', content: '⚠️ Recovered from crash.' }),
+      makeMessage({ role: 'user', content: '⚠️ Recovered from crash.' }),
+      // Late-arriving REAL tool result (exec timeout fired after restart):
+      makeToolMsg([{ toolCallId: 'tool-A', content: 'Error: Command timed out after 30s' }]),
+      // Conversation continued:
+      makeAssistantWithTools(['tool-B']),
+      makeToolResult(['tool-B']),
+      makeMessage({ role: 'user', content: 'Ping pong' }),
+    ];
+
+    const { messages: result, repaired } = repairHistory(messages);
+
+    expect(repaired).toBe(true);
+    // Stray tool message (the late-arriving one) should be removed
+    expect(result.length).toBe(messages.length - 1);
+    // The sequence should be: assistant → tool(synthetic) → user → user → assistant → tool → user
+    expect(result.map((m) => m.role)).toEqual([
+      'assistant', 'tool', 'user', 'user', 'assistant', 'tool', 'user',
+    ]);
+    // The surviving tool-A result should be the synthetic one (the first)
+    const toolAResult = result.find(
+      (m) => m.role === 'tool' && m.toolResults?.some((r) => r.toolCallId === 'tool-A'),
+    );
+    expect(toolAResult?.toolResults?.[0]?.content).toContain('interrupted');
+  });
+
+  it('keeps properly paired tool messages untouched', () => {
+    const messages: SessionMessage[] = [
+      makeAssistantWithTools(['tool-A']),
+      makeToolResult(['tool-A']),
+      makeMessage({ role: 'user', content: 'thanks' }),
+    ];
+
+    const { messages: result, repaired } = repairHistory(messages);
+    expect(repaired).toBe(false);
+    expect(result.length).toBe(3);
+  });
+
+  it('removes multiple stray tool messages in sequence', () => {
+    const messages: SessionMessage[] = [
+      makeAssistantWithTools(['tool-A']),
+      makeToolMsg([{ toolCallId: 'tool-A', content: 'Error: interrupted', isError: true }]),
+      makeMessage({ role: 'user', content: 'crash recovery' }),
+      // Two stray tool results from different timed-out calls:
+      makeToolMsg([{ toolCallId: 'tool-A', content: 'late result 1' }]),
+      makeToolMsg([{ toolCallId: 'tool-A', content: 'late result 2' }]),
+      makeMessage({ role: 'user', content: 'hello' }),
+    ];
+
+    const { messages: result, repaired } = repairHistory(messages);
+    expect(repaired).toBe(true);
+    expect(result.length).toBe(4); // assistant, tool(synthetic), user(crash), user(hello)
+    expect(result.map((m) => m.role)).toEqual(['assistant', 'tool', 'user', 'user']);
+  });
+});

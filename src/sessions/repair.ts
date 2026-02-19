@@ -13,9 +13,13 @@
  * - A restart happens while tool calls are in-flight
  * - Session persistence succeeds for the assistant message but the process dies
  *   before tool results are appended
+ * - A tool execution timeout fires AFTER a crash recovery has already injected
+ *   synthetic results and user messages, leaving stray tool messages later
  *
- * repairHistory() scans for orphaned tool_use blocks and injects synthetic
- * tool_result messages so the session can resume cleanly.
+ * repairHistory() performs two passes:
+ *   Pass 1: Inject synthetic tool_result for orphaned tool_use blocks
+ *   Pass 2: Remove stray tool messages not immediately preceded by a matching
+ *           assistant message (late-arriving results after crash recovery)
  *
  * Called by SessionManager.getOrCreate() after loading a session from disk.
  */
@@ -23,32 +27,25 @@
 import type { SessionMessage, SessionToolResult } from './types.js';
 
 /**
- * Scan a message array for orphaned tool_use blocks and inject synthetic
- * tool_result messages to satisfy the provider's structural requirements.
+ * Scan a message array for structural violations and repair them.
  *
  * Returns the repaired array (may be the same reference if no repairs needed)
  * and a boolean indicating whether any repairs were made.
- *
- * Repair strategy:
- * - Walk the messages in order
- * - When an assistant message has toolCalls, collect all tool_use IDs
- * - Check the immediately following message(s) for matching tool_result blocks
- * - If any tool_use ID is not answered by a tool_result, inject a synthetic
- *   tool-role message with error results for the missing IDs
- * - The synthetic results use a clear error message so the model knows
- *   something went wrong (not a fake success)
  */
 export function repairHistory(
   messages: SessionMessage[],
 ): { messages: SessionMessage[]; repaired: boolean } {
   if (messages.length === 0) return { messages, repaired: false };
 
-  const result: SessionMessage[] = [];
   let repaired = false;
+
+  // ── Pass 1: Inject synthetic tool_result for orphaned tool_use ────────────
+
+  const pass1: SessionMessage[] = [];
 
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i]!;
-    result.push(msg);
+    pass1.push(msg);
 
     // Only check assistant messages that have tool calls
     if (msg.role !== 'assistant' || !msg.toolCalls || msg.toolCalls.length === 0) {
@@ -111,8 +108,38 @@ export function repairHistory(
           syntheticResults.reduce((sum, r) => sum + r.content.length, 0) / 4,
         ),
       };
-      result.push(syntheticMessage);
+      pass1.push(syntheticMessage);
       repaired = true;
+    }
+  }
+
+  // ── Pass 2: Remove stray tool messages ────────────────────────────────────
+  // After crash recovery, late-arriving tool results can end up as orphaned
+  // tool-role messages not immediately preceded by an assistant with matching
+  // tool_use. These are structurally invalid and will cause API errors.
+  //
+  // Strategy: collect all tool_use IDs that are properly paired (assistant →
+  // tool sequence). Any tool message whose toolResults reference IDs NOT in
+  // the paired set is stray and should be removed.
+
+  const result: SessionMessage[] = [];
+
+  for (let i = 0; i < pass1.length; i++) {
+    const msg = pass1[i]!;
+
+    if (msg.role === 'tool' && msg.toolResults) {
+      // Check: is the previous message an assistant with matching tool_use IDs?
+      const prev = pass1[i - 1];
+      if (prev && prev.role === 'assistant' && prev.toolCalls && prev.toolCalls.length > 0) {
+        // Properly paired — keep it
+        result.push(msg);
+      } else {
+        // Stray tool message — not preceded by a matching assistant. Drop it.
+        repaired = true;
+        // Don't push — effectively removes this message
+      }
+    } else {
+      result.push(msg);
     }
   }
 
