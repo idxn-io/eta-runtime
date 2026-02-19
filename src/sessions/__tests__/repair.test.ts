@@ -295,6 +295,98 @@ describe('repairHistory — stray tool messages', () => {
   });
 });
 
+// ─── Pass 3: Phantom tool_result entries inside paired tool messages ──────────
+
+describe('repairHistory — phantom tool_result entries', () => {
+  it('strips phantom tool_result from a paired tool message', () => {
+    // Exact production bug: assistant calls tool-B, but the tool result message
+    // contains results for both tool-A (phantom/late timeout) and tool-B (real).
+    // Pass 2 keeps the message because it's preceded by an assistant.
+    // Pass 3 should strip tool-A's result since the assistant only requested tool-B.
+    const messages: SessionMessage[] = [
+      makeMessage({ role: 'user', content: 'do something' }),
+      makeAssistantWithTools(['tool-B']),
+      makeToolMsg([
+        { toolCallId: 'tool-A', content: 'Error: Command timed out after 15s' },
+        { toolCallId: 'tool-B', content: 'Error: interrupted', isError: true },
+      ]),
+      makeMessage({ role: 'user', content: 'restart message' }),
+    ];
+
+    const { messages: result, repaired } = repairHistory(messages);
+    expect(repaired).toBe(true);
+    expect(result).toHaveLength(4);
+    // Tool message should only have tool-B's result now
+    const toolMsg = result[2]!;
+    expect(toolMsg.role).toBe('tool');
+    expect(toolMsg.toolResults).toHaveLength(1);
+    expect(toolMsg.toolResults![0]!.toolCallId).toBe('tool-B');
+    // Content should be updated too
+    const parsed = JSON.parse(toolMsg.content as string);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].toolCallId).toBe('tool-B');
+  });
+
+  it('removes entire tool message if ALL results are phantom', () => {
+    // Edge case: tool message has results only for IDs the assistant didn't request
+    const messages: SessionMessage[] = [
+      makeMessage({ role: 'user', content: 'do something' }),
+      makeAssistantWithTools(['tool-B']),
+      makeToolMsg([
+        { toolCallId: 'tool-X', content: 'phantom result 1' },
+        { toolCallId: 'tool-Y', content: 'phantom result 2' },
+      ]),
+      makeMessage({ role: 'user', content: 'hello' }),
+    ];
+
+    const { messages: result, repaired } = repairHistory(messages);
+    expect(repaired).toBe(true);
+    // tool-B has no results → Pass 1 should inject synthetic
+    // The phantom tool message should be dropped by Pass 3
+    // Final: user, assistant, tool(synthetic for tool-B), user
+    expect(result).toHaveLength(4);
+    const toolMsg = result.find(m => m.role === 'tool');
+    expect(toolMsg?.toolResults).toHaveLength(1);
+    expect(toolMsg?.toolResults?.[0]?.toolCallId).toBe('tool-B');
+  });
+
+  it('leaves clean paired messages untouched', () => {
+    const messages: SessionMessage[] = [
+      makeMessage({ role: 'user', content: 'do something' }),
+      makeAssistantWithTools(['tool-A', 'tool-B']),
+      makeToolResult(['tool-A', 'tool-B']),
+      makeMessage({ role: 'assistant', content: 'done' }),
+    ];
+
+    const { messages: result, repaired } = repairHistory(messages);
+    expect(repaired).toBe(false);
+    expect(result).toHaveLength(4);
+    expect(result[2]!.toolResults).toHaveLength(2);
+  });
+
+  it('handles multi-tool assistant with one phantom and one valid result', () => {
+    // Assistant called tool-A and tool-B. Tool message has tool-A, tool-B, and phantom tool-C.
+    const messages: SessionMessage[] = [
+      makeMessage({ role: 'user', content: 'do stuff' }),
+      makeAssistantWithTools(['tool-A', 'tool-B']),
+      makeToolMsg([
+        { toolCallId: 'tool-A', content: 'ok' },
+        { toolCallId: 'tool-C', content: 'phantom' },
+        { toolCallId: 'tool-B', content: 'ok' },
+      ]),
+      makeMessage({ role: 'assistant', content: 'results received' }),
+    ];
+
+    const { messages: result, repaired } = repairHistory(messages);
+    expect(repaired).toBe(true);
+    expect(result).toHaveLength(4);
+    const toolMsg = result[2]!;
+    expect(toolMsg.toolResults).toHaveLength(2);
+    const ids = new Set(toolMsg.toolResults!.map(r => r.toolCallId));
+    expect(ids).toEqual(new Set(['tool-A', 'tool-B']));
+  });
+});
+
 // ─── Exact crash scenario: assistant(toolCalls) → user (no tool result) ───────
 
 describe('repairHistory — in-session orphan (API error recovery)', () => {

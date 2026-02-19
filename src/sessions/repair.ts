@@ -16,10 +16,13 @@
  * - A tool execution timeout fires AFTER a crash recovery has already injected
  *   synthetic results and user messages, leaving stray tool messages later
  *
- * repairHistory() performs two passes:
+ * repairHistory() performs three passes:
  *   Pass 1: Inject synthetic tool_result for orphaned tool_use blocks
  *   Pass 2: Remove stray tool messages not immediately preceded by a matching
  *           assistant message (late-arriving results after crash recovery)
+ *   Pass 3: Strip individual tool_result entries from paired tool messages
+ *           when the toolCallId doesn't match any tool_use in the preceding
+ *           assistant (phantom late-arriving results merged into valid messages)
  *
  * Called by SessionManager.getOrCreate() after loading a session from disk.
  */
@@ -143,5 +146,49 @@ export function repairHistory(
     }
   }
 
-  return { messages: result, repaired };
+  // ── Pass 3: Strip phantom tool_result entries from paired tool messages ───
+  // A tool message can be properly preceded by an assistant (Pass 2 keeps it)
+  // but still contain extra toolResult entries that don't match the assistant's
+  // tool_use IDs. This happens when a late-arriving exec timeout result gets
+  // appended to an existing tool message for a different tool call.
+  //
+  // Strategy: for each tool message, keep only the toolResults whose
+  // toolCallId appears in the preceding assistant's toolCalls. If stripping
+  // leaves zero results, remove the tool message entirely.
+
+  const pass3: SessionMessage[] = [];
+
+  for (let i = 0; i < result.length; i++) {
+    const msg = result[i]!;
+
+    if (msg.role === 'tool' && msg.toolResults && msg.toolResults.length > 0) {
+      const prev = result[i - 1];
+      if (prev && prev.role === 'assistant' && prev.toolCalls && prev.toolCalls.length > 0) {
+        const validIds = new Set(prev.toolCalls.map((tc) => tc.id));
+        const filtered = msg.toolResults.filter((tr) => validIds.has(tr.toolCallId));
+
+        if (filtered.length < msg.toolResults.length) {
+          // Had phantom entries — repair
+          repaired = true;
+          if (filtered.length === 0) {
+            // All results were phantom — drop the entire tool message
+            continue;
+          }
+          // Keep only valid results
+          msg.toolResults = filtered;
+          msg.content = JSON.stringify(
+            filtered.map((r) => ({ toolCallId: r.toolCallId, content: r.content })),
+          );
+          msg.tokenEstimate = Math.ceil(
+            filtered.reduce((sum, r) => sum + r.content.length, 0) / 4,
+          );
+        }
+      }
+      pass3.push(msg);
+    } else {
+      pass3.push(msg);
+    }
+  }
+
+  return { messages: pass3, repaired };
 }
