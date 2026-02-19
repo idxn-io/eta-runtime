@@ -31,6 +31,8 @@ import {
   MessageReceivedEvent,
   MessageSendEvent,
   InferenceChunkEvent,
+  ToolCallEvent,
+  ToolResultEvent,
 } from '../../core/event-types.js';
 import type { MediaAttachment } from '../../core/event-types.js';
 import type { ChannelActions, ChannelCapabilities, ChannelPlugin } from '../types.js';
@@ -91,6 +93,25 @@ interface StreamState {
   /** Accumulated text so far */
   accumulated: string;
   /** Pending debounce timer, if any */
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+// ─── Tool progress state ──────────────────────────────────────────────────────
+
+interface ToolProgressEntry {
+  name: string;
+  status: 'running' | 'done' | 'error';
+  /** Brief result summary (truncated) */
+  summary?: string;
+}
+
+interface ToolProgressState {
+  chatId: number;
+  /** ID of the progress message (sent on first tool call) */
+  messageId: number;
+  /** Ordered list of tool calls in this inference turn */
+  tools: ToolProgressEntry[];
+  /** Debounce timer for batching rapid tool call/result pairs */
   timer: ReturnType<typeof setTimeout> | null;
 }
 
@@ -172,6 +193,13 @@ export class TelegramChannelPlugin implements ChannelPlugin {
   private readonly activeStreams = new Map<string, StreamState>();
 
   /**
+   * Active tool progress indicators: sessionKey → ToolProgressState.
+   * Created on first ToolCallEvent; updated on ToolResultEvent; finalized
+   * (edited with response) on MessageSendEvent.
+   */
+  private readonly activeToolProgress = new Map<string, ToolProgressState>();
+
+  /**
    * Proactive actions interface — created in start() once the bot is ready.
    * Exposed via the `actions` getter for the message tool.
    */
@@ -214,7 +242,13 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     const unsubChunk = bus.subscribe(InferenceChunkEvent, (event) => {
       void this.handleChunk(event);
     });
-    this.unsubs = [unsubSend, unsubChunk];
+    const unsubToolCall = bus.subscribe(ToolCallEvent, (event) => {
+      void this.handleToolCall(event);
+    });
+    const unsubToolResult = bus.subscribe(ToolResultEvent, (event) => {
+      void this.handleToolResult(event);
+    });
+    this.unsubs = [unsubSend, unsubChunk, unsubToolCall, unsubToolResult];
 
     // Start long polling with auto-restart on failure.
     // grammY's bot.start() resolves when bot.stop() is called.
@@ -276,6 +310,12 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       if (state.timer !== null) clearTimeout(state.timer);
     }
     this.activeStreams.clear();
+
+    // Cancel any pending tool progress timers
+    for (const [, state] of this.activeToolProgress) {
+      if (state.timer !== null) clearTimeout(state.timer);
+    }
+    this.activeToolProgress.clear();
 
     // Cancel all typing indicator timers
     for (const [, timer] of this.typingTimers) clearInterval(timer);
@@ -361,6 +401,19 @@ export class TelegramChannelPlugin implements ChannelPlugin {
   private buildSessionKey(userId: number): string {
     // Deterministic session key scopes this user's inference stream
     return `telegram:${userId}`;
+  }
+
+  /**
+   * Resolve a full session key (main:telegram:X) to the local key (telegram:X)
+   * used by this plugin's internal maps. Returns the input unchanged if it
+   * already starts with "telegram:".
+   */
+  private toLocalSessionKey(sessionKey: string): string {
+    const mainPrefix = 'main:';
+    if (sessionKey.startsWith(mainPrefix)) {
+      return sessionKey.slice(mainPrefix.length);
+    }
+    return sessionKey;
   }
 
   /** Active typing indicator timers per chatId */
@@ -640,6 +693,27 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       return;
     }
 
+    // If there's an active tool progress message, edit it with the final response
+    const toolProgress = this.activeToolProgress.get(sessionKey);
+    if (toolProgress !== null && toolProgress !== undefined && toolProgress.chatId === chatId) {
+      if (toolProgress.timer !== null) {
+        clearTimeout(toolProgress.timer);
+        toolProgress.timer = null;
+      }
+      this.activeToolProgress.delete(sessionKey);
+
+      const html = markdownToTelegramHtml(event.content);
+      try {
+        await this.bot.api.editMessageText(chatId, toolProgress.messageId, html, {
+          parse_mode: 'HTML',
+        });
+      } catch (err) {
+        console.error('[telegram] editMessageText failed (finalizing tool progress):', err);
+        await this.sendNewMessage(chatId, event.content, tgEvent);
+      }
+      return;
+    }
+
     await this.sendNewMessage(chatId, event.content, tgEvent);
   }
 
@@ -685,12 +759,19 @@ export class TelegramChannelPlugin implements ChannelPlugin {
   private async handleChunk(event: InferenceChunkEvent): Promise<void> {
     if (this.bot === null) return;
 
-    const sessionKey = event.sessionKey;
-    if (!sessionKey) return;
+    const rawKey = event.sessionKey;
+    if (!rawKey) return;
+
+    // Normalize to local key for internal map lookups
+    const sessionKey = this.toLocalSessionKey(rawKey);
 
     // Derive chatId from the session key (format: "telegram:<userId>")
     const chatId = this.resolveChatIdFromSession(sessionKey);
     if (chatId === null) return;
+
+    // Don't start streaming if we already have tool progress — the tool
+    // progress message will be used for the final response instead
+    if (this.activeToolProgress.has(sessionKey)) return;
 
     let state = this.activeStreams.get(sessionKey);
 
@@ -738,13 +819,16 @@ export class TelegramChannelPlugin implements ChannelPlugin {
   }
 
   /**
-   * Resolve a chatId from a session key of the form "telegram:<userId>".
+   * Resolve a chatId from a session key.
+   * Handles both "telegram:<userId>" and "main:telegram:<userId>" formats.
    * Falls back to the userChatMap. Returns null if the chatId cannot be determined.
    */
   private resolveChatIdFromSession(sessionKey: string): number | null {
+    // Normalize to local key format (strip "main:" prefix if present)
+    const localKey = this.toLocalSessionKey(sessionKey);
     const prefix = 'telegram:';
-    if (sessionKey.startsWith(prefix)) {
-      const userId = sessionKey.slice(prefix.length);
+    if (localKey.startsWith(prefix)) {
+      const userId = localKey.slice(prefix.length);
       const mapped = this.userChatMap.get(userId);
       if (mapped !== undefined) return mapped;
 
@@ -752,6 +836,125 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       if (!isNaN(parsed)) return parsed;
     }
     return null;
+  }
+
+  // ─── Tool Progress (ToolCallEvent / ToolResultEvent) ──────────────────────
+
+  /**
+   * Handle a tool call event — create or update the progress message.
+   * Shows which tools are being called with a spinner-style indicator.
+   */
+  private async handleToolCall(event: ToolCallEvent): Promise<void> {
+    if (this.bot === null) return;
+
+    const rawKey = event.sessionKey;
+    if (!rawKey) return;
+
+    const sessionKey = this.toLocalSessionKey(rawKey);
+    const chatId = this.resolveChatIdFromSession(sessionKey);
+    if (chatId === null) return;
+
+    let state = this.activeToolProgress.get(sessionKey);
+
+    if (state === undefined) {
+      // First tool call in this turn — send the progress message
+      try {
+        const text = this.formatToolProgress([{ name: event.tool, status: 'running' }]);
+        const sent = await this.bot.api.sendMessage(chatId, text, { parse_mode: 'HTML' });
+        state = {
+          chatId,
+          messageId: sent.message_id,
+          tools: [{ name: event.tool, status: 'running' }],
+          timer: null,
+        };
+        this.activeToolProgress.set(sessionKey, state);
+      } catch (err) {
+        console.error('[telegram] failed to send tool progress message:', err);
+      }
+      return;
+    }
+
+    // Subsequent tool call — add to the list and schedule an update
+    state.tools.push({ name: event.tool, status: 'running' });
+    this.scheduleToolProgressUpdate(sessionKey);
+  }
+
+  /**
+   * Handle a tool result event — mark the tool as done/error and update.
+   */
+  private async handleToolResult(event: ToolResultEvent): Promise<void> {
+    const rawKey = event.sessionKey;
+    if (!rawKey) return;
+
+    const sessionKey = this.toLocalSessionKey(rawKey);
+    const state = this.activeToolProgress.get(sessionKey);
+    if (state === undefined) return;
+
+    // Find the matching running tool (last one with this name that's still running)
+    for (let i = state.tools.length - 1; i >= 0; i--) {
+      const entry = state.tools[i]!;
+      if (entry.name === event.tool && entry.status === 'running') {
+        entry.status = event.error !== undefined ? 'error' : 'done';
+        // Brief summary — truncate to keep the message reasonable
+        if (event.error !== undefined) {
+          entry.summary = event.error.slice(0, 60);
+        }
+        break;
+      }
+    }
+
+    this.scheduleToolProgressUpdate(sessionKey);
+  }
+
+  /**
+   * Schedule a debounced update to the tool progress message.
+   * Batches rapid tool call/result pairs to avoid hitting edit rate limits.
+   */
+  private scheduleToolProgressUpdate(sessionKey: string): void {
+    const state = this.activeToolProgress.get(sessionKey);
+    if (state === undefined) return;
+
+    if (state.timer !== null) clearTimeout(state.timer);
+    state.timer = setTimeout(() => {
+      void this.flushToolProgressUpdate(sessionKey);
+    }, 300); // Slightly faster than stream debounce — tool updates are small
+  }
+
+  private async flushToolProgressUpdate(sessionKey: string): Promise<void> {
+    if (this.bot === null) return;
+    const state = this.activeToolProgress.get(sessionKey);
+    if (state === undefined) return;
+    state.timer = null;
+
+    const text = this.formatToolProgress(state.tools);
+    try {
+      await this.bot.api.editMessageText(state.chatId, state.messageId, text, {
+        parse_mode: 'HTML',
+      });
+    } catch (err) {
+      console.error('[telegram] editMessageText during tool progress failed:', err);
+    }
+  }
+
+  /**
+   * Format the tool progress list as an HTML message.
+   * Uses emoji indicators for status:
+   *   ⏳ running  ✅ done  ❌ error
+   */
+  private formatToolProgress(tools: ToolProgressEntry[]): string {
+    const lines = tools.map((t) => {
+      const icon = t.status === 'running' ? '⏳' : t.status === 'done' ? '✅' : '❌';
+      const suffix = t.summary ? ` — ${this.escapeHtml(t.summary)}` : '';
+      return `${icon} <code>${this.escapeHtml(t.name)}</code>${suffix}`;
+    });
+    return lines.join('\n');
+  }
+
+  private escapeHtml(text: string): string {
+    return text
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
   }
 
   // ─── Reactions ───────────────────────────────────────────────────────────
