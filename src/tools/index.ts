@@ -26,6 +26,7 @@ export { webSearchTool, webFetchTool } from './core/web.js';
 export { sessionStatusTool } from './core/session-status.js';
 export { createMessageTool } from './core/message.js';
 export { createImageTool } from './core/image.js';
+export { createPtyTools } from './core/pty.js';
 
 // ─── registerCoreTools ────────────────────────────────────────────────────────
 
@@ -34,6 +35,7 @@ import { execTool, processTool } from './core/exec.js';
 import { readTool, writeTool, editTool } from './core/files.js';
 import { webSearchTool, webFetchTool } from './core/web.js';
 import { sessionStatusTool } from './core/session-status.js';
+import { createPtyTools } from './core/pty.js';
 
 /**
  * Register all built-in core tools into the provided registry.
@@ -51,4 +53,9 @@ export function registerCoreTools(registry: ToolRegistry): void {
   registry.register(webSearchTool);
   registry.register(webFetchTool);
   registry.register(sessionStatusTool);
+
+  // PTY tools (persistent terminal sessions)
+  for (const tool of createPtyTools()) {
+    registry.register(tool);
+  }
 }

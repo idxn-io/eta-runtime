@@ -1,0 +1,431 @@
+/**
+ * src/tools/core/pty.ts
+ *
+ * Persistent PTY session tools: `pty_create`, `pty_send`, `pty_read`, `pty_list`, `pty_destroy`.
+ *
+ * Unlike `exec` (which spawns a fresh shell per command), PTY sessions are
+ * persistent interactive terminals. Use cases:
+ *   - SSH sessions to remote machines (RunPod, VPS, etc.)
+ *   - Interactive REPLs (python, node, etc.)
+ *   - Anything that needs stateful terminal interaction
+ *
+ * Each PTY session has:
+ *   - A name (user-chosen, e.g. "runpod", "python-repl")
+ *   - A scrollback buffer (last N bytes of output)
+ *   - A node-pty pseudo-terminal with real TTY semantics
+ *
+ * Design:
+ *   - Sessions persist for the lifetime of the Eta process
+ *   - Output accumulates in a ring buffer (default 64KB per session)
+ *   - `pty_read` returns new output since last read (cursor-based)
+ *   - `pty_send` writes to stdin (with optional newline)
+ *   - No shell injection concerns — these are fully interactive terminals
+ */
+
+import * as pty from 'node-pty';
+import type { ToolDefinition, ToolResult } from '../types.js';
+
+// ─── PTY Session State ────────────────────────────────────────────────────────
+
+const MAX_SCROLLBACK = 64 * 1024; // 64KB per session
+
+interface PtySession {
+  name: string;
+  process: pty.IPty;
+  /** Full scrollback buffer */
+  buffer: string;
+  /** Cursor: byte offset of last read position */
+  readCursor: number;
+  /** Whether the process has exited */
+  exited: boolean;
+  exitCode: number | null;
+  createdAt: number;
+  /** The command that started this PTY */
+  command: string;
+}
+
+/** Module-level map — shared across all pty tool invocations */
+const ptySessions = new Map<string, PtySession>();
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+function trimBuffer(session: PtySession): void {
+  if (session.buffer.length > MAX_SCROLLBACK) {
+    // Keep the last MAX_SCROLLBACK bytes, adjust cursor
+    const excess = session.buffer.length - MAX_SCROLLBACK;
+    session.buffer = session.buffer.slice(excess);
+    session.readCursor = Math.max(0, session.readCursor - excess);
+  }
+}
+
+/**
+ * Strip common ANSI escape sequences from terminal output.
+ * Keeps output readable for the model without raw escape codes.
+ */
+function stripAnsi(text: string): string {
+  // ESC[ ... letter (CSI sequences: cursor movement, colors, etc.)
+  // ESC] ... ST (OSC sequences: title setting, etc.)
+  // ESC( and ESC) (character set selection)
+  return text
+    .replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')      // CSI sequences
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '') // OSC sequences
+    .replace(/\x1b[()][A-Z0-9]/g, '')             // Character set
+    .replace(/\x1b[=>]/g, '')                      // Keypad mode
+    .replace(/\r\n/g, '\n')                        // Normalize line endings
+    .replace(/\r/g, '');                           // Remove bare CR
+}
+
+// ─── Tool Definitions ─────────────────────────────────────────────────────────
+
+export function ptyCreateTool(): ToolDefinition {
+  return {
+    name: 'pty_create',
+    description:
+      'Create a persistent PTY (pseudo-terminal) session. Use for SSH connections, ' +
+      'interactive REPLs, or any stateful terminal work. The session persists until ' +
+      'explicitly destroyed or the runtime restarts. Returns the session name.',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: {
+          type: 'string',
+          description:
+            'Unique name for this session (e.g. "runpod", "python"). ' +
+            'Used to reference the session in pty_send/pty_read/pty_destroy.',
+        },
+        command: {
+          type: 'string',
+          description:
+            'Command to start the PTY with. Default: "/bin/bash". ' +
+            'For SSH: "ssh root@host -p port -i ~/.ssh/key -o StrictHostKeyChecking=no"',
+        },
+        cols: {
+          type: 'number',
+          description: 'Terminal width in columns. Default: 120.',
+        },
+        rows: {
+          type: 'number',
+          description: 'Terminal height in rows. Default: 40.',
+        },
+        cwd: {
+          type: 'string',
+          description: 'Working directory for the PTY process. Default: home directory.',
+        },
+      },
+      required: ['name'],
+    },
+    async handler(params): Promise<ToolResult> {
+      try {
+        const name = params['name'] as string;
+        const command = (params['command'] as string | undefined) ?? '/bin/bash';
+        const cols = (params['cols'] as number | undefined) ?? 120;
+        const rows = (params['rows'] as number | undefined) ?? 40;
+        const cwd = (params['cwd'] as string | undefined) ?? process.env.HOME ?? '/tmp';
+
+        if (ptySessions.has(name)) {
+          return {
+            status: 'error',
+            error: `PTY session '${name}' already exists. Use pty_destroy first, or choose a different name.`,
+          };
+        }
+
+        // Parse command into shell + args for node-pty
+        // node-pty wants (file, args[], options) not a shell string
+        const parts = command.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? [command];
+        const file = parts[0]!;
+        const args = parts.slice(1).map(a => a.replace(/^["']|["']$/g, ''));
+
+        const proc = pty.spawn(file, args, {
+          name: 'xterm-256color',
+          cols,
+          rows,
+          cwd,
+          env: process.env as Record<string, string>,
+        });
+
+        const session: PtySession = {
+          name,
+          process: proc,
+          buffer: '',
+          readCursor: 0,
+          exited: false,
+          exitCode: null,
+          createdAt: Date.now(),
+          command,
+        };
+
+        // Accumulate output
+        proc.onData((data: string) => {
+          session.buffer += data;
+          trimBuffer(session);
+        });
+
+        proc.onExit(({ exitCode }) => {
+          session.exited = true;
+          session.exitCode = exitCode;
+          session.buffer += `\n[PTY exited with code ${exitCode}]\n`;
+        });
+
+        ptySessions.set(name, session);
+
+        return {
+          status: 'success',
+          data: {
+            name,
+            command,
+            pid: proc.pid,
+            message: `PTY session '${name}' created. Use pty_send to interact, pty_read to get output.`,
+          },
+        };
+      } catch (err) {
+        return { status: 'error', error: String(err) };
+      }
+    },
+  };
+}
+
+export function ptySendTool(): ToolDefinition {
+  return {
+    name: 'pty_send',
+    description:
+      'Send input to a persistent PTY session. Writes to the terminal stdin. ' +
+      'A newline is appended by default (like pressing Enter). ' +
+      'Use noNewline=true for partial input or special key sequences.',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: {
+          type: 'string',
+          description: 'Name of the PTY session to send input to.',
+        },
+        input: {
+          type: 'string',
+          description: 'Text to send to the terminal stdin.',
+        },
+        noNewline: {
+          type: 'boolean',
+          description: 'If true, do NOT append a newline after the input. Default: false.',
+        },
+      },
+      required: ['name', 'input'],
+    },
+    async handler(params): Promise<ToolResult> {
+      try {
+        const name = params['name'] as string;
+        const input = params['input'] as string;
+        const noNewline = (params['noNewline'] as boolean | undefined) ?? false;
+
+        const session = ptySessions.get(name);
+        if (!session) {
+          return {
+            status: 'error',
+            error: `PTY session '${name}' not found. Available: ${[...ptySessions.keys()].join(', ') || 'none'}`,
+          };
+        }
+
+        if (session.exited) {
+          return {
+            status: 'error',
+            error: `PTY session '${name}' has exited (code ${session.exitCode}). Create a new one.`,
+          };
+        }
+
+        const data = noNewline ? input : input + '\n';
+        session.process.write(data);
+
+        // Wait briefly for output to arrive
+        await new Promise(resolve => setTimeout(resolve, 500));
+
+        // Return any new output since last read
+        const newOutput = session.buffer.slice(session.readCursor);
+        session.readCursor = session.buffer.length;
+
+        return {
+          status: 'success',
+          data: {
+            sent: input,
+            output: stripAnsi(newOutput),
+            exited: session.exited,
+          },
+        };
+      } catch (err) {
+        return { status: 'error', error: String(err) };
+      }
+    },
+  };
+}
+
+export function ptyReadTool(): ToolDefinition {
+  return {
+    name: 'pty_read',
+    description:
+      'Read new output from a PTY session since the last read. ' +
+      'Returns only the unread portion. Use wait=true to block briefly if no new output yet. ' +
+      'Use full=true to get the entire scrollback buffer.',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: {
+          type: 'string',
+          description: 'Name of the PTY session to read from.',
+        },
+        wait: {
+          type: 'boolean',
+          description: 'If true, wait up to 3 seconds for new output before returning. Default: false.',
+        },
+        waitMs: {
+          type: 'number',
+          description: 'Custom wait time in milliseconds (max 30000). Overrides wait=true default.',
+        },
+        full: {
+          type: 'boolean',
+          description: 'If true, return the entire scrollback buffer, not just new output. Default: false.',
+        },
+      },
+      required: ['name'],
+    },
+    async handler(params): Promise<ToolResult> {
+      try {
+        const name = params['name'] as string;
+        const wait = (params['wait'] as boolean | undefined) ?? false;
+        const waitMs = Math.min((params['waitMs'] as number | undefined) ?? 3000, 30000);
+        const full = (params['full'] as boolean | undefined) ?? false;
+
+        const session = ptySessions.get(name);
+        if (!session) {
+          return {
+            status: 'error',
+            error: `PTY session '${name}' not found. Available: ${[...ptySessions.keys()].join(', ') || 'none'}`,
+          };
+        }
+
+        if (full) {
+          session.readCursor = session.buffer.length;
+          return {
+            status: 'success',
+            data: {
+              output: stripAnsi(session.buffer),
+              bytes: session.buffer.length,
+              exited: session.exited,
+              exitCode: session.exitCode,
+            },
+          };
+        }
+
+        // Check for new output
+        let newOutput = session.buffer.slice(session.readCursor);
+
+        if (!newOutput && wait && !session.exited) {
+          // Poll for new output
+          const deadline = Date.now() + waitMs;
+          while (Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 200));
+            newOutput = session.buffer.slice(session.readCursor);
+            if (newOutput) break;
+          }
+        }
+
+        session.readCursor = session.buffer.length;
+
+        return {
+          status: 'success',
+          data: {
+            output: stripAnsi(newOutput),
+            bytes: newOutput.length,
+            exited: session.exited,
+            exitCode: session.exitCode,
+          },
+        };
+      } catch (err) {
+        return { status: 'error', error: String(err) };
+      }
+    },
+  };
+}
+
+export function ptyListTool(): ToolDefinition {
+  return {
+    name: 'pty_list',
+    description: 'List all active PTY sessions with their status.',
+    parameters: {
+      type: 'object',
+      properties: {},
+      required: [],
+    },
+    async handler(): Promise<ToolResult> {
+      const sessions = [...ptySessions.entries()].map(([name, s]) => ({
+        name,
+        command: s.command,
+        pid: s.process.pid,
+        exited: s.exited,
+        exitCode: s.exitCode,
+        bufferSize: s.buffer.length,
+        unreadBytes: s.buffer.length - s.readCursor,
+        uptimeMs: Date.now() - s.createdAt,
+      }));
+
+      return {
+        status: 'success',
+        data: { sessions, count: sessions.length },
+      };
+    },
+  };
+}
+
+export function ptyDestroyTool(): ToolDefinition {
+  return {
+    name: 'pty_destroy',
+    description: 'Destroy a PTY session, killing the process and freeing resources.',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: {
+          type: 'string',
+          description: 'Name of the PTY session to destroy.',
+        },
+      },
+      required: ['name'],
+    },
+    async handler(params): Promise<ToolResult> {
+      try {
+        const name = params['name'] as string;
+
+        const session = ptySessions.get(name);
+        if (!session) {
+          return {
+            status: 'error',
+            error: `PTY session '${name}' not found. Available: ${[...ptySessions.keys()].join(', ') || 'none'}`,
+          };
+        }
+
+        if (!session.exited) {
+          session.process.kill();
+        }
+
+        ptySessions.delete(name);
+
+        return {
+          status: 'success',
+          data: {
+            name,
+            message: `PTY session '${name}' destroyed.`,
+          },
+        };
+      } catch (err) {
+        return { status: 'error', error: String(err) };
+      }
+    },
+  };
+}
+
+// ─── Export all tools ─────────────────────────────────────────────────────────
+
+export function createPtyTools(): ToolDefinition[] {
+  return [
+    ptyCreateTool(),
+    ptySendTool(),
+    ptyReadTool(),
+    ptyListTool(),
+    ptyDestroyTool(),
+  ];
+}
