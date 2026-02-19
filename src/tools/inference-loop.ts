@@ -65,6 +65,13 @@ export class InferenceLoop {
    *                       is detected (e.g., subagent reporting to parent session).
    *                       When called, resets the iteration budget to allow continued
    *                       execution as long as progress is being made.
+   * @param contextCeiling  Optional hard token ceiling. When the session's real
+   *                       token count (from provider responses) exceeds this value
+   *                       mid-loop, the model is forced to emit a progress summary
+   *                       instead of continuing tool calls. This creates a clean
+   *                       compaction boundary — the summary captures what was
+   *                       accomplished and what remains, and everything before it
+   *                       can be safely compacted on the next turn.
    * @returns              Final text content from the model
    */
   async run(
@@ -79,6 +86,7 @@ export class InferenceLoop {
     isCancelled?: () => boolean,
     systemPromptTiers?: import('../providers/types.js').SystemPromptTier[],
     onProgress?: (toolName: string, args: any) => boolean,
+    contextCeiling?: number,
   ): Promise<string> {
     const bus = context.bus;
     let iteration = 0;
@@ -209,6 +217,52 @@ export class InferenceLoop {
           isError: r.isError,
         })),
       });
+
+      // ── 8. Context ceiling check — force summary if approaching limit ─────
+      // After tool results are persisted, the session is in a consistent state.
+      // If the real token count exceeds the hard ceiling, we force the model to
+      // emit a progress summary instead of continuing. This creates a clean
+      // compaction boundary: the summary captures progress + remaining work,
+      // and everything before it can be safely rolled up on the next turn.
+
+      if (contextCeiling !== undefined && contextCeiling > 0) {
+        const budget = sessionManager.getTokenBudget(sessionKey);
+        if (budget.used >= contextCeiling) {
+          console.warn(
+            `[InferenceLoop] context ceiling hit for ${sessionKey}: ` +
+            `${budget.used} >= ${contextCeiling} — forcing progress summary`,
+          );
+
+          // Inject instruction as a user message (models respond to user, not system mid-convo)
+          sessionManager.addMessage(sessionKey, {
+            role: 'user',
+            content:
+              '[SYSTEM: Context window approaching limit. You MUST stop calling tools immediately. ' +
+              'Summarize your current progress: what you have accomplished so far, what results ' +
+              'you found, and what remains to be done. Be thorough — this summary will be the ' +
+              'only record after compaction. Do NOT call any tools in your response.]',
+          });
+
+          // Run one final inference with NO tools — model cannot escape into more tool calls
+          const summaryHistory = sessionManager.getHistory(sessionKey);
+          const summaryMessages = summaryHistory.map(sessionMessageToMessage);
+
+          const summaryResult = await router.route({
+            messages: summaryMessages,
+            tools: undefined, // No tools available — forces pure text response
+            model,
+            systemPromptTiers,
+          });
+
+          // Persist the summary as an assistant message
+          sessionManager.addMessage(sessionKey, {
+            role: 'assistant',
+            content: summaryResult.content,
+          });
+
+          return summaryResult.content;
+        }
+      }
 
       // Continue loop — model will see the tool results in the next iteration
       iteration++;

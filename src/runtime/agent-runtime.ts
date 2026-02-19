@@ -297,6 +297,13 @@ export class AgentRuntime {
     this.cancellationTokens.set(sessionKey, cancellationToken);
 
     try {
+      // Context ceiling: hard threshold at which the inference loop forces a
+      // progress summary instead of continuing tool calls. This creates a clean
+      // compaction boundary mid-loop. Computed as compactionThreshold + 0.1
+      // (capped at 0.95) × contextWindow.
+      const hardThreshold = Math.min(this.config.compactionThreshold + 0.1, 0.95);
+      const contextCeiling = Math.floor(this.config.contextWindow * hardThreshold);
+
       const loop = new InferenceLoop();
       const response = await loop.run(
         sessionKey,
@@ -313,6 +320,8 @@ export class AgentRuntime {
         true, // streaming=true: emit InferenceChunkEvent so channel plugins can stream
         () => cancellationToken.cancelled,
         systemPromptTiers,
+        undefined, // onProgress — not used in main agent
+        contextCeiling,
       );
 
       // ── 8. Emit response (skip if cancelled — /stop already sent confirmation) ──

@@ -153,6 +153,10 @@ export class SubAgentManager {
       return false; // Not progress
     };
 
+    // Context ceiling for subagents — same hard threshold as main agent
+    const hardThreshold = Math.min(this.agentConfig.compactionThreshold + 0.1, 0.95);
+    const contextCeiling = Math.floor(this.agentConfig.contextWindow * hardThreshold);
+
     const inferencePromise = loop.run(
       run.sessionKey,
       run.model,
@@ -169,6 +173,7 @@ export class SubAgentManager {
       isCancelled,
       undefined, // systemPromptTiers
       onProgress,
+      contextCeiling,
     );
 
     if (timeoutSeconds > 0) {
@@ -286,6 +291,10 @@ export class SubAgentManager {
       const loop = new InferenceLoop();
       const isCancelled = () => this.cancelledRuns.has(run.runId);
 
+      // Context ceiling for subagents — same hard threshold as main agent
+      const spawnHardThreshold = Math.min(this.agentConfig.compactionThreshold + 0.1, 0.95);
+      const spawnContextCeiling = Math.floor(this.agentConfig.contextWindow * spawnHardThreshold);
+
       const inferencePromise = loop.run(
         run.sessionKey,
         run.model,
@@ -300,6 +309,9 @@ export class SubAgentManager {
         this.agentConfig.maxToolIterations,
         false, // no streaming for sub-agents (output goes to session, not a channel)
         isCancelled,
+        undefined, // systemPromptTiers
+        undefined, // onProgress
+        spawnContextCeiling,
       );
 
       let result: string;

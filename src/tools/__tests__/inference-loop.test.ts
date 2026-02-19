@@ -619,6 +619,171 @@ describe('InferenceLoop streaming', () => {
     expect(chunkEvents[0]!.sessionKey).toBe('my-session');
   });
 
+  // ── Context ceiling — forced summary ─────────────────────────────────────
+
+  it('forces a progress summary when context ceiling is exceeded mid-loop', async () => {
+    // Simulate: model calls a tool, token usage exceeds ceiling, model forced to summarize
+    const toolCallResult = makeInferenceResult({
+      content: '',
+      toolCalls: [{ id: 'tc-1', name: 'do_thing', arguments: {} }],
+      usage: { inputTokens: 85000, outputTokens: 50 }, // 85K tokens — over 80K ceiling
+      stopReason: 'tool_use',
+    });
+    const summaryResult = makeInferenceResult({
+      content: 'Summary: I called do_thing and got results. Remaining: need to verify.',
+      toolCalls: undefined,
+      usage: { inputTokens: 90000, outputTokens: 100 },
+      stopReason: 'end',
+    });
+
+    const router = makeMockRouter([toolCallResult, summaryResult]);
+    const tool = makeSimpleToolDef('do_thing', { result: 'ok' });
+    const registry = new ToolRegistry();
+    registry.register(tool);
+    const ctx = makeContext(bus);
+
+    // Mock session manager with getTokenBudget that returns over-ceiling value
+    // after the first tool result is persisted
+    let addMessageCallCount = 0;
+    const history: SessionMessage[] = [];
+    const sessionManager = {
+      getHistory: vi.fn(() => [...history]),
+      addMessage: vi.fn((key: string, msg: Partial<SessionMessage>) => {
+        const full: SessionMessage = {
+          id: crypto.randomUUID(),
+          timestamp: Date.now(),
+          tokenEstimate: 10,
+          role: 'user' as const,
+          content: '',
+          ...msg,
+        };
+        history.push(full);
+        addMessageCallCount++;
+        return full;
+      }),
+      updateTokenUsage: vi.fn(),
+      getTokenBudget: vi.fn(() => ({
+        used: 85000, // Always reports 85K — over the 80K ceiling
+        limit: 100000,
+        remaining: 15000,
+      })),
+    };
+
+    const result = await loop.run(
+      'test-session',
+      'test-model',
+      sessionManager as unknown as SessionManager,
+      router as unknown as ModelRouter,
+      registry,
+      ctx,
+      25,     // maxIterations
+      false,  // streaming
+      undefined, // isCancelled
+      undefined, // systemPromptTiers
+      undefined, // onProgress
+      80000,    // contextCeiling — 80K threshold
+    );
+
+    // The result should be the forced summary, not another tool call
+    expect(result).toBe('Summary: I called do_thing and got results. Remaining: need to verify.');
+
+    // Router should have been called exactly twice: once for tool call, once for summary
+    expect(router.route).toHaveBeenCalledTimes(2);
+
+    // The second call should have no tools (forced text-only)
+    const secondCall = router.route.mock.calls[1]![0];
+    expect(secondCall.tools).toBeUndefined();
+
+    // Should have added a system instruction forcing summarization
+    const addedMessages = sessionManager.addMessage.mock.calls.map((c: any[]) => c[1]);
+    const ceilingSysMsg = addedMessages.find(
+      (m: any) => m.role === 'user' && typeof m.content === 'string' && m.content.includes('Context window approaching limit'),
+    );
+    expect(ceilingSysMsg).toBeDefined();
+  });
+
+  it('does not force summary when context ceiling is not exceeded', async () => {
+    // Model calls tool, but token usage is under ceiling — should continue normally
+    const toolCallResult = makeInferenceResult({
+      content: '',
+      toolCalls: [{ id: 'tc-1', name: 'do_thing', arguments: {} }],
+      usage: { inputTokens: 50000, outputTokens: 50 },
+      stopReason: 'tool_use',
+    });
+    const finalResult = makeInferenceResult({
+      content: 'Final answer after tool use.',
+      toolCalls: undefined,
+      stopReason: 'end',
+    });
+
+    const router = makeMockRouter([toolCallResult, finalResult]);
+    const tool = makeSimpleToolDef('do_thing', { result: 'ok' });
+    const registry = new ToolRegistry();
+    registry.register(tool);
+    const ctx = makeContext(bus);
+
+    const sessionManager = makeMockSessionManager();
+    // Add getTokenBudget to the mock — reports under ceiling
+    (sessionManager as any).getTokenBudget = vi.fn(() => ({
+      used: 50000,
+      limit: 100000,
+      remaining: 50000,
+    }));
+
+    const result = await loop.run(
+      'test-session',
+      'test-model',
+      sessionManager as unknown as SessionManager,
+      router as unknown as ModelRouter,
+      registry,
+      ctx,
+      25,
+      false,
+      undefined,
+      undefined,
+      undefined,
+      80000, // ceiling at 80K — usage is only 50K, should NOT trigger
+    );
+
+    // Should get the normal final answer, not a forced summary
+    expect(result).toBe('Final answer after tool use.');
+    // Router called twice: tool call + final answer (normal flow)
+    expect(router.route).toHaveBeenCalledTimes(2);
+  });
+
+  it('skips ceiling check when contextCeiling is not provided', async () => {
+    // Ensure no crash or behavior change when ceiling is undefined
+    const toolCallResult = makeInferenceResult({
+      content: '',
+      toolCalls: [{ id: 'tc-1', name: 'do_thing', arguments: {} }],
+      usage: { inputTokens: 999999, outputTokens: 50 }, // Massive tokens but no ceiling set
+      stopReason: 'tool_use',
+    });
+    const finalResult = makeInferenceResult({
+      content: 'Normal completion.',
+      toolCalls: undefined,
+      stopReason: 'end',
+    });
+
+    const router = makeMockRouter([toolCallResult, finalResult]);
+    const tool = makeSimpleToolDef('do_thing');
+    const registry = new ToolRegistry();
+    registry.register(tool);
+    const ctx = makeContext(bus);
+    const sessionManager = makeMockSessionManager();
+
+    const result = await loop.run(
+      'test-session',
+      'test-model',
+      sessionManager as unknown as SessionManager,
+      router as unknown as ModelRouter,
+      registry,
+      ctx,
+    );
+
+    expect(result).toBe('Normal completion.');
+  });
+
   it('stops iterating when done=true chunk arrives mid-stream', async () => {
     const chunks: InferenceChunk[] = [
       { delta: 'first', done: false },
