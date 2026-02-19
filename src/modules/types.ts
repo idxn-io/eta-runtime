@@ -16,6 +16,7 @@
 import type { EventBus } from '../core/event-bus.js';
 import type { ToolRegistry } from '../tools/index.js';
 import type { SessionManager } from '../sessions/index.js';
+import type { ResourceMeter } from './resource-meter.js';
 
 // ─── Module Context ───────────────────────────────────────────────────────────
 
@@ -25,6 +26,10 @@ import type { SessionManager } from '../sessions/index.js';
  * Modules receive bus, tools, and sessions. They should use the moduleId field
  * as the `source` parameter for any events they emit, so audit logs can trace
  * which module produced which event.
+ *
+ * The resources meter provides metered access to external operations (exec,
+ * HTTP, messages) with fatigue-based throttling. Modules should prefer
+ * ctx.resources.exec() over raw execSync(), etc.
  */
 export interface ModuleContext {
   bus: EventBus;
@@ -32,6 +37,8 @@ export interface ModuleContext {
   sessions: SessionManager;
   /** The module's own ID — for use in event source fields and tool descriptions */
   moduleId: string;
+  /** Resource meter — metered access to exec, HTTP, messages with fatigue tracking */
+  resources: ResourceMeter;
 }
 
 // ─── Runtime Module ───────────────────────────────────────────────────────────

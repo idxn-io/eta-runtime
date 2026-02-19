@@ -40,6 +40,7 @@ import { ModuleLoadedEvent, ModuleUnloadedEvent } from '../core/event-types.js';
 import type { ToolRegistry } from '../tools/index.js';
 import type { SessionManager } from '../sessions/index.js';
 import type { RuntimeModule, ModuleContext } from './types.js';
+import { ResourceMeter } from './resource-meter.js';
 import type { ModuleLoadJournalEntry, ModuleManifest } from '../watchdog/types.js';
 import {
   readManifest,
@@ -127,11 +128,14 @@ export class ModuleLoader {
     const unsubscribers: Unsubscribe[] = [];
     const trackingBus = this.createTrackingBus(unsubscribers);
 
+    const resourceMeter = new ResourceMeter(moduleId, undefined, this.bus);
+
     const ctx: ModuleContext = {
       bus: trackingBus,
       tools: this.tools,
       sessions: this.sessions,
       moduleId,
+      resources: resourceMeter,
     };
 
     // Step 6: Call init() with a 30-second timeout

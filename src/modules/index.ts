@@ -6,6 +6,10 @@
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 export type { RuntimeModule, ModuleContext } from './types.js';
+export type { ResourceLimits, ResourceSnapshot, ResourceCategory } from './resource-meter.js';
+
+// ─── Resource Meter ───────────────────────────────────────────────────────────
+export { ResourceMeter, DEFAULT_LIMITS } from './resource-meter.js';
 
 // ─── Compiler ─────────────────────────────────────────────────────────────────
 export { compileModule } from './compiler.js';
