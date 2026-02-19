@@ -187,31 +187,51 @@ export class ModelRouter {
   }
 
   /**
-   * Record estimated usage for a completed streaming request.
+   * Record usage for a completed streaming request.
    *
-   * Streaming responses don't return an InferenceResult with token counts, so
-   * we estimate outputTokens from the accumulated content length (~4 chars/token).
-   * inputTokens is logged as 0 (unknown) until M2+ session layer can supply real
-   * counts from provider response headers or trailer metadata.
-   *
-   * @param providerId             The provider that handled the stream
-   * @param model                  The resolved model ID (not the alias)
-   * @param estimatedOutputTokens  Math.ceil(fullContent.length / 4)
+   * If the provider's final chunk includes real usage data (Anthropic does),
+   * we use that. Otherwise falls back to estimated output tokens.
    */
-  recordStreamUsage(providerId: string, model: string, estimatedOutputTokens: number): void {
+  recordStreamUsage(
+    providerId: string,
+    model: string,
+    estimatedOutputTokens: number,
+    realUsage?: {
+      inputTokens: number;
+      outputTokens: number;
+      cacheReadTokens?: number;
+      cacheCreationTokens?: number;
+    },
+  ): void {
     const entry: UsageEntry = {
       timestamp: Date.now(),
       model,
       provider: providerId,
-      // inputTokens is unavailable from streaming — placeholder until real header data (M2+)
-      inputTokens: 0,
-      outputTokens: estimatedOutputTokens,
+      inputTokens: realUsage?.inputTokens ?? 0,
+      outputTokens: realUsage?.outputTokens ?? estimatedOutputTokens,
+      cacheReadTokens: realUsage?.cacheReadTokens,
+      cacheCreationTokens: realUsage?.cacheCreationTokens,
     };
     this.usageLog.push(entry);
-    console.log(
-      `[ModelRouter] stream usage provider=${providerId} model=${model} ` +
-        `in=0(est) out=${estimatedOutputTokens}(est)`,
-    );
+
+    if (realUsage) {
+      const cacheRead = realUsage.cacheReadTokens ?? 0;
+      const cacheWrite = realUsage.cacheCreationTokens ?? 0;
+      const totalInput = realUsage.inputTokens + cacheRead + cacheWrite;
+      const cacheInfo = cacheRead > 0 || cacheWrite > 0
+        ? ` cache_read=${cacheRead} cache_write=${cacheWrite}` +
+          (totalInput > 0 ? ` hit=${Math.round((cacheRead / totalInput) * 100)}%` : '')
+        : '';
+      console.log(
+        `[ModelRouter] usage provider=${providerId} model=${model} ` +
+          `in=${realUsage.inputTokens} out=${realUsage.outputTokens}${cacheInfo}`,
+      );
+    } else {
+      console.log(
+        `[ModelRouter] stream usage provider=${providerId} model=${model} ` +
+          `in=0(est) out=${estimatedOutputTokens}(est)`,
+      );
+    }
   }
 
   // ─── Internals ─────────────────────────────────────────────────────────────
@@ -238,12 +258,23 @@ export class ModelRouter {
       provider: providerId,
       inputTokens: result.usage.inputTokens,
       outputTokens: result.usage.outputTokens,
+      cacheReadTokens: result.usage.cacheReadTokens,
+      cacheCreationTokens: result.usage.cacheCreationTokens,
     };
     this.usageLog.push(entry);
-    // Log for observability — routable to a metrics system later
+
+    // Log for observability — include cache stats when present
+    const cacheRead = result.usage.cacheReadTokens ?? 0;
+    const cacheWrite = result.usage.cacheCreationTokens ?? 0;
+    const totalInput = result.usage.inputTokens + cacheRead + cacheWrite;
+    const cacheInfo = cacheRead > 0 || cacheWrite > 0
+      ? ` cache_read=${cacheRead} cache_write=${cacheWrite}` +
+        (totalInput > 0 ? ` hit=${Math.round((cacheRead / totalInput) * 100)}%` : '')
+      : '';
+
     console.log(
       `[ModelRouter] usage provider=${providerId} model=${result.model} ` +
-        `in=${result.usage.inputTokens} out=${result.usage.outputTokens}`,
+        `in=${result.usage.inputTokens} out=${result.usage.outputTokens}${cacheInfo}`,
     );
   }
 }

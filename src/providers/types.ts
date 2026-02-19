@@ -94,7 +94,14 @@ export interface InferenceResult {
   /** Tool calls the model is requesting, if any */
   toolCalls?: ToolCall[];
   /** Token usage for cost tracking */
-  usage: { inputTokens: number; outputTokens: number };
+  usage: {
+    inputTokens: number;
+    outputTokens: number;
+    /** Anthropic: tokens read from cache (90% cheaper) */
+    cacheReadTokens?: number;
+    /** Anthropic: tokens written to cache (25% more expensive, amortized over hits) */
+    cacheCreationTokens?: number;
+  };
   /** The actual model identifier used (may differ from requested if aliased) */
   model: string;
   /** Why the model stopped generating */
@@ -109,6 +116,13 @@ export interface InferenceChunk {
   toolCall?: Partial<ToolCall>;
   /** True on the final chunk — consumers should stop iterating after this */
   done: boolean;
+  /** Token usage — only present on the final chunk (done=true) for providers that report it */
+  usage?: {
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens?: number;
+    cacheCreationTokens?: number;
+  };
 }
 
 // ─── Provider Interface ───────────────────────────────────────────────────────
@@ -154,4 +168,8 @@ export interface UsageEntry {
   provider: string;
   inputTokens: number;
   outputTokens: number;
+  /** Anthropic: tokens served from cache */
+  cacheReadTokens?: number;
+  /** Anthropic: tokens written to cache */
+  cacheCreationTokens?: number;
 }

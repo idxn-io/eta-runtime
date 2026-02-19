@@ -94,9 +94,16 @@ export class ModelRouterSystem {
 
       let fullContent = '';
       let toolCalls: ToolCall[] | undefined;
+      let finalUsage: { inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheCreationTokens?: number } | undefined;
 
       for await (const chunk of stream) {
-        if (chunk.done) break;
+        if (chunk.done) {
+          // Capture real usage from the final chunk if the provider reports it
+          if (chunk.usage) {
+            finalUsage = chunk.usage;
+          }
+          break;
+        }
 
         if (chunk.delta) {
           fullContent += chunk.delta;
@@ -120,10 +127,9 @@ export class ModelRouterSystem {
         }
       }
 
-      // Record estimated stream usage. ~4 chars ≈ 1 token; inputTokens is 0
-      // (unavailable from streaming) — will be replaced with real data in M2+.
+      // Record usage — use real data from provider if available, else estimate
       const estimatedOutputTokens = Math.ceil(fullContent.length / 4);
-      this.router.recordStreamUsage(provider.id, modelId, estimatedOutputTokens);
+      this.router.recordStreamUsage(provider.id, modelId, estimatedOutputTokens, finalUsage);
 
       // Emit the complete response
       await this.bus.emit(

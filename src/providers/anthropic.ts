@@ -305,12 +305,16 @@ export class AnthropicProvider implements LLMProvider {
           tools: tools && tools.length > 0 ? tools : undefined,
         });
 
+        // Extract cache stats — Anthropic returns these but they're not in the TS types yet
+        const rawUsage = response.usage as unknown as Record<string, number>;
         return {
           content: extractText(response.content),
           toolCalls: extractToolCalls(response.content),
           usage: {
             inputTokens: response.usage.input_tokens,
             outputTokens: response.usage.output_tokens,
+            cacheReadTokens: rawUsage.cache_read_input_tokens ?? 0,
+            cacheCreationTokens: rawUsage.cache_creation_input_tokens ?? 0,
           },
           model: response.model,
           stopReason: mapStopReason(response.stop_reason),
@@ -389,7 +393,29 @@ export class AnthropicProvider implements LLMProvider {
     let currentToolCallName: string | undefined;
     let currentToolCallArgs = '';
 
+    // Accumulate usage from message_start and message_delta events
+    let streamInputTokens = 0;
+    let streamOutputTokens = 0;
+    let streamCacheReadTokens = 0;
+    let streamCacheCreationTokens = 0;
+
     for await (const event of stream) {
+      // Capture usage from message-level events
+      if (event.type === 'message_start') {
+        const u = (event as any).message?.usage as Record<string, number> | undefined;
+        if (u) {
+          streamInputTokens = u.input_tokens ?? 0;
+          streamOutputTokens = u.output_tokens ?? 0;
+          streamCacheReadTokens = u.cache_read_input_tokens ?? 0;
+          streamCacheCreationTokens = u.cache_creation_input_tokens ?? 0;
+        }
+      } else if (event.type === 'message_delta') {
+        const u = (event as any).usage as Record<string, number> | undefined;
+        if (u) {
+          streamOutputTokens += u.output_tokens ?? 0;
+        }
+      }
+
       if (event.type === 'content_block_start') {
         if (event.content_block.type === 'tool_use') {
           currentToolCallId = event.content_block.id;
@@ -436,7 +462,16 @@ export class AnthropicProvider implements LLMProvider {
       }
     }
 
-    yield { delta: '', done: true };
+    yield {
+      delta: '',
+      done: true,
+      usage: {
+        inputTokens: streamInputTokens,
+        outputTokens: streamOutputTokens,
+        cacheReadTokens: streamCacheReadTokens,
+        cacheCreationTokens: streamCacheCreationTokens,
+      },
+    };
   }
 
   async isAvailable(): Promise<boolean> {
