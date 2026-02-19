@@ -24,9 +24,22 @@ import type {
   MeshActions,
   PeerInfo,
   AuthChallengePayload,
+  TaskRequestPayload,
+  InferenceRequestPayload,
 } from './types.js';
 import { MeshMessageEvent } from './events.js';
 import { loadOrGenerateKeyPair, signChallenge, type MeshKeyPair } from './crypto.js';
+
+// ─── Task Handler ─────────────────────────────────────────────────────────────
+
+/**
+ * Handler for incoming task/inference requests from the mesh.
+ * Returns the result payload to send back to the requester.
+ */
+export type MeshTaskHandler = (
+  taskType: string,
+  params: Record<string, unknown>,
+) => Promise<{ result: unknown; durationMs: number }>;
 
 export class MeshSpokePlugin implements ChannelPlugin, MeshActions {
   readonly id = 'mesh';
@@ -42,6 +55,7 @@ export class MeshSpokePlugin implements ChannelPlugin, MeshActions {
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private hubLatencyMs?: number;
   private connectedAt?: number;
+  private taskHandler: MeshTaskHandler | null = null;
   private pendingReplies = new Map<string, {
     resolve: (msg: MeshMessage) => void;
     reject: (err: Error) => void;
@@ -50,6 +64,14 @@ export class MeshSpokePlugin implements ChannelPlugin, MeshActions {
 
   constructor(config: MeshSpokeConfig) {
     this.config = config;
+  }
+
+  /**
+   * Register a handler for incoming task/inference requests.
+   * Called by boot.ts to wire up the ModelRouter.
+   */
+  setTaskHandler(handler: MeshTaskHandler): void {
+    this.taskHandler = handler;
   }
 
   async start(bus: EventBus): Promise<void> {
@@ -224,12 +246,132 @@ export class MeshSpokePlugin implements ChannelPlugin, MeshActions {
       return;
     }
 
-    // Emit to local event bus
+    // ── Task / Inference request handling ────────────────────────────────────
+    if (msg.type === 'task.request') {
+      this.handleTaskRequest(msg);
+      return;
+    }
+
+    if (msg.type === 'inference.request') {
+      this.handleInferenceRequest(msg);
+      return;
+    }
+
+    if (msg.type === 'status') {
+      this.sendRaw({
+        type: 'status',
+        to: msg.from,
+        payload: {
+          peerId: this.config.peerId,
+          authenticated: this.authenticated,
+          capabilities: this.config.capabilities,
+          hasTaskHandler: this.taskHandler !== null,
+          uptimeMs: this.connectedAt ? Date.now() - this.connectedAt : 0,
+        },
+        replyTo: msg.id,
+      });
+      return;
+    }
+
+    // Emit unhandled to local event bus
     if (this.bus) {
       this.bus.emit(new MeshMessageEvent(
         msg.from, msg.to, msg.type, msg.payload,
         'mesh-spoke', undefined, msg,
       ));
+    }
+  }
+
+  // ── Task Handling ───────────────────────────────────────────────────────
+
+  private async handleTaskRequest(msg: MeshMessage): Promise<void> {
+    const payload = msg.payload as unknown as TaskRequestPayload;
+    const startTime = Date.now();
+
+    console.log(`[mesh-spoke] task.request: ${payload.taskType} — "${payload.description}" (${payload.taskId})`);
+
+    if (!this.taskHandler) {
+      this.sendRaw({
+        type: 'task.failed',
+        to: msg.from,
+        payload: {
+          taskId: payload.taskId,
+          error: 'no task handler registered on this spoke',
+          durationMs: Date.now() - startTime,
+        },
+        replyTo: msg.id,
+      });
+      return;
+    }
+
+    try {
+      const { result, durationMs } = await this.taskHandler(payload.taskType, payload.params);
+      this.sendRaw({
+        type: 'task.complete',
+        to: msg.from,
+        payload: {
+          taskId: payload.taskId,
+          result,
+          durationMs,
+        },
+        replyTo: msg.id,
+      });
+      console.log(`[mesh-spoke] task.complete: ${payload.taskId} (${durationMs}ms)`);
+    } catch (err) {
+      this.sendRaw({
+        type: 'task.failed',
+        to: msg.from,
+        payload: {
+          taskId: payload.taskId,
+          error: (err as Error).message,
+          durationMs: Date.now() - startTime,
+        },
+        replyTo: msg.id,
+      });
+      console.error(`[mesh-spoke] task.failed: ${payload.taskId} — ${(err as Error).message}`);
+    }
+  }
+
+  private async handleInferenceRequest(msg: MeshMessage): Promise<void> {
+    const payload = msg.payload as unknown as InferenceRequestPayload;
+    const startTime = Date.now();
+
+    console.log(`[mesh-spoke] inference.request from ${msg.from} (model: ${payload.model ?? 'default'})`);
+
+    if (!this.taskHandler) {
+      this.sendRaw({
+        type: 'task.failed',
+        to: msg.from,
+        payload: {
+          error: 'no task handler registered on this spoke',
+          durationMs: Date.now() - startTime,
+        },
+        replyTo: msg.id,
+      });
+      return;
+    }
+
+    try {
+      // Route inference through the generic task handler with type 'inference'
+      const { result, durationMs } = await this.taskHandler('inference', payload as unknown as Record<string, unknown>);
+      this.sendRaw({
+        type: 'inference.result',
+        to: msg.from,
+        payload: result as Record<string, unknown>,
+        replyTo: msg.id,
+      });
+      console.log(`[mesh-spoke] inference.result sent (${durationMs}ms)`);
+    } catch (err) {
+      this.sendRaw({
+        type: 'task.failed',
+        to: msg.from,
+        payload: {
+          error: (err as Error).message,
+          durationMs: Date.now() - startTime,
+        },
+        replyTo: msg.id,
+      });
+      console.error(`[mesh-spoke] inference.failed — ${(err as Error).message}`);
     }
   }
 

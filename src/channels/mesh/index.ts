@@ -6,6 +6,7 @@
 
 export { MeshHubPlugin } from './hub.js';
 export { MeshSpokePlugin } from './spoke.js';
+export type { MeshTaskHandler } from './spoke.js';
 export { MeshMessageEvent, MeshPeerEvent } from './events.js';
 export { createMeshTools } from './tools.js';
 export { generateKeyPair, loadOrGenerateKeyPair, signChallenge, verifyChallenge, generateChallenge } from './crypto.js';

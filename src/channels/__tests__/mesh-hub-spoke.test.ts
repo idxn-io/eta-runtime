@@ -143,12 +143,13 @@ describe('Mesh Hub + Spoke (Ed25519)', () => {
     const received: MeshMessageEvent[] = [];
     spokeBus.subscribe(MeshMessageEvent, (e) => { received.push(e); });
 
-    await hub.send({ to: 'spoke-test', type: 'status', payload: { uptime: 12345 } });
+    // Use a custom message type that isn't intercepted by built-in handlers
+    await hub.send({ to: 'spoke-test', type: 'deliberation.start' as any, payload: { topic: 'test-passthrough' } });
     await sleep(200);
 
     expect(received).toHaveLength(1);
-    expect(received[0].meshType).toBe('status');
-    expect(received[0].payload).toEqual({ uptime: 12345 });
+    expect(received[0].meshType).toBe('deliberation.start');
+    expect(received[0].payload).toEqual({ topic: 'test-passthrough' });
   });
 
   it('request/reply works with Ed25519 auth', async () => {
@@ -166,24 +167,16 @@ describe('Mesh Hub + Spoke (Ed25519)', () => {
     await spoke.start(spokeBus);
     await sleep(500);
 
-    spokeBus.subscribe(MeshMessageEvent, async (event) => {
-      if (event.meshType === 'status' && event.originalMessage) {
-        await spoke.send({
-          to: event.fromPeer,
-          type: 'status',
-          payload: { gpu: 'A40', vram: 48 },
-          replyTo: event.originalMessage.id,
-        });
-      }
-    });
-
+    // Spoke now handles 'status' requests natively — no manual bus subscription needed
     const reply = await hub.request(
       { to: 'spoke-test', type: 'status', payload: { query: 'gpu-info' } },
       5000,
     );
 
     expect(reply.type).toBe('status');
-    expect(reply.payload).toEqual({ gpu: 'A40', vram: 48 });
+    expect(reply.payload).toHaveProperty('peerId', 'spoke-test');
+    expect(reply.payload).toHaveProperty('authenticated', true);
+    expect(reply.payload).toHaveProperty('hasTaskHandler', false);
   });
 
   it('peer registration flow works', async () => {

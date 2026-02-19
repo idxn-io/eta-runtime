@@ -364,6 +364,48 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
       toolRegistry.register(tool);
     }
     console.log(`[boot] registered ${meshTools.length} mesh tools`);
+
+    // Wire up task handler for spoke instances
+    if (meshChannel instanceof MeshSpokePlugin) {
+      meshChannel.setTaskHandler(async (taskType, params) => {
+        const startTime = Date.now();
+
+        if (taskType === 'inference') {
+          // Direct inference via ModelRouter
+          const messages = (params.messages as Array<{ role: string; content: string }>) ?? [];
+          const result = await modelRouter.route({
+            model: (params.model as string) ?? config.model,
+            messages: messages.map((m) => ({ role: m.role as 'user' | 'assistant' | 'system', content: m.content })),
+            systemPrompt: params.systemPrompt as string | undefined,
+            maxTokens: (params.maxTokens as number) ?? 4096,
+            temperature: params.temperature as number | undefined,
+          });
+          return {
+            result: {
+              content: result.content,
+              model: result.model,
+              usage: result.usage,
+              durationMs: Date.now() - startTime,
+            },
+            durationMs: Date.now() - startTime,
+          };
+        }
+
+        if (taskType === 'status') {
+          return {
+            result: {
+              peerId: config.id ?? 'spoke',
+              model: config.model,
+              uptimeMs: Date.now() - startTime,
+            },
+            durationMs: Date.now() - startTime,
+          };
+        }
+
+        throw new Error(`unsupported task type: ${taskType}`);
+      });
+      console.log('[boot] mesh spoke task handler wired to ModelRouter');
+    }
   }
 
   // ── 12. Start scheduler + auto-create heartbeat ───────────────────────────
