@@ -477,7 +477,7 @@ function etaConfigToAgentConfig(eta: EtaConfig): AgentConfig {
     fallbacks: eta.fallbacks,
     contextWindow: eta.contextWindow ?? 131072,
     compactionThreshold: eta.compactionThreshold ?? 0.8,
-    maxToolIterations: eta.maxToolIterations ?? 25,
+    maxToolIterations: eta.maxToolIterations ?? 50,
     workspaceDir: eta.workspaceDir ?? path.resolve(homeDir, '.openclaw/workspace'),
     sessionsDir: eta.sessionsDir ?? path.resolve(defaultEtaDir, 'sessions'),
     persona: eta.persona ? {
@@ -589,7 +589,7 @@ function loadConfig(absPath: string): AgentConfig {
     fallbacks: (obj['fallbacks'] as string[] | undefined) ?? [],
     contextWindow: obj['contextWindow'] as number,
     compactionThreshold: (obj['compactionThreshold'] as number | undefined) ?? 0.8,
-    maxToolIterations: (obj['maxToolIterations'] as number | undefined) ?? 25,
+    maxToolIterations: (obj['maxToolIterations'] as number | undefined) ?? 50,
     workspaceDir: obj['workspaceDir'] as string,
     sessionsDir: obj['sessionsDir'] as string,
     persona: applyPersonaDefaults((obj['persona'] as Partial<AgentConfig['persona']> | undefined) ?? {}),

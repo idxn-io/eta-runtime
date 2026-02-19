@@ -36,7 +36,7 @@ import { ToolCallEvent, ToolResultEvent, InferenceChunkEvent, messageToText } fr
 import type { ToolRegistry } from './registry.js';
 import type { ToolContext } from './types.js';
 
-const DEFAULT_MAX_ITERATIONS = 25;
+const DEFAULT_MAX_ITERATIONS = 50;
 const SOURCE = 'inference-loop';
 
 // ─── InferenceLoop ────────────────────────────────────────────────────────────
