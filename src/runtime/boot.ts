@@ -47,8 +47,11 @@ import {
   BrowserChannelPlugin,
   TelegramChannelPlugin,
   ShortwaveChannelPlugin,
+  MeshHubPlugin,
+  MeshSpokePlugin,
+  createMeshTools,
 } from '../channels/index.js';
-import type { ChannelPlugin } from '../channels/index.js';
+import type { ChannelPlugin, MeshActions } from '../channels/index.js';
 import type { ChannelActions } from '../channels/types.js';
 import { AgentRuntime } from './agent-runtime.js';
 import { CommandRouter } from './command-router.js';
@@ -345,6 +348,23 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
   const imageTool = createImageTool(modelRouter, config.model);
   toolRegistry.register(imageTool);
   console.log('[boot] registered image tool');
+
+  // ── 11d. Register mesh tools if a mesh channel is active ──────────────────
+  const meshChannel = channels.find(
+    (c) => c instanceof MeshHubPlugin || c instanceof MeshSpokePlugin,
+  );
+  if (meshChannel) {
+    const getMeshActions = (): MeshActions | null => {
+      if (meshChannel instanceof MeshHubPlugin) return meshChannel.meshActions;
+      if (meshChannel instanceof MeshSpokePlugin) return meshChannel.meshActions;
+      return null;
+    };
+    const meshTools = createMeshTools(getMeshActions);
+    for (const tool of meshTools) {
+      toolRegistry.register(tool);
+    }
+    console.log(`[boot] registered ${meshTools.length} mesh tools`);
+  }
 
   // ── 12. Start scheduler + auto-create heartbeat ───────────────────────────
   if (scheduler !== null && jobStore !== null && config.scheduler) {
@@ -763,6 +783,32 @@ function createChannelPlugin(channelConfig: ChannelConfig): ChannelPlugin | null
         return null;
       }
       return new ShortwaveChannelPlugin(channelConfig as any);
+    }
+
+    case 'mesh-hub': {
+      const meshPort = (channelConfig['port'] as number | undefined) ?? 9800;
+      const bindAddress = (channelConfig['bindAddress'] as string | undefined) ?? '0.0.0.0';
+      const secret = channelConfig['secret'] as string | undefined;
+      const peerId = (channelConfig['peerId'] as string | undefined) ?? 'hub';
+      const peers = channelConfig['peers'] as Record<string, { allowedCapabilities?: string[] }> | undefined;
+      if (!secret) {
+        console.warn('[boot] mesh-hub channel missing secret — skipping');
+        return null;
+      }
+      return new MeshHubPlugin({ type: 'mesh-hub', port: meshPort, bindAddress, secret, peerId, peers });
+    }
+
+    case 'mesh-spoke': {
+      const hubUrl = channelConfig['hubUrl'] as string | undefined;
+      const peerId = channelConfig['peerId'] as string | undefined;
+      const secret = channelConfig['secret'] as string | undefined;
+      const capabilities = (channelConfig['capabilities'] as string[] | undefined) ?? [];
+      const reconnectIntervalMs = channelConfig['reconnectIntervalMs'] as number | undefined;
+      if (!hubUrl || !peerId || !secret) {
+        console.warn('[boot] mesh-spoke channel missing hubUrl/peerId/secret — skipping');
+        return null;
+      }
+      return new MeshSpokePlugin({ type: 'mesh-spoke', hubUrl, peerId, secret, capabilities, reconnectIntervalMs });
     }
 
     default: {

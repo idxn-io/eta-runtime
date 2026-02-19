@@ -86,7 +86,7 @@ export interface PersonaConfig {
  * without a discriminated union explosion.
  */
 export interface ChannelConfig {
-  type: 'telegram' | 'browser' | 'shortwave';
+  type: 'telegram' | 'browser' | 'shortwave' | 'mesh-hub' | 'mesh-spoke';
   enabled: boolean;
   [key: string]: unknown;
 }
