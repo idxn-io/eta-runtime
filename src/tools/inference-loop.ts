@@ -117,11 +117,18 @@ export class InferenceLoop {
       }
 
       // ── 3b. Feed real token usage back to session manager ─────────────────
-      // Provider returns actual input token count (includes system prompt, tool
-      // schemas, all messages). This calibrates shouldCompact() against reality
-      // instead of the chars/4 heuristic which systematically underestimates.
-      if (result.usage.inputTokens > 0) {
-        sessionManager.updateTokenUsage(sessionKey, result.usage.inputTokens);
+      // Provider returns actual input token count. With prompt caching,
+      // inputTokens only counts uncached tokens. The real total prompt size is:
+      //   inputTokens + cacheReadTokens + cacheCreationTokens
+      // This calibrates shouldCompact() against reality instead of chars/4.
+      {
+        const realInputTotal =
+          result.usage.inputTokens +
+          (result.usage.cacheReadTokens ?? 0) +
+          (result.usage.cacheCreationTokens ?? 0);
+        if (realInputTotal > 0) {
+          sessionManager.updateTokenUsage(sessionKey, realInputTotal);
+        }
       }
 
       // ── 4. Persist assistant response ──────────────────────────────────────

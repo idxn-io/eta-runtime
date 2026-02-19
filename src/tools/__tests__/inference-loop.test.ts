@@ -154,7 +154,37 @@ describe('InferenceLoop', () => {
     expect(sessionManager.updateTokenUsage).toHaveBeenCalledWith('test-session', 150000);
   });
 
-  it('skips updateTokenUsage when inputTokens is 0 (streaming fallback)', async () => {
+  it('sums inputTokens + cacheReadTokens + cacheCreationTokens for real total', async () => {
+    const sessionManager = makeMockSessionManager();
+    const router = makeMockRouter([
+      makeInferenceResult({
+        content: 'Done!',
+        toolCalls: undefined,
+        usage: {
+          inputTokens: 1,
+          outputTokens: 200,
+          cacheReadTokens: 100000,
+          cacheCreationTokens: 5000,
+        },
+      }),
+    ]);
+    const registry = new ToolRegistry();
+    const ctx = makeContext(bus);
+
+    await loop.run(
+      'test-session',
+      'test-model',
+      sessionManager as unknown as SessionManager,
+      router as unknown as ModelRouter,
+      registry,
+      ctx,
+    );
+
+    // Should be 1 + 100000 + 5000 = 105001
+    expect(sessionManager.updateTokenUsage).toHaveBeenCalledWith('test-session', 105001);
+  });
+
+  it('skips updateTokenUsage when all token counts are 0 (streaming fallback)', async () => {
     const sessionManager = makeMockSessionManager();
     const router = makeMockRouter([
       makeInferenceResult({
