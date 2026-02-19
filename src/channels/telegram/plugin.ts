@@ -31,6 +31,7 @@ import {
   MessageReceivedEvent,
   MessageSendEvent,
   InferenceChunkEvent,
+  InferenceCancelledEvent,
   ToolCallEvent,
   ToolResultEvent,
 } from '../../core/event-types.js';
@@ -248,7 +249,10 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     const unsubToolResult = bus.subscribe(ToolResultEvent, (event) => {
       void this.handleToolResult(event);
     });
-    this.unsubs = [unsubSend, unsubChunk, unsubToolCall, unsubToolResult];
+    const unsubCancelled = bus.subscribe(InferenceCancelledEvent, (event) => {
+      this.handleCancelled(event);
+    });
+    this.unsubs = [unsubSend, unsubChunk, unsubToolCall, unsubToolResult, unsubCancelled];
 
     // Start long polling with auto-restart on failure.
     // grammY's bot.start() resolves when bot.stop() is called.
@@ -1003,6 +1007,43 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;');
+  }
+
+  // ─── Inference Cancelled ─────────────────────────────────────────────────
+
+  /**
+   * Handle inference cancellation (triggered by /stop).
+   * Clears any active streaming placeholder or tool progress message for the
+   * cancelled session so the next response sends fresh instead of trying to
+   * edit a stale message.
+   */
+  private handleCancelled(event: InferenceCancelledEvent): void {
+    if (event.channel !== 'telegram' && event.channel !== '') return;
+
+    const sessionKey = this.toLocalSessionKey(event.sessionKey ?? '');
+    if (!sessionKey) return;
+
+    // Clear active stream state
+    const stream = this.activeStreams.get(sessionKey);
+    if (stream) {
+      if (stream.timer !== null) clearTimeout(stream.timer);
+      this.activeStreams.delete(sessionKey);
+    }
+
+    // Clear active tool progress state
+    const toolProgress = this.activeToolProgress.get(sessionKey);
+    if (toolProgress) {
+      if (toolProgress.timer !== null) clearTimeout(toolProgress.timer);
+      this.activeToolProgress.delete(sessionKey);
+    }
+
+    // Stop typing indicator
+    const chatId = this.resolveChatIdFromSession(sessionKey);
+    if (chatId !== null) {
+      this.stopTyping(chatId);
+    }
+
+    console.log(`[telegram] cleared streaming/progress state for cancelled session ${sessionKey}`);
   }
 
   // ─── Reactions ───────────────────────────────────────────────────────────

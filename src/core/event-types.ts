@@ -270,6 +270,28 @@ export class ModuleUnloadedEvent extends BaseEvent {
   ) { super(eventSource, sessionKey); }
 }
 
+// ─── Inference Cancelled ──────────────────────────────────────────────────────
+
+/**
+ * Emitted when inference is cancelled via /stop or programmatic cancellation.
+ * Channel plugins should clear any streaming/progress state for this session.
+ * The agent runtime runs session repair before emitting this event.
+ */
+export class InferenceCancelledEvent extends BaseEvent {
+  static readonly eventName = 'InferenceCancelled';
+
+  constructor(
+    /** Channel the session belongs to (e.g. "telegram") */
+    readonly channel: string,
+    /** User ID for chat resolution */
+    readonly userId: string,
+    source: string,
+    sessionKey?: string,
+  ) {
+    super(source, sessionKey);
+  }
+}
+
 // ─── Error ────────────────────────────────────────────────────────────────────
 
 /** Severity levels for error events */

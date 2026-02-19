@@ -294,3 +294,100 @@ describe('repairHistory — stray tool messages', () => {
     expect(result.map((m) => m.role)).toEqual(['assistant', 'tool', 'user', 'user']);
   });
 });
+
+// ─── Exact crash scenario: assistant(toolCalls) → user (no tool result) ───────
+
+describe('repairHistory — in-session orphan (API error recovery)', () => {
+  it('repairs assistant(toolCalls) followed directly by user message', () => {
+    // This is the exact scenario that kills sessions in production:
+    // 1. Assistant calls a tool
+    // 2. The tool execution fails/errors or API rejects
+    // 3. Error handler emits error message to user
+    // 4. User sends a new message
+    // 5. Session now has: assistant(toolCalls=[A]) → user(new msg)
+    // 6. Anthropic rejects: "tool_use ids found without tool_result blocks"
+    const messages: SessionMessage[] = [
+      makeMessage({ role: 'system', content: 'You are a helpful assistant.' }),
+      makeMessage({ role: 'user', content: 'Check the weather' }),
+      makeAssistantWithTools(['tool-weather']),
+      // No tool result — error/crash happened here
+      makeMessage({ role: 'user', content: 'Hey, recovery mode' }),
+    ];
+
+    const { messages: result, repaired } = repairHistory(messages);
+    expect(repaired).toBe(true);
+    // Should inject synthetic tool_result between assistant and user
+    expect(result).toHaveLength(5);
+    expect(result.map((m) => m.role)).toEqual([
+      'system', 'user', 'assistant', 'tool', 'user',
+    ]);
+    // The injected tool result should be for the orphaned tool call
+    const toolMsg = result.find((m) => m.role === 'tool');
+    expect(toolMsg?.toolResults).toHaveLength(1);
+    expect(toolMsg?.toolResults?.[0]?.toolCallId).toBe('tool-weather');
+    expect(toolMsg?.toolResults?.[0]?.isError).toBe(true);
+  });
+
+  it('repairs multiple tool calls followed by user message', () => {
+    // Assistant called 3 tools in parallel, none completed
+    const messages: SessionMessage[] = [
+      makeMessage({ role: 'user', content: 'Do three things' }),
+      makeAssistantWithTools(['tool-1', 'tool-2', 'tool-3']),
+      makeMessage({ role: 'user', content: 'Never mind' }),
+    ];
+
+    const { messages: result, repaired } = repairHistory(messages);
+    expect(repaired).toBe(true);
+    expect(result).toHaveLength(4); // user, assistant, tool(synthetic), user
+    expect(result.map((m) => m.role)).toEqual(['user', 'assistant', 'tool', 'user']);
+    const toolMsg = result[2]!;
+    expect(toolMsg.toolResults).toHaveLength(3);
+    const ids = new Set(toolMsg.toolResults!.map((r) => r.toolCallId));
+    expect(ids).toEqual(new Set(['tool-1', 'tool-2', 'tool-3']));
+  });
+
+  it('repairs orphan at the very end of history (no following message)', () => {
+    // Process died mid-tool-execution, session ends with orphaned tool_use
+    const messages: SessionMessage[] = [
+      makeMessage({ role: 'user', content: 'Run something' }),
+      makeAssistantWithTools(['tool-exec']),
+    ];
+
+    const { messages: result, repaired } = repairHistory(messages);
+    expect(repaired).toBe(true);
+    expect(result).toHaveLength(3);
+    expect(result[2]?.role).toBe('tool');
+    expect(result[2]?.toolResults?.[0]?.toolCallId).toBe('tool-exec');
+    expect(result[2]?.toolResults?.[0]?.isError).toBe(true);
+  });
+
+  it('repairs mid-conversation orphan with valid history before and after', () => {
+    // Full conversation with a crash in the middle
+    const messages: SessionMessage[] = [
+      makeMessage({ role: 'system', content: 'system prompt' }),
+      makeMessage({ role: 'user', content: 'first question' }),
+      makeAssistantWithTools(['tool-A']),
+      makeToolResult(['tool-A']),
+      makeMessage({ role: 'assistant', content: 'Here is the answer.' }),
+      makeMessage({ role: 'user', content: 'second question' }),
+      makeAssistantWithTools(['tool-B']),
+      // Crash here — no tool result for tool-B
+      makeMessage({ role: 'user', content: 'are you there?' }),
+      makeMessage({ role: 'assistant', content: 'Yes, sorry about that.' }),
+    ];
+
+    const { messages: result, repaired } = repairHistory(messages);
+    expect(repaired).toBe(true);
+    expect(result).toHaveLength(10); // 9 original + 1 synthetic
+    expect(result.map((m) => m.role)).toEqual([
+      'system', 'user', 'assistant', 'tool', 'assistant', 'user',
+      'assistant', 'tool', 'user', 'assistant',
+    ]);
+    // First tool result should be the real one
+    expect(result[3]?.toolResults?.[0]?.toolCallId).toBe('tool-A');
+    expect(result[3]?.toolResults?.[0]?.isError).toBeFalsy();
+    // Second tool result should be the synthetic one
+    expect(result[7]?.toolResults?.[0]?.toolCallId).toBe('tool-B');
+    expect(result[7]?.toolResults?.[0]?.isError).toBe(true);
+  });
+});

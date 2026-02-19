@@ -25,8 +25,9 @@
  */
 
 import type { EventBus } from '../core/event-bus.js';
-import { MessageReceivedEvent, MessageSendEvent, ErrorEvent } from '../core/event-types.js';
+import { MessageReceivedEvent, MessageSendEvent, ErrorEvent, InferenceCancelledEvent } from '../core/event-types.js';
 import type { ContentPart } from '../core/event-types.js';
+import { repairHistory } from '../sessions/repair.js';
 import type { ModelRouter } from '../providers/index.js';
 import type { SessionManager } from '../sessions/index.js';
 import type { ToolRegistry } from '../tools/index.js';
@@ -75,7 +76,9 @@ export class AgentRuntime {
 
   /**
    * Cancel in-flight inference for a session.
-   * Sets the cancellation flag, clears in-flight and queue state.
+   * Sets the cancellation flag, clears in-flight and queue state,
+   * repairs orphaned tool_use blocks in the session, and emits
+   * InferenceCancelledEvent so channel plugins can clear edit targets.
    * Returns true if there was something to cancel.
    */
   cancelInference(sessionKey: string): boolean {
@@ -84,7 +87,54 @@ export class AgentRuntime {
     token.cancelled = true;
     this.inFlight.delete(sessionKey);
     this.messageQueue.delete(sessionKey);
+
+    // Repair orphaned tool_use blocks left by the cancelled inference.
+    // Without this, the next inference turn would hit Anthropic's invariant
+    // violation (tool_use without matching tool_result).
+    this.repairSession(sessionKey);
+
+    // Emit cancellation event so channel plugins can clear streaming/progress state.
+    // Parse channel and userId from sessionKey format "main:<channel>:<userId>".
+    const parts = sessionKey.split(':');
+    const channel = parts[1] ?? '';
+    const userId = parts[2] ?? '';
+    this.bus.emitSync(
+      new InferenceCancelledEvent(channel, userId, SOURCE, sessionKey),
+    );
+
     return true;
+  }
+
+  /**
+   * Run repairHistory() on an in-memory session to fix orphaned tool_use blocks.
+   *
+   * Called in three contexts:
+   * - After /stop cancellation (tool_use without result from interrupted inference)
+   * - Before every inference turn (catches orphans from prior errors/crashes)
+   * - On cold load from disk (handled by SessionManager.getOrCreate)
+   *
+   * The pre-inference call is the critical one: without it, a user message arriving
+   * after a failed tool call creates assistant(toolCalls) → user(new msg) which
+   * Anthropic rejects with 400. The repair inserts synthetic tool_result between them.
+   */
+  private repairSession(sessionKey: string): void {
+    const history = this.sessionManager.getHistory(sessionKey);
+    if (history.length === 0) return;
+
+    const { messages: repaired, repaired: didRepair } = repairHistory(history);
+    if (didRepair) {
+      console.warn(
+        `[${SOURCE}] repaired orphaned tool_use in session ${sessionKey} — ` +
+        `${history.length} msgs → ${repaired.length} msgs`,
+      );
+      // getHistory returns a copy, so we need to update via the session manager.
+      // The cleanest way is to call replaceHistory if available, or archive+recreate.
+      // Since SessionManager doesn't expose replaceHistory, we directly mutate
+      // the session object from the cache via getOrCreate (which returns the cached ref).
+      const session = this.sessionManager.getOrCreate(sessionKey, this.config.id);
+      session.messages = repaired;
+      session.metadata.messageCount = repaired.length;
+    }
   }
 
   // ─── Subscription ───────────────────────────────────────────────────────────
@@ -230,6 +280,11 @@ export class AgentRuntime {
       role: 'user',
       content: userContent,
     });
+
+    // ── 5. Pre-inference repair ─────────────────────────────────────────────
+    // Always repair before inference — catches orphaned tool_use from prior turns
+    // that formed while the session was in memory (not caught by cold-load repair).
+    this.repairSession(sessionKey);
 
     // ── 6. Compact if needed ───────────────────────────────────────────────
     if (this.sessionManager.shouldCompact(sessionKey)) {

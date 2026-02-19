@@ -27,6 +27,7 @@ export {
   SchedulerFiredEvent,
   ModuleLoadedEvent,
   ModuleUnloadedEvent,
+  InferenceCancelledEvent,
   ErrorEvent,
 } from './event-types.js';
 
