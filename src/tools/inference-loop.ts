@@ -116,6 +116,14 @@ export class InferenceLoop {
         result = await router.route(request);
       }
 
+      // ── 3b. Feed real token usage back to session manager ─────────────────
+      // Provider returns actual input token count (includes system prompt, tool
+      // schemas, all messages). This calibrates shouldCompact() against reality
+      // instead of the chars/4 heuristic which systematically underestimates.
+      if (result.usage.inputTokens > 0) {
+        sessionManager.updateTokenUsage(sessionKey, result.usage.inputTokens);
+      }
+
       // ── 4. Persist assistant response ──────────────────────────────────────
 
       sessionManager.addMessage(sessionKey, {

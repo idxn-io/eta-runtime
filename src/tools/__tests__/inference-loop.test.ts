@@ -26,6 +26,7 @@ import type { SessionMessage } from '../../sessions/index.js';
 type MockSessionManager = {
   getHistory: ReturnType<typeof vi.fn>;
   addMessage: ReturnType<typeof vi.fn>;
+  updateTokenUsage: ReturnType<typeof vi.fn>;
 };
 
 function makeMockSessionManager(
@@ -45,6 +46,7 @@ function makeMockSessionManager(
       history.push(full);
       return full;
     }),
+    updateTokenUsage: vi.fn(),
   };
   return manager;
 }
@@ -126,6 +128,54 @@ describe('InferenceLoop', () => {
 
     expect(result).toBe('Done!');
     expect(router.route).toHaveBeenCalledTimes(1);
+  });
+
+  it('calls updateTokenUsage with real input token count from provider', async () => {
+    const sessionManager = makeMockSessionManager();
+    const router = makeMockRouter([
+      makeInferenceResult({
+        content: 'Done!',
+        toolCalls: undefined,
+        usage: { inputTokens: 150000, outputTokens: 500 },
+      }),
+    ]);
+    const registry = new ToolRegistry();
+    const ctx = makeContext(bus);
+
+    await loop.run(
+      'test-session',
+      'test-model',
+      sessionManager as unknown as SessionManager,
+      router as unknown as ModelRouter,
+      registry,
+      ctx,
+    );
+
+    expect(sessionManager.updateTokenUsage).toHaveBeenCalledWith('test-session', 150000);
+  });
+
+  it('skips updateTokenUsage when inputTokens is 0 (streaming fallback)', async () => {
+    const sessionManager = makeMockSessionManager();
+    const router = makeMockRouter([
+      makeInferenceResult({
+        content: 'Done!',
+        toolCalls: undefined,
+        usage: { inputTokens: 0, outputTokens: 50 },
+      }),
+    ]);
+    const registry = new ToolRegistry();
+    const ctx = makeContext(bus);
+
+    await loop.run(
+      'test-session',
+      'test-model',
+      sessionManager as unknown as SessionManager,
+      router as unknown as ModelRouter,
+      registry,
+      ctx,
+    );
+
+    expect(sessionManager.updateTokenUsage).not.toHaveBeenCalled();
   });
 
   it('passes messages and tool schemas to the model', async () => {

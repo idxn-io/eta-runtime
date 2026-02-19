@@ -86,6 +86,14 @@ export interface SessionMetadata {
   compactionCount: number;
   /** Timestamp of the last compaction, undefined if never compacted */
   lastCompactedAt?: number;
+  /**
+   * Last known actual input token count from provider response.
+   * This is the REAL token count reported by the model (e.g. Anthropic usage.input_tokens),
+   * which includes system prompt tiers + tool schemas + all messages.
+   * Used by shouldCompact() for accurate compaction decisions.
+   * Undefined until the first inference response is received.
+   */
+  lastKnownInputTokens?: number;
 }
 
 // ─── Session ──────────────────────────────────────────────────────────────────

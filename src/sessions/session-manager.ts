@@ -174,19 +174,52 @@ export class SessionManager {
 
   /**
    * Return the current token budget for a session.
-   * Used by the agent runtime to decide how much history to include in a request.
+   * Uses lastKnownInputTokens (actual provider count) when available for accuracy.
+   * Falls back to heuristic totalTokens estimate.
    */
   getTokenBudget(key: string): { used: number; limit: number; remaining: number } {
     const session = this.cache.get(key) ?? this.store.load(key);
-    const used = session?.metadata.totalTokens ?? 0;
+    const used = session?.metadata.lastKnownInputTokens ?? session?.metadata.totalTokens ?? 0;
     const limit = this.config.contextWindow;
     return { used, limit, remaining: Math.max(0, limit - used) };
+  }
+
+  // ─── Update Token Usage (from provider response) ─────────────────────────────
+
+  /**
+   * Record actual input token count from a provider's inference response.
+   *
+   * This is the ground-truth token count (e.g. Anthropic's usage.input_tokens)
+   * which includes everything: system prompt tiers, tool schemas, and all messages.
+   * Used by shouldCompact() for accurate compaction decisions instead of relying
+   * solely on the chars/4 heuristic which systematically underestimates.
+   *
+   * @param key           Session key
+   * @param inputTokens   Actual input token count from the provider
+   */
+  updateTokenUsage(key: string, inputTokens: number): void {
+    const session = this.cache.get(key);
+    if (session === undefined) return;
+
+    session.metadata.lastKnownInputTokens = inputTokens;
+
+    // Persist updated metadata
+    try {
+      this.store.saveMeta(key, session);
+    } catch (err) {
+      console.error(`[session-manager] failed to persist token usage for ${key}:`, err);
+    }
   }
 
   // ─── Should Compact ──────────────────────────────────────────────────────────
 
   /**
    * Returns true when the session's token usage exceeds the soft threshold.
+   *
+   * Uses lastKnownInputTokens (actual provider count) when available, which
+   * includes system prompt, tool schemas, and all messages. Falls back to
+   * the heuristic totalTokens estimate otherwise.
+   *
    * Callers should call compact() when this returns true.
    */
   shouldCompact(key: string): boolean {
@@ -194,7 +227,11 @@ export class SessionManager {
     if (session === null) return false;
 
     const threshold = this.config.contextWindow * this.config.softThreshold;
-    return session.metadata.totalTokens > threshold;
+
+    // Prefer real token count from provider when available
+    const effectiveTokens = session.metadata.lastKnownInputTokens ?? session.metadata.totalTokens;
+
+    return effectiveTokens > threshold;
   }
 
   // ─── Compact ─────────────────────────────────────────────────────────────────
@@ -227,6 +264,9 @@ export class SessionManager {
     session.metadata.lastCompactedAt = Date.now();
     session.metadata.totalTokens = this.estimator.estimateMessages(session.messages);
     session.metadata.messageCount = session.messages.length;
+    // Reset lastKnownInputTokens — the compacted session is smaller now.
+    // Next inference will set this to the real count again.
+    session.metadata.lastKnownInputTokens = undefined;
 
     // Full rewrite — the only time we do this
     this.store.save(key, session);
