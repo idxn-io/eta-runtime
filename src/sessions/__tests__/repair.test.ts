@@ -1,0 +1,213 @@
+/**
+ * Tests for session history repair — orphaned tool_use detection and patching.
+ */
+
+import { describe, it, expect } from 'vitest';
+import { repairHistory } from '../repair.js';
+import type { SessionMessage } from '../types.js';
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+function makeMessage(
+  overrides: Partial<SessionMessage> & Pick<SessionMessage, 'role'>,
+): SessionMessage {
+  return {
+    id: crypto.randomUUID(),
+    content: overrides.content ?? '',
+    timestamp: overrides.timestamp ?? Date.now(),
+    tokenEstimate: overrides.tokenEstimate ?? 10,
+    ...overrides,
+  };
+}
+
+function makeAssistantWithTools(toolCallIds: string[]): SessionMessage {
+  return makeMessage({
+    role: 'assistant',
+    content: 'Let me check that for you.',
+    toolCalls: toolCallIds.map((id) => ({
+      id,
+      name: 'exec',
+      arguments: { command: 'echo test' },
+    })),
+  });
+}
+
+function makeToolResult(toolCallIds: string[]): SessionMessage {
+  const toolResults = toolCallIds.map((id) => ({
+    toolCallId: id,
+    content: JSON.stringify({ stdout: 'test', exitCode: 0 }),
+    isError: false,
+  }));
+  return makeMessage({
+    role: 'tool',
+    content: JSON.stringify(toolResults.map((r) => ({ toolCallId: r.toolCallId, content: r.content }))),
+    toolResults,
+  });
+}
+
+// ─── Tests ────────────────────────────────────────────────────────────────────
+
+describe('repairHistory', () => {
+  it('returns unchanged for empty history', () => {
+    const { messages, repaired } = repairHistory([]);
+    expect(messages).toEqual([]);
+    expect(repaired).toBe(false);
+  });
+
+  it('returns unchanged for history with no tool calls', () => {
+    const msgs = [
+      makeMessage({ role: 'user', content: 'hello' }),
+      makeMessage({ role: 'assistant', content: 'hi there' }),
+    ];
+    const { messages, repaired } = repairHistory(msgs);
+    expect(messages).toHaveLength(2);
+    expect(repaired).toBe(false);
+  });
+
+  it('returns unchanged for properly paired tool_use/tool_result', () => {
+    const msgs = [
+      makeMessage({ role: 'user', content: 'run something' }),
+      makeAssistantWithTools(['tool_1']),
+      makeToolResult(['tool_1']),
+      makeMessage({ role: 'assistant', content: 'Done.' }),
+    ];
+    const { messages, repaired } = repairHistory(msgs);
+    expect(messages).toHaveLength(4);
+    expect(repaired).toBe(false);
+  });
+
+  it('injects synthetic tool_result for orphaned tool_use at end of history', () => {
+    const msgs = [
+      makeMessage({ role: 'user', content: 'run something' }),
+      makeAssistantWithTools(['tool_1']),
+      // No tool result — process died here
+    ];
+    const { messages, repaired } = repairHistory(msgs);
+    expect(repaired).toBe(true);
+    expect(messages).toHaveLength(3);
+
+    const injected = messages[2]!;
+    expect(injected.role).toBe('tool');
+    expect(injected.toolResults).toHaveLength(1);
+    expect(injected.toolResults![0]!.toolCallId).toBe('tool_1');
+    expect(injected.toolResults![0]!.isError).toBe(true);
+    expect(injected.toolResults![0]!.content).toContain('interrupted');
+  });
+
+  it('injects synthetic tool_result when next message is user (not tool)', () => {
+    const msgs = [
+      makeMessage({ role: 'user', content: 'run something' }),
+      makeAssistantWithTools(['tool_1']),
+      // Process died, restarted, user sent another message
+      makeMessage({ role: 'user', content: 'hello again' }),
+    ];
+    const { messages, repaired } = repairHistory(msgs);
+    expect(repaired).toBe(true);
+    expect(messages).toHaveLength(4); // original 3 + 1 injected
+    expect(messages[2]!.role).toBe('tool');
+    expect(messages[2]!.toolResults![0]!.toolCallId).toBe('tool_1');
+    expect(messages[3]!.role).toBe('user');
+    expect(messages[3]!.content).toBe('hello again');
+  });
+
+  it('handles multiple orphaned tool calls in one assistant message', () => {
+    const msgs = [
+      makeMessage({ role: 'user', content: 'do stuff' }),
+      makeAssistantWithTools(['tool_1', 'tool_2', 'tool_3']),
+    ];
+    const { messages, repaired } = repairHistory(msgs);
+    expect(repaired).toBe(true);
+    expect(messages).toHaveLength(3);
+
+    const injected = messages[2]!;
+    expect(injected.toolResults).toHaveLength(3);
+    const ids = new Set(injected.toolResults!.map((r) => r.toolCallId));
+    expect(ids).toEqual(new Set(['tool_1', 'tool_2', 'tool_3']));
+    for (const r of injected.toolResults!) {
+      expect(r.isError).toBe(true);
+    }
+  });
+
+  it('patches partial tool results (some completed, some orphaned)', () => {
+    // Assistant requested 3 tools, only 2 completed before crash
+    const toolResults = [
+      { toolCallId: 'tool_1', content: '{"result":"ok"}', isError: false },
+      { toolCallId: 'tool_2', content: '{"result":"ok"}', isError: false },
+    ];
+    const msgs = [
+      makeMessage({ role: 'user', content: 'do stuff' }),
+      makeAssistantWithTools(['tool_1', 'tool_2', 'tool_3']),
+      makeMessage({
+        role: 'tool',
+        content: JSON.stringify(toolResults.map((r) => ({ toolCallId: r.toolCallId, content: r.content }))),
+        toolResults,
+      }),
+    ];
+    const { messages, repaired } = repairHistory(msgs);
+    expect(repaired).toBe(true);
+    expect(messages).toHaveLength(3); // No new message — patched existing
+
+    const patched = messages[2]!;
+    expect(patched.toolResults).toHaveLength(3);
+    const errorResults = patched.toolResults!.filter((r) => r.isError);
+    expect(errorResults).toHaveLength(1);
+    expect(errorResults[0]!.toolCallId).toBe('tool_3');
+  });
+
+  it('handles multiple tool_use/result cycles with orphan at the end', () => {
+    const msgs = [
+      makeMessage({ role: 'user', content: 'step 1' }),
+      makeAssistantWithTools(['tool_1']),
+      makeToolResult(['tool_1']),
+      makeMessage({ role: 'assistant', content: 'step 1 done, now step 2' }),
+      makeMessage({ role: 'user', content: 'ok' }),
+      makeAssistantWithTools(['tool_2']),
+      // Crash here
+    ];
+    const { messages, repaired } = repairHistory(msgs);
+    expect(repaired).toBe(true);
+    expect(messages).toHaveLength(7); // 6 original + 1 injected
+
+    // First cycle should be untouched
+    expect(messages[1]!.toolCalls![0]!.id).toBe('tool_1');
+    expect(messages[2]!.toolResults![0]!.toolCallId).toBe('tool_1');
+    expect(messages[2]!.toolResults![0]!.isError).toBeFalsy();
+
+    // Second cycle should be repaired
+    const injected = messages[6]!;
+    expect(injected.role).toBe('tool');
+    expect(injected.toolResults![0]!.toolCallId).toBe('tool_2');
+    expect(injected.toolResults![0]!.isError).toBe(true);
+  });
+
+  it('does not repair assistant messages without toolCalls', () => {
+    const msgs = [
+      makeMessage({ role: 'user', content: 'hello' }),
+      makeMessage({ role: 'assistant', content: 'hi', toolCalls: [] }),
+      makeMessage({ role: 'user', content: 'bye' }),
+    ];
+    const { messages, repaired } = repairHistory(msgs);
+    expect(messages).toHaveLength(3);
+    expect(repaired).toBe(false);
+  });
+
+  it('injected messages have valid structure', () => {
+    const msgs = [
+      makeMessage({ role: 'user', content: 'test' }),
+      makeAssistantWithTools(['tool_abc']),
+    ];
+    const { messages } = repairHistory(msgs);
+    const injected = messages[2]!;
+
+    // Should have all required SessionMessage fields
+    expect(injected.id).toBeTruthy();
+    expect(typeof injected.id).toBe('string');
+    expect(injected.role).toBe('tool');
+    expect(injected.timestamp).toBeGreaterThan(0);
+    expect(injected.tokenEstimate).toBeGreaterThan(0);
+    expect(injected.toolResults).toBeDefined();
+    expect(typeof injected.content).toBe('string');
+    // Content should be valid JSON
+    expect(() => JSON.parse(injected.content as string)).not.toThrow();
+  });
+});
