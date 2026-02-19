@@ -45,6 +45,7 @@ import { ToolRegistry, registerCoreTools, createMessageTool, createImageTool } f
 import {
   BrowserChannelPlugin,
   TelegramChannelPlugin,
+  ShortwaveChannelPlugin,
 } from '../channels/index.js';
 import type { ChannelPlugin } from '../channels/index.js';
 import type { ChannelActions } from '../channels/types.js';
@@ -628,6 +629,15 @@ function createChannelPlugin(channelConfig: ChannelConfig): ChannelPlugin | null
       const token = (channelConfig['token'] as string | undefined) ?? 'openclaw';
       const port = (channelConfig['port'] as number | undefined) ?? 3737;
       return new BrowserChannelPlugin({ token, port });
+    }
+
+    case 'shortwave': {
+      const serverConfig = channelConfig['server'] as { url?: string; nick?: string } | undefined;
+      if (!serverConfig?.url || !serverConfig?.nick) {
+        console.warn('[boot] shortwave channel missing server config — skipping');
+        return null;
+      }
+      return new ShortwaveChannelPlugin(channelConfig as any);
     }
 
     default: {

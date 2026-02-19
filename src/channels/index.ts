@@ -14,3 +14,7 @@ export type { BrowserChannelConfig } from './browser/index.js';
 // ─── Telegram channel ─────────────────────────────────────────────────────────
 export { TelegramChannelPlugin } from './telegram/index.js';
 export type { TelegramChannelConfig } from './telegram/index.js';
+
+// ─── Shortwave IRC channel ───────────────────────────────────────────────────
+export { ShortwaveChannelPlugin } from './shortwave/index.js';
+export type { ShortwaveChannelConfig } from './shortwave/index.js';
