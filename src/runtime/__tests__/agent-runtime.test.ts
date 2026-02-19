@@ -292,7 +292,7 @@ describe('AgentRuntime.handleMessage', () => {
     expect(firstError?.error).toBeTruthy();
   });
 
-  it('drops in-flight duplicate messages for same session', async () => {
+  it('queues in-flight duplicate messages for same session', async () => {
     const bus = new EventBus();
     const config = makeConfig(workspaceDir);
     const sm = makeSessionManager(workspaceDir);
@@ -313,14 +313,14 @@ describe('AgentRuntime.handleMessage', () => {
 
     const event = makeIncomingEvent();
 
-    // Fire two messages concurrently — second should be dropped
+    // Fire two messages concurrently — second should be queued and processed after first
     await Promise.all([
       runtime.handleMessage(event),
       runtime.handleMessage(event),
     ]);
 
-    // Only one inference should have run
-    expect(routeCallCount).toBe(1);
+    // Both should have run (queued, not dropped)
+    expect(routeCallCount).toBe(2);
   });
 });
 

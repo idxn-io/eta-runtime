@@ -19,6 +19,9 @@ export { ContextBuilder } from './context-builder.js';
 // ─── Agent Runtime ────────────────────────────────────────────────────────────
 export { AgentRuntime } from './agent-runtime.js';
 
+// ─── Command Router ───────────────────────────────────────────────────────────
+export { CommandRouter } from './command-router.js';
+
 // ─── Boot ─────────────────────────────────────────────────────────────────────
 export { boot } from './boot.js';
 export type { BootResult } from './boot.js';

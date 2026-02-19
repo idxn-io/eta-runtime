@@ -49,6 +49,7 @@ import {
 import type { ChannelPlugin } from '../channels/index.js';
 import type { ChannelActions } from '../channels/types.js';
 import { AgentRuntime } from './agent-runtime.js';
+import { CommandRouter } from './command-router.js';
 import { ContextBuilder } from './context-builder.js';
 import type { AgentConfig, ChannelConfig } from './types.js';
 import { VoiceTranscriber } from '../voice/index.js';
@@ -280,7 +281,13 @@ export async function boot(configPath: string): Promise<BootResult> {
     voiceTranscriber,
   );
   runtime.subscribe();
-  console.log('[boot] agent runtime subscribed to MessageReceivedEvent');
+
+  // ── 10b. Command router (slash commands bypass inference) ──────────────────
+  const commandRouter = new CommandRouter(config, bus, sessionManager, toolRegistry);
+  commandRouter.setCancellationMap(runtime.cancellationTokens);
+  commandRouter.setCancelInference((key) => runtime.cancelInference(key));
+  runtime.setCommandRouter(commandRouter);
+  console.log('[boot] agent runtime + command router ready');
 
   // ── Recovery check — surface watchdog recovery info on next user turn ────
   processRecoveryFile(sessionsDir, sessionManager, config);
