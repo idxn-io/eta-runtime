@@ -274,6 +274,30 @@ export class ContextBuilder {
     return lines.join('\n');
   }
 
+  /**
+   * Estimate the system prompt overhead in tokens.
+   *
+   * This measures the total size of system prompt tiers (all context files,
+   * memory, runtime block) using the chars/4 heuristic. The result is used
+   * by the compactor to set an overhead-aware preservation budget.
+   *
+   * This is a HEURISTIC — the real token count will be higher (chars/4
+   * underestimates by ~30-40%). The compactor should treat this as a floor
+   * estimate and add margin.
+   *
+   * @param tiers  The system prompt tiers from buildSystemPromptTiered()
+   */
+  estimateOverheadTokens(tiers: SystemPromptTier[]): number {
+    let totalChars = 0;
+    for (const tier of tiers) {
+      totalChars += tier.text.length;
+    }
+    // chars/4 heuristic, then multiply by 1.4 to compensate for known
+    // underestimation. Better to overestimate overhead (preserve fewer messages)
+    // than underestimate (and trigger re-compaction loops).
+    return Math.ceil((totalChars / CHARS_PER_TOKEN) * 1.4);
+  }
+
   // ─── Private Helpers ────────────────────────────────────────────────────────
 
   /**

@@ -203,22 +203,27 @@ export class SessionManager {
 
     session.metadata.lastKnownInputTokens = inputTokens;
 
-    // Compute system prompt overhead: real tokens minus heuristic message tokens.
-    // This is the irreducible cost (system prompt tiers + tool schemas) that
-    // compaction cannot reduce. Used by shouldCompact() to avoid infinite loops.
-    if (session.metadata.totalTokens > 0) {
-      const overhead = inputTokens - session.metadata.totalTokens;
-      if (overhead > 0) {
-        session.metadata.systemPromptOverhead = overhead;
-      }
-    }
-
     // Persist updated metadata
     try {
       this.store.saveMeta(key, session);
     } catch (err) {
       console.error(`[session-manager] failed to persist token usage for ${key}:`, err);
     }
+  }
+
+  /**
+   * Set the measured system prompt overhead (tokens consumed by system prompt
+   * tiers + tool schemas — everything that is NOT conversation messages).
+   *
+   * This must be computed externally (e.g. by the context builder measuring
+   * tier sizes) rather than derived from the gap between real and heuristic
+   * token counts, because the chars/4 heuristic systematically underestimates
+   * and the gap drifts upward over compaction cycles.
+   */
+  setSystemPromptOverhead(key: string, overhead: number): void {
+    const session = this.cache.get(key);
+    if (session === undefined) return;
+    session.metadata.systemPromptOverhead = overhead;
   }
 
   // ─── Should Compact ──────────────────────────────────────────────────────────
@@ -230,31 +235,33 @@ export class SessionManager {
    * includes system prompt, tool schemas, and all messages. Falls back to
    * the heuristic totalTokens estimate otherwise.
    *
+   * Compaction has a cooldown: won't re-trigger within 60 seconds of the last
+   * compaction to prevent loops when overhead is a large fraction of the window.
+   *
    * Callers should call compact() when this returns true.
    */
   shouldCompact(key: string): boolean {
     const session = this.cache.get(key) ?? this.store.load(key);
     if (session === null) return false;
 
+    // Cooldown: don't re-compact within 60 seconds of last compaction.
+    // This prevents loops when system prompt overhead is large.
+    const COMPACTION_COOLDOWN_MS = 60_000;
+    if (session.metadata.lastCompactedAt !== undefined) {
+      if (Date.now() - session.metadata.lastCompactedAt < COMPACTION_COOLDOWN_MS) {
+        return false;
+      }
+    }
+
     const threshold = this.config.contextWindow * this.config.softThreshold;
 
-    // Prefer real token count from provider when available.
-    // But subtract the irreducible system prompt overhead — compaction can only
-    // reduce message tokens. Without this, sessions where system prompt + tool
-    // schemas consume a large fraction of the context window enter an infinite
-    // compaction loop: compact → provider reports (overhead + messages) still
-    // above threshold → compact again → nothing left to remove.
+    // Use real token count from provider when available.
+    // Compare the FULL input (system prompt + tools + messages) against threshold.
+    // The compactor is responsible for making the result fit by using an
+    // overhead-aware preservation budget.
     const lastKnown = session.metadata.lastKnownInputTokens;
-    const overhead = session.metadata.systemPromptOverhead ?? 0;
-
     if (lastKnown !== undefined) {
-      // Compare only message-attributable tokens against the threshold,
-      // but account for the overhead as a known constant that the threshold
-      // implicitly includes. We compare the full count against
-      // (threshold) but only trigger if messages alone justify it.
-      const messageTokens = lastKnown - overhead;
-      const messageThreshold = threshold - overhead;
-      return messageTokens > messageThreshold && messageThreshold > 0;
+      return lastKnown > threshold;
     }
 
     // Fallback to heuristic

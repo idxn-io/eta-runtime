@@ -273,6 +273,22 @@ export class AgentRuntime {
       this.sessionManager,
     );
 
+    // ── 2c. Measure system prompt overhead for compaction budget ─────────
+    // This gives the compactor a direct measurement of the irreducible cost
+    // (system prompt + tool schemas) so it can set an overhead-aware
+    // preservation budget. Measured from the actual tiers + tool schemas,
+    // not derived from the gap between real and heuristic token counts
+    // (which drifts due to chars/4 underestimation).
+    {
+      let overheadEstimate = this.contextBuilder.estimateOverheadTokens(systemPromptTiers);
+      // Add tool schema overhead: JSON-serialized schemas are sent with every
+      // inference call. Estimate from the registry's schema list.
+      const schemas = this.toolRegistry.getSchemas();
+      const toolSchemaChars = JSON.stringify(schemas).length;
+      overheadEstimate += Math.ceil((toolSchemaChars / 4) * 1.4);
+      this.sessionManager.setSystemPromptOverhead(sessionKey, overheadEstimate);
+    }
+
     // ── 3. Add user message ──────────────────────────────────────────────
     // buildUserContent returns string for text-only, ContentPart[] for images, async for voice
     const userContent = await this.buildUserContent(event);

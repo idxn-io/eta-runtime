@@ -115,6 +115,7 @@ function makeMockContextBuilder(): ContextBuilder {
       { tier: 'volatile', text: 'mocked volatile' },
     ]),
     buildRuntimeContext: vi.fn().mockReturnValue('## Runtime\nruntime context'),
+    estimateOverheadTokens: vi.fn().mockReturnValue(5000),
   } as unknown as ContextBuilder;
 }
 

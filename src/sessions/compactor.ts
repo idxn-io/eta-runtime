@@ -6,7 +6,8 @@
  * Strategy:
  * 1. Identify the system prompt (first message with role=system), if present
  * 2. Walk messages from newest to oldest, accumulating those that fit within
- *    50% of the context window (the "budget" for recent messages)
+ *    the preservation budget (overhead-aware: available space after system
+ *    prompt and tool schemas, divided in half)
  * 3. Summarise all messages NOT in the preserved set using a cheap model call
  * 4. Replace the session history with: [system?, summary_msg, ...recent_msgs]
  * 5. Emit SessionCompactedEvent on the bus
@@ -14,9 +15,14 @@
  * The model call for summarisation is injectable (ModelRouter.route) which
  * makes this trivially mockable in tests.
  *
- * Why 50%? We want recent messages to dominate and leave room for the
- * compaction summary plus head-room for the current inference request.
- * This ratio is tunable in config for future milestones.
+ * Preservation budget:
+ *   The budget accounts for system prompt overhead (tool schemas, persona files,
+ *   memory context). Available space = contextWindow - overhead. We preserve
+ *   50% of that available space for recent messages, leaving the other 50% as
+ *   headroom for new conversation + the compaction summary itself.
+ *
+ *   When overhead is unknown (first compaction before any inference), we fall
+ *   back to 40% of the full context window as a conservative estimate.
  *
  * What NOT to do here:
  * - No significance scoring (M12)
@@ -73,8 +79,17 @@ export class Compactor {
 
     // ── Step 2: Determine which recent messages to preserve ─────────────────
 
-    // Budget: 50% of context window for preserved recent messages
-    const recentBudget = Math.floor(this.config.contextWindow * 0.5);
+    // Budget: 50% of AVAILABLE space (context window minus system prompt overhead).
+    // The overhead includes system prompt tiers, tool schemas, memory files —
+    // everything that gets injected every turn and can't be reduced by compaction.
+    //
+    // When overhead is unknown (no inference yet), use 40% of full window as
+    // a conservative fallback that leaves generous headroom.
+    const overhead = session.metadata.systemPromptOverhead ?? 0;
+    const availableForMessages = overhead > 0
+      ? Math.max(this.config.contextWindow - overhead, this.config.contextWindow * 0.3)
+      : this.config.contextWindow * 0.8;  // conservative fallback
+    const recentBudget = Math.floor(availableForMessages * 0.5);
 
     // Walk from newest to oldest, accumulate messages that fit the budget
     const preserved: SessionMessage[] = [];
