@@ -88,7 +88,7 @@ type TelegramMessageSendEvent = MessageSendEvent & TelegramSendExtras;
 
 interface StreamState {
   chatId: number;
-  /** ID of the placeholder message sent on first chunk */
+  /** ID of the placeholder message sent on first chunk. 0 while the send is in flight. */
   messageId: number;
   /** Accumulated text so far */
   accumulated: string;
@@ -679,6 +679,12 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       }
       this.activeStreams.delete(sessionKey);
 
+      // If the placeholder never landed (messageId still 0), send fresh
+      if (stream.messageId === 0) {
+        await this.sendNewMessage(chatId, event.content, tgEvent);
+        return;
+      }
+
       // Edit the placeholder with the final formatted content
       const html = markdownToTelegramHtml(event.content);
       try {
@@ -701,6 +707,12 @@ export class TelegramChannelPlugin implements ChannelPlugin {
         toolProgress.timer = null;
       }
       this.activeToolProgress.delete(sessionKey);
+
+      // If the progress message never landed (messageId still 0), send fresh
+      if (toolProgress.messageId === 0) {
+        await this.sendNewMessage(chatId, event.content, tgEvent);
+        return;
+      }
 
       const html = markdownToTelegramHtml(event.content);
       try {
@@ -776,25 +788,41 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     let state = this.activeStreams.get(sessionKey);
 
     if (state === undefined) {
-      // First chunk — send the initial placeholder message
+      // First chunk — create state immediately with messageId=0 (sentinel)
+      // so subsequent chunks accumulate instead of sending more placeholders
+      state = {
+        chatId,
+        messageId: 0,
+        accumulated: event.delta,
+        timer: null,
+      };
+      this.activeStreams.set(sessionKey, state);
+
+      // Send the placeholder — update messageId when it resolves
       try {
         const sent = await this.bot.api.sendMessage(chatId, '…');
-        state = {
-          chatId,
-          messageId: sent.message_id,
-          accumulated: '',
-          timer: null,
-        };
-        this.activeStreams.set(sessionKey, state);
+        state.messageId = sent.message_id;
+        // Flush any chunks that accumulated while we were awaiting
+        this.scheduleStreamEdit(sessionKey);
       } catch (err) {
         console.error('[telegram] failed to send streaming placeholder:', err);
-        return;
+        this.activeStreams.delete(sessionKey);
       }
+      return;
     }
 
+    // Subsequent chunks — just accumulate
     state.accumulated += event.delta;
 
-    // Schedule a debounced edit
+    // Only schedule edits if the placeholder has landed (messageId > 0)
+    if (state.messageId > 0) {
+      this.scheduleStreamEdit(sessionKey);
+    }
+  }
+
+  private scheduleStreamEdit(sessionKey: string): void {
+    const state = this.activeStreams.get(sessionKey);
+    if (state === undefined) return;
     if (state.timer !== null) clearTimeout(state.timer);
     state.timer = setTimeout(() => {
       void this.flushStreamEdit(sessionKey);
@@ -804,7 +832,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
   private async flushStreamEdit(sessionKey: string): Promise<void> {
     if (this.bot === null) return;
     const state = this.activeStreams.get(sessionKey);
-    if (state === undefined) return;
+    if (state === undefined || state.messageId === 0) return;
     state.timer = null;
 
     const html = markdownToTelegramHtml(state.accumulated);
@@ -857,26 +885,35 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     let state = this.activeToolProgress.get(sessionKey);
 
     if (state === undefined) {
-      // First tool call in this turn — send the progress message
+      // First tool call — create state immediately with messageId=0 (sentinel)
+      state = {
+        chatId,
+        messageId: 0,
+        tools: [{ name: event.tool, status: 'running' }],
+        timer: null,
+      };
+      this.activeToolProgress.set(sessionKey, state);
+
       try {
-        const text = this.formatToolProgress([{ name: event.tool, status: 'running' }]);
+        const text = this.formatToolProgress(state.tools);
         const sent = await this.bot.api.sendMessage(chatId, text, { parse_mode: 'HTML' });
-        state = {
-          chatId,
-          messageId: sent.message_id,
-          tools: [{ name: event.tool, status: 'running' }],
-          timer: null,
-        };
-        this.activeToolProgress.set(sessionKey, state);
+        state.messageId = sent.message_id;
+        // Flush any tool updates that accumulated while we were awaiting
+        if (state.tools.length > 1 || state.tools.some(t => t.status !== 'running')) {
+          this.scheduleToolProgressUpdate(sessionKey);
+        }
       } catch (err) {
         console.error('[telegram] failed to send tool progress message:', err);
+        this.activeToolProgress.delete(sessionKey);
       }
       return;
     }
 
     // Subsequent tool call — add to the list and schedule an update
     state.tools.push({ name: event.tool, status: 'running' });
-    this.scheduleToolProgressUpdate(sessionKey);
+    if (state.messageId > 0) {
+      this.scheduleToolProgressUpdate(sessionKey);
+    }
   }
 
   /**
@@ -923,7 +960,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
   private async flushToolProgressUpdate(sessionKey: string): Promise<void> {
     if (this.bot === null) return;
     const state = this.activeToolProgress.get(sessionKey);
-    if (state === undefined) return;
+    if (state === undefined || state.messageId === 0) return;
     state.timer = null;
 
     const text = this.formatToolProgress(state.tools);

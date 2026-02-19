@@ -70,7 +70,7 @@ export interface BootResult {
   scheduler: Scheduler | null;
   moduleLoader: ModuleLoader;
   subAgentManager: SubAgentManager;
-  shutdown: () => Promise<void>;
+  shutdown: (reason?: string) => Promise<void>;
 }
 
 // ─── boot() ───────────────────────────────────────────────────────────────────
@@ -363,8 +363,24 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
   console.log(`[boot] modules: ${modulesDir} (${moduleLoader.list().length} loaded)`);
 
   // ── Shutdown ──────────────────────────────────────────────────────────────
-  const shutdown = async (): Promise<void> => {
+  const shutdown = async (reason?: string): Promise<void> => {
     console.log('[boot] shutting down…');
+
+    // Send shutdown notice to the main Telegram session before stopping
+    try {
+      const tgChannel = channels.find((c) => c.id === 'telegram') as TelegramChannelPlugin | undefined;
+      if (tgChannel?.actions && config.scheduler?.mainSessionKey) {
+        const userId = config.scheduler.mainSessionKey.split(':').pop();
+        if (userId) {
+          const msg = reason
+            ? `🔄 Going offline — ${reason}`
+            : '🔄 Going offline for restart...';
+          await tgChannel.actions.send(userId, msg);
+        }
+      }
+    } catch {
+      // Non-fatal — best effort notification
+    }
 
     // Stop scheduler first (stops new jobs from starting)
     if (scheduler !== null) {
