@@ -26,6 +26,7 @@ import { SessionStore } from './session-store.js';
 import { TokenEstimator } from './token-estimator.js';
 import { Compactor } from './compactor.js';
 import { SessionCreatedEvent, SessionArchivedEvent } from './session-events.js';
+import { repairHistory } from './repair.js';
 import type { ModelRouter } from '../providers/index.js';
 
 // ─── SessionManager ────────────────────────────────────────────────────────────
@@ -58,6 +59,19 @@ export class SessionManager {
     // Try to load from disk
     const existing = this.store.load(key);
     if (existing !== null) {
+      // Repair any orphaned tool_use blocks (e.g. from a mid-inference restart)
+      const { messages: repairedMessages, repaired } = repairHistory(existing.messages);
+      if (repaired) {
+        console.warn(
+          `[session-manager] repaired orphaned tool_use blocks in session '${key}' — ` +
+          `injected synthetic tool_result messages to satisfy provider constraints`,
+        );
+        existing.messages = repairedMessages;
+        existing.metadata.messageCount = repairedMessages.length;
+        existing.metadata.totalTokens = this.estimator.estimateMessages(repairedMessages);
+        // Persist the repair so we don't repeat it next load
+        this.store.save(key, existing);
+      }
       this.cache.set(key, existing);
       return existing;
     }
