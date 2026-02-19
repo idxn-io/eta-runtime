@@ -713,7 +713,10 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       return;
     }
 
-    // If there's an active tool progress message, edit it with the final response
+    // If there's an active tool progress message, clean it up and send the
+    // response as a NEW message. The progress indicator is scaffolding — it
+    // shouldn't become the response (editing replaces tool status with prose,
+    // losing the progress indicators and causing confusion if the edit fails).
     const toolProgress = this.activeToolProgress.get(sessionKey);
     if (!isSlashCommand && toolProgress !== null && toolProgress !== undefined && toolProgress.chatId === chatId) {
       if (toolProgress.timer !== null) {
@@ -722,21 +725,13 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       }
       this.activeToolProgress.delete(sessionKey);
 
-      // If the progress message never landed (messageId still 0), send fresh
-      if (toolProgress.messageId === 0) {
-        await this.sendNewMessage(chatId, event.content, tgEvent);
-        return;
+      // Delete the progress message (best-effort — don't block on failure)
+      if (toolProgress.messageId > 0) {
+        void this.bot.api.deleteMessage(chatId, toolProgress.messageId).catch(() => {});
       }
 
-      const html = markdownToTelegramHtml(event.content);
-      try {
-        await this.bot.api.editMessageText(chatId, toolProgress.messageId, html, {
-          parse_mode: 'HTML',
-        });
-      } catch (err) {
-        console.error('[telegram] editMessageText failed (finalizing tool progress):', err);
-        await this.sendNewMessage(chatId, event.content, tgEvent);
-      }
+      // Send the actual response as a fresh message
+      await this.sendNewMessage(chatId, event.content, tgEvent);
       return;
     }
 
