@@ -34,6 +34,7 @@ import { InferenceLoop } from '../tools/index.js';
 import type { AgentConfig } from './types.js';
 import type { ContextBuilder } from './context-builder.js';
 import type { VoiceTranscriber } from '../voice/index.js';
+import type { CommandRouter } from './command-router.js';
 
 const SOURCE = 'agent-runtime';
 
@@ -46,6 +47,12 @@ export class AgentRuntime {
   /** Per-session message queue: messages received while inference is in-flight */
   private readonly messageQueue = new Map<string, MessageReceivedEvent[]>();
 
+  /** Per-session cancellation tokens — checked by InferenceLoop between iterations */
+  readonly cancellationTokens = new Map<string, { cancelled: boolean }>();
+
+  /** Optional command router — handles slash commands before inference */
+  private commandRouter: CommandRouter | null = null;
+
   constructor(
     private readonly config: AgentConfig,
     private readonly bus: EventBus,
@@ -55,6 +62,30 @@ export class AgentRuntime {
     private readonly contextBuilder: ContextBuilder,
     private readonly voiceTranscriber?: VoiceTranscriber,
   ) {}
+
+  // ─── Command Router ─────────────────────────────────────────────────────────
+
+  /**
+   * Set the command router for slash command handling.
+   * Called during boot after CommandRouter is constructed.
+   */
+  setCommandRouter(router: CommandRouter): void {
+    this.commandRouter = router;
+  }
+
+  /**
+   * Cancel in-flight inference for a session.
+   * Sets the cancellation flag, clears in-flight and queue state.
+   * Returns true if there was something to cancel.
+   */
+  cancelInference(sessionKey: string): boolean {
+    const token = this.cancellationTokens.get(sessionKey);
+    if (!token) return false;
+    token.cancelled = true;
+    this.inFlight.delete(sessionKey);
+    this.messageQueue.delete(sessionKey);
+    return true;
+  }
 
   // ─── Subscription ───────────────────────────────────────────────────────────
 
@@ -86,6 +117,12 @@ export class AgentRuntime {
    */
   async handleMessage(event: MessageReceivedEvent): Promise<void> {
     const sessionKey = this.resolveSessionKey(event.channel, event.userId);
+
+    // ── Slash command fast path — bypasses in-flight guard entirely ──────────
+    if (this.commandRouter) {
+      const handled = await this.commandRouter.handle(event, sessionKey);
+      if (handled) return;
+    }
 
     // ── Concurrency guard with queuing ───────────────────────────────────────
     if (this.inFlight.has(sessionKey)) {
@@ -186,12 +223,7 @@ export class AgentRuntime {
       this.sessionManager,
     );
 
-    // ── 3. Slash command intercept ───────────────────────────────────────
-    // Commands starting with / are direct tool invocations — skip inference entirely.
-    const slashResult = await this.trySlashCommand(event, sessionKey, channel, userId);
-    if (slashResult !== null) return;
-
-    // ── 4. Add user message ────────────────────────────────────────────────
+    // ── 3. Add user message ──────────────────────────────────────────────
     // buildUserContent returns string for text-only, ContentPart[] for images, async for voice
     const userContent = await this.buildUserContent(event);
     this.sessionManager.addMessage(sessionKey, {
@@ -206,36 +238,45 @@ export class AgentRuntime {
     }
 
     // ── 7. Run inference loop (streaming enabled for progressive display) ──
-    const loop = new InferenceLoop();
-    const response = await loop.run(
-      sessionKey,
-      this.config.model,
-      this.sessionManager,
-      this.modelRouter,
-      this.toolRegistry,
-      {
-        sessionKey,
-        workspaceDir: this.config.workspaceDir,
-        bus: this.bus,
-      },
-      this.config.maxToolIterations,
-      true, // streaming=true: emit InferenceChunkEvent so channel plugins can stream
-      undefined, // isCancelled — not used for main agent sessions
-      systemPromptTiers,
-    );
+    const cancellationToken = { cancelled: false };
+    this.cancellationTokens.set(sessionKey, cancellationToken);
 
-    // ── 8. Emit response ───────────────────────────────────────────────────
-    this.bus.emitSync(
-      new MessageSendEvent(
-        channel,
-        userId,
-        response,
-        undefined,
-        undefined,
-        SOURCE,
+    try {
+      const loop = new InferenceLoop();
+      const response = await loop.run(
         sessionKey,
-      ),
-    );
+        this.config.model,
+        this.sessionManager,
+        this.modelRouter,
+        this.toolRegistry,
+        {
+          sessionKey,
+          workspaceDir: this.config.workspaceDir,
+          bus: this.bus,
+        },
+        this.config.maxToolIterations,
+        true, // streaming=true: emit InferenceChunkEvent so channel plugins can stream
+        () => cancellationToken.cancelled,
+        systemPromptTiers,
+      );
+
+      // ── 8. Emit response (skip if cancelled — /stop already sent confirmation) ──
+      if (!cancellationToken.cancelled) {
+        this.bus.emitSync(
+          new MessageSendEvent(
+            channel,
+            userId,
+            response,
+            undefined,
+            undefined,
+            SOURCE,
+            sessionKey,
+          ),
+        );
+      }
+    } finally {
+      this.cancellationTokens.delete(sessionKey);
+    }
   }
 
   /**
@@ -250,113 +291,6 @@ export class AgentRuntime {
     // getHistory returns [] for unknown sessions without creating them
     const history = this.sessionManager.getHistory(sessionKey);
     return history.length > 0;
-  }
-
-  /**
-   * Build the user message content from a MessageReceivedEvent.
-   * Currently: plain text. Media is appended as a note (full pipeline in M7+).
-   */
-  // ─── Slash Command Handler ──────────────────────────────────────────────
-
-  /**
-   * Slash command map: /command → tool name.
-   * Commands are direct tool invocations — zero inference tokens spent.
-   */
-  /** Operational slash commands — user-facing, not tool-forwarding. */
-  private static readonly SLASH_COMMANDS: Record<string, string> = {
-    '/status': 'session_status',
-    '/start': '__start__',
-    '/help': '__help__',
-    '/reset': '__reset__',
-  };
-
-  /**
-   * Try to handle a message as a slash command.
-   * Returns the response string if handled, null if not a command.
-   */
-  private async trySlashCommand(
-    event: MessageReceivedEvent,
-    sessionKey: string,
-    channel: string,
-    userId: string,
-  ): Promise<string | null> {
-    const text = event.content.trim();
-    if (!text.startsWith('/')) return null;
-
-    // Parse: /command arg1 arg2 ...
-    const spaceIdx = text.indexOf(' ');
-    const command = (spaceIdx === -1 ? text : text.slice(0, spaceIdx)).toLowerCase();
-    const args = spaceIdx === -1 ? '' : text.slice(spaceIdx + 1).trim();
-
-    const toolName = AgentRuntime.SLASH_COMMANDS[command];
-    if (toolName === undefined) return null; // not a registered command
-
-    console.log(`[${SOURCE}] slash command: ${command} → ${toolName}`);
-
-    let responseText: string;
-
-    if (toolName === '__start__') {
-      responseText = `🌀 ${this.config.name ?? this.config.id}\nModel: ${this.config.model}\nReady.`;
-    } else if (toolName === '__help__') {
-      responseText = [
-        `🌀 ${this.config.name ?? this.config.id}`,
-        '',
-        '/status — session info',
-        '/reset — clear conversation',
-        '/help — this message',
-        '',
-        `Model: ${this.config.model} | Context: ${this.config.contextWindow.toLocaleString()} tokens`,
-      ].join('\n');
-    } else if (toolName === '__reset__') {
-      // Archive the current session and start fresh on next message
-      try {
-        await this.sessionManager.archive(sessionKey);
-        responseText = '🔄 Session cleared. Next message starts fresh.';
-      } catch {
-        responseText = '🔄 Session reset. Next message starts fresh.';
-      }
-    } else if (toolName === 'session_status') {
-      // Execute tool and format nicely
-      const result = await this.toolRegistry.execute(
-        { id: `slash_${command.replace(/\//g, '')}`, name: toolName, arguments: { sessionKey } },
-        { sessionKey, workspaceDir: this.config.workspaceDir, bus: this.bus },
-      );
-
-      if (result.status === 'error') {
-        responseText = `⚠️ ${result.error ?? 'Unknown error'}`;
-      } else {
-        const d = result.data as Record<string, unknown>;
-        const session = this.sessionManager.getOrCreate(sessionKey, this.config.id);
-        const budget = this.sessionManager.getTokenBudget(sessionKey);
-        responseText = [
-          `🌀 ${this.config.name ?? this.config.id}`,
-          `📅 ${d['date']} ${d['time']} ${d['timezone']}`,
-          '',
-          `🧠 Model: ${this.config.model}`,
-          `💬 Messages: ${session.metadata.messageCount}`,
-          `📊 Tokens: ${budget.used.toLocaleString()} / ${budget.limit.toLocaleString()} (${Math.round(budget.used / budget.limit * 100)}%)`,
-          `🔑 Session: ${sessionKey}`,
-          `⏱️ Uptime: ${Math.floor((Date.now() - (session.createdAt ?? Date.now())) / 60_000)}m`,
-        ].join('\n');
-      }
-    } else {
-      responseText = `Unknown command: ${command}`;
-    }
-
-    // Emit response directly — no inference needed
-    this.bus.emitSync(
-      new MessageSendEvent(
-        channel,
-        userId,
-        responseText.slice(0, 4000), // Telegram limit safety
-        undefined,
-        undefined,
-        SOURCE,
-        sessionKey,
-      ),
-    );
-
-    return responseText;
   }
 
   /**
