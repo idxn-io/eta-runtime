@@ -60,7 +60,33 @@ export interface BrowserChannelConfig extends BaseChannelConfig {
   }>;
 }
 
-export type ChannelConfig = TelegramChannelConfig | BrowserChannelConfig | BaseChannelConfig;
+export interface MeshHubChannelConfig extends BaseChannelConfig {
+  type: 'mesh-hub';
+  port: number;
+  bindAddress: string;
+  keyPath: string;
+  peerId?: string;
+  trustedPeers?: Record<string, { publicKey: string; capabilities?: string[]; description?: string }>;
+  trustedPeersPath?: string;
+  allowRegistration?: boolean;
+}
+
+export interface MeshSpokeChannelConfig extends BaseChannelConfig {
+  type: 'mesh-spoke';
+  hubUrl: string;
+  peerId: string;
+  keyPath: string;
+  hubPublicKey?: string;
+  capabilities: string[];
+  reconnectIntervalMs?: number;
+}
+
+export type ChannelConfig =
+  | TelegramChannelConfig
+  | BrowserChannelConfig
+  | MeshHubChannelConfig
+  | MeshSpokeChannelConfig
+  | BaseChannelConfig;
 
 // ─── Persona Config ───────────────────────────────────────────────────────────
 
