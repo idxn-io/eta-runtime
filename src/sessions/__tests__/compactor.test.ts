@@ -255,6 +255,252 @@ describe('Compactor — events', () => {
   });
 });
 
+// ─── Tool collapsing ──────────────────────────────────────────────────────────
+
+/**
+ * Helper: create an assistant message with tool calls.
+ */
+function makeToolCallMessage(
+  toolCalls: Array<{ id: string; name: string; arguments: Record<string, unknown> }>,
+  content = '',
+  tokenEstimate = 50,
+): SessionMessage {
+  return {
+    id: crypto.randomUUID(),
+    role: 'assistant',
+    content,
+    toolCalls,
+    timestamp: Date.now(),
+    tokenEstimate,
+  };
+}
+
+/**
+ * Helper: create a tool result message.
+ */
+function makeToolResultMessage(
+  toolResults: Array<{ toolCallId: string; content: string }>,
+  tokenEstimate = 500,
+): SessionMessage {
+  // The content on tool messages mirrors the toolResults for token estimation
+  const content = JSON.stringify(toolResults);
+  return {
+    id: crypto.randomUUID(),
+    role: 'tool',
+    content,
+    toolResults,
+    timestamp: Date.now(),
+    tokenEstimate,
+  };
+}
+
+describe('Compactor — tool collapsing', () => {
+  let bus: EventBus;
+
+  beforeEach(() => {
+    bus = new EventBus();
+  });
+
+  it('collapses processed tool pairs to stubs', async () => {
+    // Pattern: user → assistant(tool) → tool_result → assistant(text)
+    // The tool pair should be collapsed since the text response proves consumption.
+    const compactor = new Compactor(bus, makeConfig({ contextWindow: 10000 }));
+
+    const messages = [
+      makeMessage('user', 'Read the compactor file', 10),
+      makeToolCallMessage(
+        [{ id: 'tc1', name: 'read', arguments: { path: 'compactor.ts' } }],
+        'Let me read that file.',
+        20,
+      ),
+      makeToolResultMessage(
+        [{ toolCallId: 'tc1', content: '{"content": "... 500 lines of code ..."}' }],
+        2000, // big tool result
+      ),
+      makeMessage('assistant', 'Here is what the compactor does: it walks messages...', 30),
+    ];
+
+    const session = makeSession(messages);
+    const router = makeMockRouter();
+
+    await compactor.compact(session, router);
+
+    // The 2000-token tool result should be collapsed to a small stub
+    const totalTokens = session.messages.reduce((s, m) => s + m.tokenEstimate, 0);
+    expect(totalTokens).toBeLessThan(500); // way less than the 2060 original
+    // The user message and assistant text should be preserved
+    const textContents = session.messages
+      .filter(m => m.role !== 'system')
+      .map(m => messageToText(m.content));
+    expect(textContents.some(c => c.includes('Read the compactor file'))).toBe(true);
+    expect(textContents.some(c => c.includes('Here is what the compactor does'))).toBe(true);
+    // The raw tool result should NOT be preserved
+    expect(textContents.some(c => c.includes('500 lines of code'))).toBe(false);
+    // A stub should exist mentioning the tool name
+    expect(textContents.some(c => c.includes('read(compactor.ts)'))).toBe(true);
+  });
+
+  it('preserves the most recent unprocessed tool sequence', async () => {
+    // Pattern: user → assistant(tool) → tool_result (NO text response yet)
+    // This is the current working context — keep it intact.
+    const compactor = new Compactor(bus, makeConfig({ contextWindow: 10000 }));
+
+    const messages = [
+      makeMessage('user', 'Check the logs', 10),
+      makeToolCallMessage(
+        [{ id: 'tc1', name: 'exec', arguments: { command: 'tail -f /var/log/syslog' } }],
+        '',
+        15,
+      ),
+      makeToolResultMessage(
+        [{ toolCallId: 'tc1', content: '{"stdout": "... big log output ..."}' }],
+        1500,
+      ),
+      // No terminal message — model hasn't responded yet
+    ];
+
+    const session = makeSession(messages);
+    const router = makeMockRouter();
+
+    await compactor.compact(session, router);
+
+    // The tool result should be preserved (not collapsed)
+    const toolMsg = session.messages.find(m => m.role === 'tool');
+    expect(toolMsg).toBeDefined();
+    expect(toolMsg!.tokenEstimate).toBe(1500);
+  });
+
+  it('collapses multi-tool calls into a single stub', async () => {
+    const compactor = new Compactor(bus, makeConfig({ contextWindow: 10000 }));
+
+    const messages = [
+      makeMessage('user', 'Find the PTY files', 10),
+      makeToolCallMessage(
+        [
+          { id: 'tc1', name: 'exec', arguments: { command: 'find . -name "*pty*"' } },
+          { id: 'tc2', name: 'exec', arguments: { command: 'grep -r "pty" src/' } },
+        ],
+        '',
+        20,
+      ),
+      makeToolResultMessage(
+        [
+          { toolCallId: 'tc1', content: '{"stdout": "src/pty.ts\\nsrc/pty-manager.ts"}' },
+          { toolCallId: 'tc2', content: '{"stdout": "... many grep matches ..."}' },
+        ],
+        3000,
+      ),
+      makeMessage('assistant', 'Found the PTY files in src/', 15),
+    ];
+
+    const session = makeSession(messages);
+    const router = makeMockRouter();
+
+    await compactor.compact(session, router);
+
+    // Both tool calls should be in one stub
+    const stubMsg = session.messages.find(m =>
+      messageToText(m.content).includes('Tool:'),
+    );
+    expect(stubMsg).toBeDefined();
+    // Should mention both exec calls (possibly deduplicated)
+    const stubText = messageToText(stubMsg!.content);
+    expect(stubText).toContain('exec');
+  });
+
+  it('collapses chained tool sequences (tool → more tools → text)', async () => {
+    // Pattern: user → assistant(tool) → result → assistant(tool) → result → assistant(text)
+    // Both tool sequences are "processed" because each one terminates.
+    const compactor = new Compactor(bus, makeConfig({ contextWindow: 10000 }));
+
+    const messages = [
+      makeMessage('user', 'Fix the bug', 10),
+      // First tool chain
+      makeToolCallMessage(
+        [{ id: 'tc1', name: 'read', arguments: { path: 'bug.ts' } }],
+        'Let me look...',
+        15,
+      ),
+      makeToolResultMessage(
+        [{ toolCallId: 'tc1', content: '{"content": "buggy code here"}' }],
+        1000,
+      ),
+      // Second tool chain (model saw first result, decided to do more)
+      makeToolCallMessage(
+        [{ id: 'tc2', name: 'edit', arguments: { path: 'bug.ts' } }],
+        'I see the issue, fixing...',
+        15,
+      ),
+      makeToolResultMessage(
+        [{ toolCallId: 'tc2', content: '{"success": true}' }],
+        500,
+      ),
+      // Final text response
+      makeMessage('assistant', 'Fixed the null pointer in bug.ts', 20),
+    ];
+
+    const session = makeSession(messages);
+    const router = makeMockRouter();
+
+    await compactor.compact(session, router);
+
+    // Both tool sequences should be collapsed
+    const toolMsgs = session.messages.filter(m => m.role === 'tool');
+    expect(toolMsgs).toHaveLength(0);
+    // The text responses (user + assistant text) should be there
+    const texts = session.messages.map(m => messageToText(m.content));
+    expect(texts.some(t => t.includes('Fix the bug'))).toBe(true);
+    expect(texts.some(t => t.includes('Fixed the null pointer'))).toBe(true);
+  });
+
+  it('dramatically reduces token count in tool-heavy sessions', async () => {
+    // Simulate a realistic session: 95% tool calls
+    const compactor = new Compactor(bus, makeConfig({ contextWindow: 100000 }));
+
+    const messages: SessionMessage[] = [
+      makeMessage('user', 'Implement the feature', 10),
+    ];
+
+    // Simulate 20 tool call rounds, each with big outputs
+    for (let i = 0; i < 20; i++) {
+      messages.push(
+        makeToolCallMessage(
+          [{ id: `tc${i}`, name: 'exec', arguments: { command: `make step${i}` } }],
+          i === 0 ? 'Starting implementation...' : '',
+          15,
+        ),
+      );
+      messages.push(
+        makeToolResultMessage(
+          [{ toolCallId: `tc${i}`, content: `{"stdout": "${'x'.repeat(4000)}"}` }],
+          1000,
+        ),
+      );
+    }
+
+    // Final text response
+    messages.push(makeMessage('assistant', 'Feature implemented successfully.', 10));
+    messages.push(makeMessage('user', 'Great, now test it', 8));
+
+    const session = makeSession(messages);
+    const originalTotal = session.messages.reduce((s, m) => s + m.tokenEstimate, 0);
+    expect(originalTotal).toBeGreaterThan(20000); // mostly tool tokens
+
+    const router = makeMockRouter();
+    await compactor.compact(session, router);
+
+    const compactedTotal = session.messages.reduce((s, m) => s + m.tokenEstimate, 0);
+
+    // Should achieve at least 80% reduction
+    expect(compactedTotal).toBeLessThan(originalTotal * 0.2);
+    // User messages and final text should survive
+    const texts = session.messages.map(m => messageToText(m.content));
+    expect(texts.some(t => t.includes('Implement the feature'))).toBe(true);
+    expect(texts.some(t => t.includes('Feature implemented'))).toBe(true);
+    expect(texts.some(t => t.includes('now test it'))).toBe(true);
+  });
+});
+
 // ─── Error resilience ─────────────────────────────────────────────────────────
 
 describe('Compactor — error resilience', () => {
