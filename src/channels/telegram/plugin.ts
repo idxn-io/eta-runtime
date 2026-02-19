@@ -647,8 +647,14 @@ export class TelegramChannelPlugin implements ChannelPlugin {
    * Formats content as HTML, splits at 4096 chars, sends via Bot API.
    */
   async handleSend(event: MessageSendEvent): Promise<void> {
-    if (event.channel !== 'telegram' && event.channel !== '') return;
-    if (this.bot === null) return;
+    if (event.channel !== 'telegram' && event.channel !== '') {
+      console.log(`[telegram] handleSend: skipping event for channel '${event.channel}'`);
+      return;
+    }
+    if (this.bot === null) {
+      console.error('[telegram] handleSend: bot is null — cannot send');
+      return;
+    }
 
     const tgEvent = event as TelegramMessageSendEvent;
 
@@ -671,7 +677,11 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     const sessionKey = this.buildSessionKey(parseInt(event.userId, 10) || 0);
     const stream = this.activeStreams.get(sessionKey);
 
-    if (stream !== null && stream !== undefined && stream.chatId === chatId) {
+    // Slash command responses (from command-router) should always send fresh —
+    // never try to edit a stream or tool progress placeholder.
+    const isSlashCommand = event.source === 'command-router';
+
+    if (!isSlashCommand && stream !== null && stream !== undefined && stream.chatId === chatId) {
       // Cancel pending debounce
       if (stream.timer !== null) {
         clearTimeout(stream.timer);
@@ -701,7 +711,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
 
     // If there's an active tool progress message, edit it with the final response
     const toolProgress = this.activeToolProgress.get(sessionKey);
-    if (toolProgress !== null && toolProgress !== undefined && toolProgress.chatId === chatId) {
+    if (!isSlashCommand && toolProgress !== null && toolProgress !== undefined && toolProgress.chatId === chatId) {
       if (toolProgress.timer !== null) {
         clearTimeout(toolProgress.timer);
         toolProgress.timer = null;

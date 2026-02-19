@@ -118,17 +118,16 @@ export class CommandRouter {
     }
 
     // Emit response directly — no inference, no session history
-    this.bus.emitSync(
-      new MessageSendEvent(
-        event.channel,
-        event.userId,
-        responseText.slice(0, 4000), // Telegram limit safety
-        undefined,
-        undefined,
-        SOURCE,
-        sessionKey,
-      ),
+    const sendEvent = new MessageSendEvent(
+      event.channel,
+      event.userId,
+      responseText.slice(0, 4000), // Telegram limit safety
+      undefined,
+      undefined,
+      SOURCE,
+      sessionKey,
     );
+    this.bus.emitSync(sendEvent);
 
     return true;
   }
