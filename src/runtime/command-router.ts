@@ -16,6 +16,9 @@
  * - Each command is a method on the class for readability
  */
 
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { execSync } from 'node:child_process';
 import type { EventBus } from '../core/event-bus.js';
 import { MessageReceivedEvent, MessageSendEvent } from '../core/event-types.js';
 import type { SessionManager } from '../sessions/index.js';
@@ -33,6 +36,8 @@ const KNOWN_COMMANDS = new Set([
   '/help',
   '/start',
   '/model',
+  '/reload',
+  '/restart',
 ]);
 
 // ─── CommandRouter ────────────────────────────────────────────────────────────
@@ -101,6 +106,12 @@ export class CommandRouter {
         break;
       case '/model':
         responseText = this.handleModel(args);
+        break;
+      case '/reload':
+        responseText = this.handleReload();
+        break;
+      case '/restart':
+        responseText = await this.handleRestart(args);
         break;
       default:
         return false;
@@ -225,9 +236,156 @@ export class CommandRouter {
 
     return `❓ Unknown alias: ${args}`;
   }
+
+  // ─── /reload — preview config changes ───────────────────────────────────────
+
+  private handleReload(): string {
+    const configPath = this.resolveConfigPath();
+    if (!configPath) {
+      return '⚠️ Cannot locate eta.js config file.';
+    }
+
+    try {
+      // Run eta.js in dry-run mode — dumps config as JSON and exits
+      const result = execSync(
+        `ETA_DRY_RUN=1 node "${configPath}"`,
+        { timeout: 10_000, encoding: 'utf-8', env: { ...process.env, ETA_DRY_RUN: '1' } },
+      ).trim();
+
+      const newConfig = JSON.parse(result);
+      const diff = diffConfigs(this.config, newConfig);
+
+      if (diff.length === 0) {
+        return '🔄 Config reload preview:\n\n✅ No changes detected.';
+      }
+
+      return [
+        '🔄 Config reload preview:',
+        '',
+        ...diff,
+        '',
+        '⚠️ Send /restart confirm to apply (backs up current config first).',
+      ].join('\n');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return `⚠️ Reload preview failed:\n${msg.slice(0, 500)}`;
+    }
+  }
+
+  // ─── /restart — backup config + SIGTERM ─────────────────────────────────────
+
+  private async handleRestart(args: string): Promise<string> {
+    const configPath = this.resolveConfigPath();
+    if (!configPath) {
+      return '⚠️ Cannot locate eta.js config file.';
+    }
+
+    if (args !== 'confirm') {
+      return [
+        '⚠️ This will restart the runtime.',
+        '',
+        `Config: ${configPath}`,
+        `Backup: ${configPath}.bak`,
+        '',
+        'Send /restart confirm to proceed.',
+      ].join('\n');
+    }
+
+    // Backup current config
+    try {
+      fs.copyFileSync(configPath, `${configPath}.bak`);
+      console.log(`[${SOURCE}] config backed up to ${configPath}.bak`);
+    } catch (err) {
+      return `⚠️ Failed to backup config: ${err instanceof Error ? err.message : String(err)}`;
+    }
+
+    // Schedule SIGTERM after a brief delay so the response can be sent
+    setTimeout(() => {
+      console.log(`[${SOURCE}] /restart confirmed — sending SIGTERM to self (pid ${process.pid})`);
+      process.kill(process.pid, 'SIGTERM');
+    }, 500);
+
+    return '🔄 Config backed up. Restarting in 500ms...';
+  }
+
+  // ─── Config path resolution ─────────────────────────────────────────────────
+
+  private resolveConfigPath(): string | null {
+    // Check process.argv for the config script path
+    const argv1 = process.argv[1];
+    if (argv1 && argv1.endsWith('.js') && fs.existsSync(argv1)) {
+      return path.resolve(argv1);
+    }
+
+    // Fallback: check ~/.eta/eta.js
+    const homeDir = process.env.HOME ?? '/home/you';
+    const defaultPath = path.resolve(homeDir, '.eta/eta.js');
+    if (fs.existsSync(defaultPath)) {
+      return defaultPath;
+    }
+
+    return null;
+  }
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
+
+/**
+ * Diff two config objects and return human-readable change descriptions.
+ */
+function diffConfigs(current: AgentConfig, next: Record<string, unknown>): string[] {
+  const changes: string[] = [];
+
+  // Model
+  if (next['model'] !== current.model) {
+    changes.push(`🧠 Model: ${current.model} → ${next['model']}`);
+  }
+
+  // Aliases
+  const nextAliases = (next['aliases'] ?? {}) as Record<string, string>;
+  const currAliases = current.aliases ?? {};
+  for (const [alias, modelId] of Object.entries(nextAliases)) {
+    if (currAliases[alias] !== modelId) {
+      changes.push(`  ${alias}: ${currAliases[alias] ?? '(new)'} → ${modelId}`);
+    }
+  }
+  for (const alias of Object.keys(currAliases)) {
+    if (!(alias in nextAliases)) {
+      changes.push(`  ${alias}: ${currAliases[alias]} → (removed)`);
+    }
+  }
+
+  // Context window
+  if (next['contextWindow'] !== undefined && next['contextWindow'] !== current.contextWindow) {
+    changes.push(`📐 Context window: ${current.contextWindow} → ${next['contextWindow']}`);
+  }
+
+  // Max tool iterations
+  if (next['maxToolIterations'] !== undefined && next['maxToolIterations'] !== current.maxToolIterations) {
+    changes.push(`🔧 Max iterations: ${current.maxToolIterations} → ${next['maxToolIterations']}`);
+  }
+
+  // Fallbacks
+  const nextFallbacks = (next['fallbacks'] ?? []) as string[];
+  const currFallbacks = current.fallbacks ?? [];
+  if (JSON.stringify(nextFallbacks) !== JSON.stringify(currFallbacks)) {
+    changes.push(`🔄 Fallbacks: [${currFallbacks.join(', ')}] → [${nextFallbacks.join(', ')}]`);
+  }
+
+  // Channels (just count)
+  const nextChannels = (next['channels'] ?? []) as unknown[];
+  if (nextChannels.length !== current.channels.length) {
+    changes.push(`📡 Channels: ${current.channels.length} → ${nextChannels.length}`);
+  }
+
+  // Providers (just count)
+  const nextProviders = (next['providers'] ?? []) as unknown[];
+  if (nextProviders.length !== current.providers.length) {
+    changes.push(`🔌 Providers: ${current.providers.length} → ${nextProviders.length}`);
+  }
+
+  return changes;
+}
 
 function formatUptime(seconds: number): string {
   if (seconds < 60) return `${seconds}s`;

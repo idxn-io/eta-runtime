@@ -77,12 +77,12 @@ function xorBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
 async function hmacSha256(key: Uint8Array, data: Uint8Array): Promise<Uint8Array> {
   const cryptoKey = await crypto.subtle.importKey(
     'raw',
-    key,
+    key as unknown as ArrayBuffer,
     { name: 'HMAC', hash: HASH_ALGORITHM },
     false,
-    ['sign']
+    ['sign'],
   );
-  const signature = await crypto.subtle.sign('HMAC', cryptoKey, data);
+  const signature = await crypto.subtle.sign('HMAC', cryptoKey, data as unknown as ArrayBuffer);
   return new Uint8Array(signature);
 }
 
@@ -90,7 +90,7 @@ async function hmacSha256(key: Uint8Array, data: Uint8Array): Promise<Uint8Array
  * SHA-256 hash
  */
 async function sha256(data: Uint8Array): Promise<Uint8Array> {
-  const hash = await crypto.subtle.digest(HASH_ALGORITHM, data);
+  const hash = await crypto.subtle.digest(HASH_ALGORITHM, data as unknown as ArrayBuffer);
   return new Uint8Array(hash);
 }
 
@@ -101,19 +101,19 @@ async function pbkdf2(
   password: Uint8Array,
   salt: Uint8Array,
   iterations: number,
-  keyLength: number = HASH_LENGTH
+  keyLength: number = HASH_LENGTH,
 ): Promise<Uint8Array> {
-  const key = await crypto.subtle.importKey('raw', password, 'PBKDF2', false, ['deriveBits']);
+  const key = await crypto.subtle.importKey('raw', password as unknown as ArrayBuffer, 'PBKDF2', false, ['deriveBits']);
 
   const derivedBits = await crypto.subtle.deriveBits(
     {
       name: 'PBKDF2',
-      salt,
+      salt: salt as unknown as ArrayBuffer,
       iterations,
       hash: HASH_ALGORITHM,
     },
     key,
-    keyLength * 8
+    keyLength * 8,
   );
 
   return new Uint8Array(derivedBits);
