@@ -199,6 +199,7 @@ export async function boot(configPath: string): Promise<BootResult> {
     toolRegistry,
     contextBuilder,
     { ...config, workspaceDir },
+    (channelId: string) => null, // TODO: implement channel actions lookup
   );
 
   const subAgentTools = createSubAgentTools(subAgentManager, sessionManager);

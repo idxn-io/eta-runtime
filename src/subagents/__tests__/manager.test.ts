@@ -121,6 +121,7 @@ function makeManager(
     toolRegistry,
     contextBuilder,
     baseAgentConfig,
+    () => null,
   );
 
   return { manager, bus, sessionManager, modelRouter, toolRegistry, contextBuilder };

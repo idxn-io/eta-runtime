@@ -25,6 +25,8 @@ import {
   MessageReceivedEvent,
   MessageSendEvent,
   InferenceChunkEvent,
+  ToolCallEvent,
+  ToolResultEvent,
   messageToText,
 } from '../../core/event-types.js';
 import {
@@ -97,7 +99,7 @@ export class BrowserChannelPlugin implements ChannelPlugin {
 
     // Track messages for session history (listen to both inbound and outbound)
     const unsubMessageReceived = bus.subscribe(MessageReceivedEvent, (event) => {
-      if (event.channel === 'browser') {
+      if (event.channel === 'browser' && event.sessionKey) {
         const contentText = messageToText(event.content);
         this.trackMessage(event.sessionKey, {
           id: `user-${Date.now()}-${Math.random().toString(36).slice(2)}`,
@@ -110,7 +112,7 @@ export class BrowserChannelPlugin implements ChannelPlugin {
     });
 
     const unsubMessageSent = bus.subscribe(MessageSendEvent, (event) => {
-      if (event.channel === 'browser' || event.channel === '') {
+      if ((event.channel === 'browser' || event.channel === '') && event.sessionKey) {
         const contentText = messageToText(event.content);
         this.trackMessage(event.sessionKey, {
           id: `assistant-${Date.now()}-${Math.random().toString(36).slice(2)}`,
@@ -122,7 +124,44 @@ export class BrowserChannelPlugin implements ChannelPlugin {
       }
     });
 
-    this.unsubs = [unsubSend, unsubChunk, unsubHistoryReq, unsubMessageReceived, unsubMessageSent];
+    // Forward tool execution events to browser clients
+    const unsubToolCall = bus.subscribe(ToolCallEvent, (event) => {
+      // Only forward tool events for browser sessions
+      if (!event.sessionKey?.startsWith('main:browser:')) return;
+      this.server.broadcast({
+        type: 'tool-start',
+        toolName: event.tool,
+        params: event.params,
+        sessionKey: event.sessionKey,
+      });
+    });
+
+    const unsubToolResult = bus.subscribe(ToolResultEvent, (event) => {
+      // Only forward tool events for browser sessions
+      if (!event.sessionKey?.startsWith('main:browser:')) return;
+      // Truncate large results to avoid flooding the client
+      let resultPreview: string;
+      try {
+        const resultStr = typeof event.result === 'string'
+          ? event.result
+          : JSON.stringify(event.result);
+        resultPreview = resultStr.length > 500
+          ? resultStr.slice(0, 500) + '…'
+          : resultStr;
+      } catch {
+        resultPreview = '(non-serializable result)';
+      }
+
+      this.server.broadcast({
+        type: 'tool-end',
+        toolName: event.tool,
+        result: resultPreview,
+        error: event.error,
+        sessionKey: event.sessionKey,
+      });
+    });
+
+    this.unsubs = [unsubSend, unsubChunk, unsubHistoryReq, unsubMessageReceived, unsubMessageSent, unsubToolCall, unsubToolResult];
 
     // Hook up inbound message handler before starting
     this.server.onMessage = (ws, msg) => {
@@ -189,7 +228,7 @@ export class BrowserChannelPlugin implements ChannelPlugin {
       // Add to the broadcast set only after auth succeeds
       this.server.clients.add(ws);
       this.server.send(ws, { type: 'auth', status: 'ok' });
-
+      
       // Send session history after successful auth
       void this.sendSessionHistory(ws);
 
@@ -250,25 +289,45 @@ export class BrowserChannelPlugin implements ChannelPlugin {
   }
 
   private async sendSessionHistory(ws: WebSocket): Promise<void> {
-    // Send history for all tracked sessions
-    // In practice, browser channel typically has one main session
+    // For browser channel, send the most recent session's history
+    // (typically there's just one session key active at a time)
+    
+    if (this.sessionHistory.size === 0) return;
+    
+    // Find the session with the most recent activity
+    let mostRecentSession = '';
+    let mostRecentTimestamp = 0;
+    
     for (const [sessionKey, history] of this.sessionHistory.entries()) {
-      for (const message of history) {
-        if (message.role === 'user') {
-          this.server.send(ws, { 
-            type: 'history', 
-            role: 'user', 
-            content: messageToText(message.content),
-            timestamp: message.timestamp 
-          });
-        } else if (message.role === 'assistant') {
-          this.server.send(ws, { 
-            type: 'history', 
-            role: 'assistant', 
-            content: messageToText(message.content),
-            timestamp: message.timestamp 
-          });
+      if (history.length > 0) {
+        const lastMessage = history[history.length - 1];
+        if (lastMessage.timestamp > mostRecentTimestamp) {
+          mostRecentTimestamp = lastMessage.timestamp;
+          mostRecentSession = sessionKey;
         }
+      }
+    }
+    
+    if (!mostRecentSession) return;
+    
+    const history = this.sessionHistory.get(mostRecentSession) ?? [];
+    
+    // Send history in chronological order
+    for (const message of history) {
+      if (message.role === 'user') {
+        this.server.send(ws, { 
+          type: 'history', 
+          role: 'user', 
+          content: messageToText(message.content),
+          timestamp: message.timestamp 
+        });
+      } else if (message.role === 'assistant') {
+        this.server.send(ws, { 
+          type: 'history', 
+          role: 'assistant', 
+          content: messageToText(message.content),
+          timestamp: message.timestamp 
+        });
       }
     }
   }

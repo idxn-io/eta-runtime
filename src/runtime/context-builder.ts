@@ -266,7 +266,7 @@ export class ContextBuilder {
 
     const lines = [
       '## Runtime',
-      `Runtime: model=${this.config.model} | session=${sessionKey} | channel=${channel}`,
+      `Runtime: eta | model=${this.config.model} | session=${sessionKey} | channel=${channel}`,
       `Time: ${dateStr}`,
       `Token budget: ${budget.used} used / ${budget.limit} total | system prompt budget: ${systemBudget} tokens`,
     ];

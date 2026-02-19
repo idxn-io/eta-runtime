@@ -1,0 +1,24 @@
+{
+  "maxWorktrees": 5,
+  "autoCleanup": true,
+  "cleanupAfterDays": 7,
+  "defaultBaseDirectory": "..",
+  "setupCommands": [
+    "npm ci --silent",
+    "npm run build"
+  ],
+  "copyFiles": [
+    ".env",
+    ".env.local",
+    "uorchestrator.json"
+  ],
+  "integrationTestCommand": "npm test && npm run build",
+  "branchNaming": {
+    "prefix": "milestone/",
+    "format": "M{number}-{name}"
+  },
+  "worktreeNaming": {
+    "prefix": "eta-",
+    "format": "M{number}-{name}"
+  }
+}

@@ -223,7 +223,7 @@ function buildTieredSystemParam(
       // Static and semi-static tiers get cache breakpoints
       // Volatile tiers (per-turn) don't — they'd invalidate the cache
       if (tier.tier === 'static' || tier.tier === 'semi-static') {
-        block.cache_control = { type: 'ephemeral' };
+        block.cache_control = { type: 'ephemeral', ttl: '5m' as const };
       }
       return block;
     });

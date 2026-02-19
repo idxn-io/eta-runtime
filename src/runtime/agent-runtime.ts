@@ -43,6 +43,9 @@ export class AgentRuntime {
   /** Per-session lock: prevents concurrent inference on the same session */
   private readonly inFlight = new Set<string>();
 
+  /** Per-session message queue: messages received while inference is in-flight */
+  private readonly messageQueue = new Map<string, MessageReceivedEvent[]>();
+
   constructor(
     private readonly config: AgentConfig,
     private readonly bus: EventBus,
@@ -84,10 +87,13 @@ export class AgentRuntime {
   async handleMessage(event: MessageReceivedEvent): Promise<void> {
     const sessionKey = this.resolveSessionKey(event.channel, event.userId);
 
-    // ── Concurrency guard ──────────────────────────────────────────────────
+    // ── Concurrency guard with queuing ───────────────────────────────────────
     if (this.inFlight.has(sessionKey)) {
-      console.warn(
-        `[${SOURCE}] dropping message — inference already in-flight for ${sessionKey}`,
+      const queue = this.messageQueue.get(sessionKey) ?? [];
+      queue.push(event);
+      this.messageQueue.set(sessionKey, queue);
+      console.log(
+        `[${SOURCE}] queued message — inference in-flight for ${sessionKey} (queue depth: ${queue.length})`,
       );
       return;
     }
@@ -95,6 +101,21 @@ export class AgentRuntime {
 
     try {
       await this.processMessage(event, sessionKey);
+
+      // Process any queued messages that arrived during inference
+      while (this.messageQueue.has(sessionKey)) {
+        const queue = this.messageQueue.get(sessionKey)!;
+        if (queue.length === 0) {
+          this.messageQueue.delete(sessionKey);
+          break;
+        }
+        const nextEvent = queue.shift()!;
+        if (queue.length === 0) this.messageQueue.delete(sessionKey);
+        console.log(
+          `[${SOURCE}] processing queued message for ${sessionKey}`,
+        );
+        await this.processMessage(nextEvent, sessionKey);
+      }
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));
       console.error(`[${SOURCE}] unhandled error in session ${sessionKey}:`, error);
@@ -116,6 +137,7 @@ export class AgentRuntime {
       );
     } finally {
       this.inFlight.delete(sessionKey);
+      this.messageQueue.delete(sessionKey); // Clear queue on error too
     }
   }
 

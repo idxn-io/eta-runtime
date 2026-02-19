@@ -17,7 +17,7 @@
 import * as http from 'node:http';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import * as url from 'node:url';
+
 import { WebSocketServer, WebSocket } from 'ws';
 
 // ─── Config ───────────────────────────────────────────────────────────────────
@@ -44,7 +44,9 @@ export type ServerMessage =
   | { type: 'chunk'; delta: string }
   | { type: 'error'; error: string }
   | { type: 'auth'; status: 'ok' | 'denied' }
-  | { type: 'history'; role: 'user' | 'assistant'; content: string; timestamp: number };
+  | { type: 'history'; role: 'user' | 'assistant'; content: string; timestamp: number }
+  | { type: 'tool-start'; toolName: string; params: Record<string, unknown>; sessionKey?: string }
+  | { type: 'tool-end'; toolName: string; result: string; error?: string; sessionKey?: string };
 
 // ─── BrowserServer ────────────────────────────────────────────────────────────
 
@@ -81,7 +83,7 @@ export class BrowserServer {
 
       // Upgrade HTTP → WS only on /ws path
       this.httpServer.on('upgrade', (req, socket, head) => {
-        const pathname = url.parse(req.url ?? '').pathname ?? '/';
+        const pathname = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`).pathname;
         if (pathname !== '/ws') {
           socket.destroy();
           return;
@@ -137,7 +139,7 @@ export class BrowserServer {
   // ─── HTTP handler ──────────────────────────────────────────────────────────
 
   private handleHttp(req: http.IncomingMessage, res: http.ServerResponse): void {
-    const pathname = url.parse(req.url ?? '/').pathname ?? '/';
+    const pathname = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`).pathname;
 
     if (pathname === '/health') {
       const body = JSON.stringify({ status: 'ok', connections: this.clients.size });
@@ -213,7 +215,7 @@ function defaultStaticDir(): string {
   // __filename equivalent in ESM: resolve from the compiled output path.
   // During tests this value is overridden via config, so the exact path only
   // matters for production use where dist/channels/browser/server.js lives.
-  const dirname = path.dirname(url.fileURLToPath(import.meta.url));
+  const dirname = path.dirname(new URL(import.meta.url).pathname);
   return path.join(dirname, 'static');
 }
 

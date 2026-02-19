@@ -164,6 +164,70 @@
 
     #auth-error { color: var(--error); font-size: 12px; min-height: 16px; }
 
+    /* ── Tool execution indicators ───────────────────────────── */
+    .tool-card {
+      font-size: 12px;
+      font-family: var(--mono);
+      margin: 6px 16px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--surface);
+    }
+
+    .tool-card summary {
+      cursor: pointer;
+      padding: 8px 12px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--fg);
+      user-select: none;
+      list-style: none;
+    }
+
+    .tool-card summary::-webkit-details-marker { display: none; }
+
+    .tool-card summary:hover {
+      background: color-mix(in srgb, var(--accent) 10%, transparent);
+    }
+
+    .tool-card .tool-icon {
+      flex-shrink: 0;
+    }
+
+    .tool-card .tool-name {
+      color: var(--accent);
+      font-weight: bold;
+    }
+
+    .tool-card .tool-status {
+      margin-left: auto;
+      color: var(--muted);
+      font-size: 11px;
+    }
+
+    .tool-card.running .tool-icon {
+      animation: spin 1s linear infinite;
+      display: inline-block;
+    }
+
+    .tool-card .tool-detail {
+      padding: 8px 12px;
+      border-top: 1px solid var(--border);
+      white-space: pre-wrap;
+      word-break: break-all;
+      max-height: 200px;
+      overflow-y: auto;
+      color: var(--muted);
+      font-size: 11px;
+      background: color-mix(in srgb, var(--bg) 50%, var(--surface));
+    }
+
+    @keyframes spin {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+
     /* ── Input row ───────────────────────────────────────────── */
     #input-row {
       flex: 0 0 auto;
@@ -267,6 +331,29 @@ let reconnectTimer = null;
 let streamingEl = null;
 let streamingContent = '';
 
+// ── Chat log persistence (localStorage) ────────────────────────
+const CHATLOG_KEY = 'eta-chatlog';
+const CHATLOG_MAX = 200; // max messages to persist
+
+function saveChatMessage(role, content) {
+  try {
+    const log = JSON.parse(localStorage.getItem(CHATLOG_KEY) || '[]');
+    log.push({ role, content, timestamp: Date.now() });
+    if (log.length > CHATLOG_MAX) log.splice(0, log.length - CHATLOG_MAX);
+    localStorage.setItem(CHATLOG_KEY, JSON.stringify(log));
+  } catch { /* localStorage full or unavailable — degrade silently */ }
+}
+
+function loadChatLog() {
+  try {
+    return JSON.parse(localStorage.getItem(CHATLOG_KEY) || '[]');
+  } catch { return []; }
+}
+
+function clearChatLog() {
+  try { localStorage.removeItem(CHATLOG_KEY); } catch {}
+}
+
 // ── DOM refs ───────────────────────────────────────────────────
 const authPane   = document.getElementById('auth-pane');
 const tokenInput = document.getElementById('token-input');
@@ -281,6 +368,15 @@ const sendBtn    = document.getElementById('send-btn');
 
 // ── Initialise ─────────────────────────────────────────────────
 (function init() {
+  // Restore chat log from localStorage
+  const savedLog = loadChatLog();
+  for (const msg of savedLog) {
+    const el = createMessageEl(msg.role === 'user' ? 'user' : 'agent', msg.content, msg.timestamp);
+    el.classList.add('history');
+    messages.appendChild(el);
+  }
+  if (savedLog.length > 0) scrollToBottom();
+
   // Token can be pre-loaded from ?token=… URL param (handy for scripts)
   const params = new URLSearchParams(location.search);
   const urlToken = params.get('token');
@@ -370,6 +466,14 @@ function handleServerMessage(msg) {
       appendHistoryMessage(msg.role, msg.content, msg.timestamp);
       break;
 
+    case 'tool-start':
+      showToolStart(msg.toolName, msg.params);
+      break;
+
+    case 'tool-end':
+      showToolEnd(msg.toolName, msg.result, msg.error);
+      break;
+
     case 'chunk':
       appendChunk(msg.delta);
       break;
@@ -445,9 +549,74 @@ function finaliseStream() {
   streamingEl.classList.remove('streaming');
   // Re-render with basic markdown once the full content is in
   streamingEl.querySelector('.body').innerHTML = renderMarkdown(streamingContent);
+  // Save the completed streamed message to chat log
+  saveChatMessage('agent', streamingContent);
   streamingEl = null;
   streamingContent = '';
   scrollToBottom();
+}
+
+// ── Tool execution UI ─────────────────────────────────────────
+function escapeHtml(str) {
+  const div = document.createElement('div');
+  div.textContent = str;
+  return div.innerHTML;
+}
+
+// Track active tool cards by tool name
+const activeToolCards = new Map();
+
+function showToolStart(toolName, params) {
+  const card = document.createElement('details');
+  card.className = 'tool-card running';
+  card.open = false;
+
+  let paramsPreview = '';
+  try {
+    const paramStr = JSON.stringify(params, null, 2);
+    paramsPreview = paramStr.length > 300 ? paramStr.slice(0, 300) + '…' : paramStr;
+  } catch { paramsPreview = '(params)'; }
+
+  card.innerHTML =
+    `<summary>` +
+      `<span class="tool-icon">⚙️</span> ` +
+      `<span class="tool-name">${escapeHtml(toolName)}</span>` +
+      `<span class="tool-status">running…</span>` +
+    `</summary>` +
+    `<div class="tool-detail">${escapeHtml(paramsPreview)}</div>`;
+
+  activeToolCards.set(toolName, card);
+  // Insert before any in-progress streaming message to preserve chronological order
+  if (streamingEl) {
+    messages.insertBefore(card, streamingEl);
+  } else {
+    messages.appendChild(card);
+  }
+  scrollToBottom();
+}
+
+function showToolEnd(toolName, result, error) {
+  const card = activeToolCards.get(toolName);
+  if (!card) return;
+
+  card.classList.remove('running');
+  card.classList.add(error ? 'error' : 'done');
+
+  const icon = card.querySelector('.tool-icon');
+  if (icon) icon.textContent = error ? '❌' : '✅';
+
+  const status = card.querySelector('.tool-status');
+  if (status) status.textContent = error ? 'error' : 'done';
+
+  const detail = card.querySelector('.tool-detail');
+  if (detail) {
+    const output = error
+      ? `Error: ${error}`
+      : (result || '(no output)');
+    detail.textContent += '\n\n→ ' + output;
+  }
+
+  activeToolCards.delete(toolName);
 }
 
 // ── Message rendering ─────────────────────────────────────────
@@ -455,12 +624,21 @@ function appendMessage(role, content) {
   const el = createMessageEl(role, content);
   messages.appendChild(el);
   scrollToBottom();
+  saveChatMessage(role, content);
 }
 
 function appendHistoryMessage(role, content, timestamp) {
   const el = createMessageEl(role, content, timestamp);
   el.classList.add('history');
-  messages.appendChild(el);
+  
+  // Insert history messages at the top, maintaining chronological order
+  // Find the first non-history message, or insert at the end if all are history
+  const firstCurrentMessage = messages.querySelector('.msg:not(.history)');
+  if (firstCurrentMessage) {
+    messages.insertBefore(el, firstCurrentMessage);
+  } else {
+    messages.appendChild(el);
+  }
   // Don't scroll to bottom for history messages
 }
 

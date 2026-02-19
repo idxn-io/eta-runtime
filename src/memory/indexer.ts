@@ -24,6 +24,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import * as crypto from 'node:crypto';
 import type { EmbeddingProvider } from './embeddings.js';
 import type { VectorStore } from './vector-store.js';
 import type { VectorEntry } from './types.js';
@@ -33,6 +34,43 @@ import type { VectorEntry } from './types.js';
 const MAX_FILE_BYTES = 100 * 1024; // 100KB
 const MIN_CHUNK_CHARS = 100;
 const MAX_CHUNK_CHARS = 1000;
+
+// ─── Embedding Cache ──────────────────────────────────────────────────────────
+
+interface CachedFileEntry {
+  hash: string;
+  entries: VectorEntry[];
+}
+
+interface EmbeddingCache {
+  version: 1;
+  files: Record<string, CachedFileEntry>;
+}
+
+function hashContent(content: string): string {
+  return crypto.createHash('sha256').update(content).digest('hex').slice(0, 16);
+}
+
+function loadCache(cachePath: string): EmbeddingCache {
+  try {
+    if (fs.existsSync(cachePath)) {
+      const raw = fs.readFileSync(cachePath, 'utf-8');
+      const parsed = JSON.parse(raw);
+      if (parsed.version === 1) return parsed;
+    }
+  } catch { /* corrupt cache — start fresh */ }
+  return { version: 1, files: {} };
+}
+
+function saveCache(cachePath: string, cache: EmbeddingCache): void {
+  try {
+    const dir = path.dirname(cachePath);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(cachePath, JSON.stringify(cache));
+  } catch (err) {
+    console.warn('[memory] failed to save embedding cache:', String(err));
+  }
+}
 
 // ─── Chunk ────────────────────────────────────────────────────────────────────
 
@@ -45,11 +83,19 @@ interface Chunk {
 // ─── MemoryIndexer ────────────────────────────────────────────────────────────
 
 export class MemoryIndexer {
+  private readonly cachePath: string;
+  private cache: EmbeddingCache;
+
   constructor(
     private readonly workspaceDir: string,
     private readonly embeddings: EmbeddingProvider,
     private readonly store: VectorStore,
-  ) {}
+    cacheDir?: string,
+  ) {
+    const dir = cacheDir ?? path.resolve(workspaceDir, '.embedding-cache');
+    this.cachePath = path.resolve(dir, 'embeddings.json');
+    this.cache = loadCache(this.cachePath);
+  }
 
   /**
    * Index a single file by workspace-relative path.
@@ -75,6 +121,16 @@ export class MemoryIndexer {
     }
 
     const content = fs.readFileSync(absPath, 'utf-8');
+    const hash = hashContent(content);
+
+    // Check cache — if file hasn't changed, load cached embeddings
+    const cached = this.cache.files[relPath];
+    if (cached && cached.hash === hash && cached.entries.length > 0) {
+      this.store.upsert(cached.entries);
+      return cached.entries.length;
+    }
+
+    // File changed or not cached — re-embed
     const chunks = chunkFile(content);
     if (chunks.length === 0) return 0;
 
@@ -91,6 +147,10 @@ export class MemoryIndexer {
     }));
 
     this.store.upsert(entries);
+
+    // Update cache
+    this.cache.files[relPath] = { hash, entries };
+
     return chunks.length;
   }
 
@@ -129,9 +189,24 @@ export class MemoryIndexer {
     }
 
     let totalChunks = 0;
+    let cachedFiles = 0;
     for (const relPath of relPaths) {
+      const cached = this.cache.files[relPath];
+      const absPath = path.resolve(this.workspaceDir, relPath);
+      const content = fs.existsSync(absPath) ? fs.readFileSync(absPath, 'utf-8') : '';
+      const hash = hashContent(content);
+      const wasCached = cached && cached.hash === hash;
+
       const chunks = await this.indexFile(relPath);
       totalChunks += chunks;
+      if (wasCached) cachedFiles++;
+    }
+
+    // Persist cache to disk
+    saveCache(this.cachePath, this.cache);
+
+    if (cachedFiles > 0) {
+      console.log(`[memory] ${cachedFiles}/${relPaths.length} files loaded from cache`);
     }
 
     return { files: relPaths.length, chunks: totalChunks };
@@ -146,7 +221,12 @@ export class MemoryIndexer {
    */
   async reindex(relPath: string): Promise<number> {
     this.store.removeByPath(relPath);
-    return this.indexFile(relPath);
+    // Invalidate cache for this file so indexFile re-embeds it
+    delete this.cache.files[relPath];
+    const chunks = await this.indexFile(relPath);
+    // Persist updated cache
+    saveCache(this.cachePath, this.cache);
+    return chunks;
   }
 }
 
