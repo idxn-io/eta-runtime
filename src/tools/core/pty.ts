@@ -23,7 +23,9 @@
  */
 
 import * as pty from 'node-pty';
-import type { ToolDefinition, ToolResult } from '../types.js';
+import { writeFile, mkdir } from 'fs/promises';
+import { join } from 'path';
+import type { ToolDefinition, ToolContext, ToolResult } from '../types.js';
 
 // ─── PTY Session State ────────────────────────────────────────────────────────
 
@@ -73,6 +75,89 @@ function stripAnsi(text: string): string {
     .replace(/\x1b[=>]/g, '')                      // Keypad mode
     .replace(/\r\n/g, '\n')                        // Normalize line endings
     .replace(/\r/g, '');                           // Remove bare CR
+}
+
+// ─── Output Helpers ──────────────────────────────────────────────────────────
+
+const DEFAULT_MAX_CHARS = 4000;
+
+/**
+ * Write PTY output to a file, returning the path.
+ * Files go to {workspaceDir}/.pty-output/{name}-{timestamp}.txt
+ */
+async function writeOutputFile(
+  workspaceDir: string,
+  sessionName: string,
+  content: string,
+): Promise<string> {
+  const dir = join(workspaceDir, '.pty-output');
+  await mkdir(dir, { recursive: true });
+  const ts = new Date().toISOString().replace(/[:.]/g, '-');
+  const filename = `${sessionName}-${ts}.txt`;
+  const filePath = join(dir, filename);
+  await writeFile(filePath, content, 'utf-8');
+  // Return workspace-relative path
+  return `.pty-output/${filename}`;
+}
+
+/**
+ * Get the last N lines of a string.
+ */
+function tailLines(text: string, n: number): string {
+  const lines = text.split('\n');
+  if (lines.length <= n) return text;
+  return lines.slice(-n).join('\n');
+}
+
+/**
+ * Shape PTY output for the tool result, respecting maxChars/tail/toFile.
+ * Returns { output, file?, truncated, totalChars, totalLines }.
+ */
+async function shapeOutput(
+  raw: string,
+  opts: { maxChars?: number; tail?: number; toFile?: boolean },
+  workspaceDir: string | undefined,
+  sessionName: string,
+): Promise<{
+  output: string;
+  file?: string;
+  truncated: boolean;
+  totalChars: number;
+  totalLines: number;
+}> {
+  const cleaned = stripAnsi(raw);
+  const totalChars = cleaned.length;
+  const totalLines = cleaned.split('\n').length;
+
+  // toFile: write everything to file, return preview
+  if (opts.toFile && workspaceDir) {
+    const file = await writeOutputFile(workspaceDir, sessionName, cleaned);
+    const preview = tailLines(cleaned, 20);
+    return { output: preview, file, truncated: totalChars > preview.length, totalChars, totalLines };
+  }
+
+  // tail: return last N lines
+  if (opts.tail !== undefined) {
+    const tailed = tailLines(cleaned, opts.tail);
+    return { output: tailed, truncated: totalChars > tailed.length, totalChars, totalLines };
+  }
+
+  // maxChars: if over limit, write to file + return tail
+  const maxChars = opts.maxChars ?? DEFAULT_MAX_CHARS;
+  if (totalChars > maxChars && workspaceDir) {
+    const file = await writeOutputFile(workspaceDir, sessionName, cleaned);
+    // Return the last maxChars as inline content
+    const trimmed = cleaned.slice(-maxChars);
+    return {
+      output: `[truncated — full output: ${file} (${totalChars} chars, ${totalLines} lines)]\n${trimmed}`,
+      file,
+      truncated: true,
+      totalChars,
+      totalLines,
+    };
+  }
+
+  return { output: cleaned, truncated: false, totalChars, totalLines };
 }
 
 // ─── Tool Definitions ─────────────────────────────────────────────────────────
@@ -190,7 +275,8 @@ export function ptySendTool(): ToolDefinition {
     description:
       'Send input to a persistent PTY session. Writes to the terminal stdin. ' +
       'A newline is appended by default (like pressing Enter). ' +
-      'Use noNewline=true for partial input or special key sequences.',
+      'Use noNewline=true for partial input or special key sequences. ' +
+      'Output is capped at maxChars (default 4000); excess is written to a file.',
     parameters: {
       type: 'object',
       properties: {
@@ -206,14 +292,24 @@ export function ptySendTool(): ToolDefinition {
           type: 'boolean',
           description: 'If true, do NOT append a newline after the input. Default: false.',
         },
+        maxChars: {
+          type: 'number',
+          description: 'Maximum characters to return inline. Excess is saved to a file. Default: 4000.',
+        },
+        waitMs: {
+          type: 'number',
+          description: 'How long to wait for output after sending (ms). Default: 500. Max: 30000.',
+        },
       },
       required: ['name', 'input'],
     },
-    async handler(params): Promise<ToolResult> {
+    async handler(params, context): Promise<ToolResult> {
       try {
         const name = params['name'] as string;
         const input = params['input'] as string;
         const noNewline = (params['noNewline'] as boolean | undefined) ?? false;
+        const maxChars = params['maxChars'] as number | undefined;
+        const sendWaitMs = Math.min((params['waitMs'] as number | undefined) ?? 500, 30000);
 
         const session = ptySessions.get(name);
         if (!session) {
@@ -233,18 +329,25 @@ export function ptySendTool(): ToolDefinition {
         const data = noNewline ? input : input + '\n';
         session.process.write(data);
 
-        // Wait briefly for output to arrive
-        await new Promise(resolve => setTimeout(resolve, 500));
+        // Wait for output to arrive
+        await new Promise(resolve => setTimeout(resolve, sendWaitMs));
 
         // Return any new output since last read
         const newOutput = session.buffer.slice(session.readCursor);
         session.readCursor = session.buffer.length;
 
+        const shaped = await shapeOutput(
+          newOutput,
+          { maxChars },
+          context?.workspaceDir,
+          name,
+        );
+
         return {
           status: 'success',
           data: {
             sent: input,
-            output: stripAnsi(newOutput),
+            ...shaped,
             exited: session.exited,
           },
         };
@@ -261,7 +364,9 @@ export function ptyReadTool(): ToolDefinition {
     description:
       'Read new output from a PTY session since the last read. ' +
       'Returns only the unread portion. Use wait=true to block briefly if no new output yet. ' +
-      'Use full=true to get the entire scrollback buffer.',
+      'Use full=true to get the entire scrollback buffer. ' +
+      'Output is capped at maxChars (default 4000); excess is saved to a file. ' +
+      'Use tail=N to get only the last N lines. Use toFile=true to write all output to a file.',
     parameters: {
       type: 'object',
       properties: {
@@ -281,15 +386,30 @@ export function ptyReadTool(): ToolDefinition {
           type: 'boolean',
           description: 'If true, return the entire scrollback buffer, not just new output. Default: false.',
         },
+        maxChars: {
+          type: 'number',
+          description: 'Maximum characters to return inline. Excess is saved to a file. Default: 4000. Set to 0 for unlimited.',
+        },
+        tail: {
+          type: 'number',
+          description: 'Return only the last N lines of output.',
+        },
+        toFile: {
+          type: 'boolean',
+          description: 'Write all output to a file, return only the path and a preview (last 20 lines). Default: false.',
+        },
       },
       required: ['name'],
     },
-    async handler(params): Promise<ToolResult> {
+    async handler(params, context): Promise<ToolResult> {
       try {
         const name = params['name'] as string;
         const wait = (params['wait'] as boolean | undefined) ?? false;
         const waitMs = Math.min((params['waitMs'] as number | undefined) ?? 3000, 30000);
         const full = (params['full'] as boolean | undefined) ?? false;
+        const maxChars = params['maxChars'] as number | undefined;
+        const tail = params['tail'] as number | undefined;
+        const toFile = (params['toFile'] as boolean | undefined) ?? false;
 
         const session = ptySessions.get(name);
         if (!session) {
@@ -299,39 +419,43 @@ export function ptyReadTool(): ToolDefinition {
           };
         }
 
+        // Determine raw content to shape
+        let raw: string;
+
         if (full) {
+          raw = session.buffer;
           session.readCursor = session.buffer.length;
-          return {
-            status: 'success',
-            data: {
-              output: stripAnsi(session.buffer),
-              bytes: session.buffer.length,
-              exited: session.exited,
-              exitCode: session.exitCode,
-            },
-          };
-        }
+        } else {
+          // Check for new output
+          raw = session.buffer.slice(session.readCursor);
 
-        // Check for new output
-        let newOutput = session.buffer.slice(session.readCursor);
-
-        if (!newOutput && wait && !session.exited) {
-          // Poll for new output
-          const deadline = Date.now() + waitMs;
-          while (Date.now() < deadline) {
-            await new Promise(resolve => setTimeout(resolve, 200));
-            newOutput = session.buffer.slice(session.readCursor);
-            if (newOutput) break;
+          if (!raw && wait && !session.exited) {
+            // Poll for new output
+            const deadline = Date.now() + waitMs;
+            while (Date.now() < deadline) {
+              await new Promise(resolve => setTimeout(resolve, 200));
+              raw = session.buffer.slice(session.readCursor);
+              if (raw) break;
+            }
           }
+
+          session.readCursor = session.buffer.length;
         }
 
-        session.readCursor = session.buffer.length;
+        // maxChars=0 means unlimited (no auto-truncation)
+        const effectiveMaxChars = maxChars === 0 ? Infinity : maxChars;
+
+        const shaped = await shapeOutput(
+          raw,
+          { maxChars: effectiveMaxChars, tail, toFile },
+          context?.workspaceDir,
+          name,
+        );
 
         return {
           status: 'success',
           data: {
-            output: stripAnsi(newOutput),
-            bytes: newOutput.length,
+            ...shaped,
             exited: session.exited,
             exitCode: session.exitCode,
           },
