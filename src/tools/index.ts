@@ -18,6 +18,7 @@ export { ToolRegistry } from './registry.js';
 
 // ─── Inference Loop ───────────────────────────────────────────────────────────
 export { InferenceLoop } from './inference-loop.js';
+export type { ContextCeilingOptions } from './inference-loop.js';
 
 // ─── Core Tools (individual exports for selective registration) ───────────────
 export { execTool, processTool, backgroundSessions } from './core/exec.js';

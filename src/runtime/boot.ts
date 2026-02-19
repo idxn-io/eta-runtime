@@ -589,6 +589,7 @@ function etaConfigToAgentConfig(eta: EtaConfig): AgentConfig {
     })),
     scheduler: eta.scheduler,
     voice: eta.voice,
+    compactionInstructions: eta.compactionInstructions,
   } as AgentConfig;
 }
 
@@ -693,6 +694,7 @@ function loadConfig(absPath: string): AgentConfig {
     aliases: (obj['aliases'] as Record<string, string> | undefined) ?? {},
     providerAliases: (obj['providerAliases'] as Record<string, string> | undefined) ?? {},
     scheduler: applySchedulerDefaults(obj['scheduler'] as Partial<SchedulerConfig> | undefined),
+    compactionInstructions: (obj['compactionInstructions'] as string | undefined),
   };
 
   return config;

@@ -33,11 +33,44 @@ import type { ModelRouter, InferenceResult, InferenceChunk } from '../providers/
 import type { Message, ToolResult as ProviderToolResult } from '../providers/index.js';
 import type { EventBus, ToolCall } from '../core/index.js';
 import { ToolCallEvent, ToolResultEvent, InferenceChunkEvent, messageToText } from '../core/index.js';
-import type { ToolRegistry } from './registry.js';
+import { ToolRegistry } from './registry.js';
 import type { ToolContext } from './types.js';
 
 const DEFAULT_MAX_ITERATIONS = 50;
+const DEFAULT_CEILING_MAX_ITERATIONS = 5;
 const SOURCE = 'inference-loop';
+
+/**
+ * Options for context ceiling behavior — forced progress summary when
+ * approaching the token limit mid-tool-chain.
+ */
+export interface ContextCeilingOptions {
+  /** Hard token ceiling. When exceeded, the summary turn triggers. */
+  ceiling: number;
+
+  /**
+   * Custom prompt for the forced summary. Your rules for good remembering.
+   * If not provided, a sensible default is used.
+   */
+  instructions?: string;
+
+  /**
+   * Tool names from the main registry that should be available during the
+   * ceiling turn. Typically memory tools (memory_write, memory_read, etc.)
+   * so the model can persist findings before compaction rolls them up.
+   * If not provided or empty, no tools are available (pure text summary).
+   */
+  allowedTools?: string[];
+}
+
+const DEFAULT_CEILING_INSTRUCTIONS =
+  'Context window approaching limit. You MUST stop calling tools other than memory tools. ' +
+  'First, use memory_write to save any critical findings, results, or progress to the appropriate ' +
+  'memory file (e.g. memory/YYYY-MM-DD.md). Then summarize your current progress: what you have ' +
+  'accomplished so far, what results you found, and what remains to be done. Be thorough — this ' +
+  'summary will be the only record in the session after compaction.';
+
+const DEFAULT_CEILING_ALLOWED_TOOLS = ['memory_write', 'memory_read', 'memory_search', 'memory_list'];
 
 // ─── InferenceLoop ────────────────────────────────────────────────────────────
 
@@ -65,13 +98,12 @@ export class InferenceLoop {
    *                       is detected (e.g., subagent reporting to parent session).
    *                       When called, resets the iteration budget to allow continued
    *                       execution as long as progress is being made.
-   * @param contextCeiling  Optional hard token ceiling. When the session's real
-   *                       token count (from provider responses) exceeds this value
-   *                       mid-loop, the model is forced to emit a progress summary
-   *                       instead of continuing tool calls. This creates a clean
-   *                       compaction boundary — the summary captures what was
-   *                       accomplished and what remains, and everything before it
-   *                       can be safely compacted on the next turn.
+   * @param contextCeiling  Optional context ceiling configuration. When the
+   *                       session's real token count exceeds the ceiling mid-loop,
+   *                       the model is forced to emit a progress summary. Includes
+   *                       customizable prompt (rules for good remembering) and
+   *                       allowed tools (typically memory tools) so findings can
+   *                       be persisted before compaction.
    * @returns              Final text content from the model
    */
   async run(
@@ -86,7 +118,7 @@ export class InferenceLoop {
     isCancelled?: () => boolean,
     systemPromptTiers?: import('../providers/types.js').SystemPromptTier[],
     onProgress?: (toolName: string, args: any) => boolean,
-    contextCeiling?: number,
+    contextCeiling?: ContextCeilingOptions,
   ): Promise<string> {
     const bus = context.bus;
     let iteration = 0;
@@ -224,43 +256,116 @@ export class InferenceLoop {
       // emit a progress summary instead of continuing. This creates a clean
       // compaction boundary: the summary captures progress + remaining work,
       // and everything before it can be safely rolled up on the next turn.
+      //
+      // The model gets memory tools during this turn so it can persist critical
+      // findings outside the session (where compaction can't touch them).
 
-      if (contextCeiling !== undefined && contextCeiling > 0) {
+      if (contextCeiling !== undefined && contextCeiling.ceiling > 0) {
         const budget = sessionManager.getTokenBudget(sessionKey);
-        if (budget.used >= contextCeiling) {
+        if (budget.used >= contextCeiling.ceiling) {
           console.warn(
             `[InferenceLoop] context ceiling hit for ${sessionKey}: ` +
-            `${budget.used} >= ${contextCeiling} — forcing progress summary`,
+            `${budget.used} >= ${contextCeiling.ceiling} — forcing progress summary`,
           );
 
-          // Inject instruction as a user message (models respond to user, not system mid-convo)
+          const instructions = contextCeiling.instructions ?? DEFAULT_CEILING_INSTRUCTIONS;
+          const allowedToolNames = contextCeiling.allowedTools ?? DEFAULT_CEILING_ALLOWED_TOOLS;
+
+          // Build restricted tool registry with only allowed tools (typically memory tools)
+          const ceilingRegistry = new ToolRegistry();
+          for (const toolName of allowedToolNames) {
+            const tool = registry.get(toolName);
+            if (tool) ceilingRegistry.register(tool);
+          }
+          const ceilingTools = ceilingRegistry.getSchemas();
+
+          // Inject instruction as a user message
           sessionManager.addMessage(sessionKey, {
             role: 'user',
-            content:
-              '[SYSTEM: Context window approaching limit. You MUST stop calling tools immediately. ' +
-              'Summarize your current progress: what you have accomplished so far, what results ' +
-              'you found, and what remains to be done. Be thorough — this summary will be the ' +
-              'only record after compaction. Do NOT call any tools in your response.]',
+            content: `[SYSTEM: ${instructions}]`,
           });
 
-          // Run one final inference with NO tools — model cannot escape into more tool calls
-          const summaryHistory = sessionManager.getHistory(sessionKey);
-          const summaryMessages = summaryHistory.map(sessionMessageToMessage);
+          // Run a mini tool loop — model can call memory tools, then must produce text
+          let ceilingIteration = 0;
+          while (ceilingIteration < DEFAULT_CEILING_MAX_ITERATIONS) {
+            const ceilingHistory = sessionManager.getHistory(sessionKey);
+            const ceilingMessages = ceilingHistory.map(sessionMessageToMessage);
 
-          const summaryResult = await router.route({
-            messages: summaryMessages,
-            tools: undefined, // No tools available — forces pure text response
+            const ceilingResult = await router.route({
+              messages: ceilingMessages,
+              tools: ceilingTools.length > 0 ? ceilingTools : undefined,
+              model,
+              systemPromptTiers,
+            });
+
+            // Persist assistant response
+            sessionManager.addMessage(sessionKey, {
+              role: 'assistant',
+              content: ceilingResult.content,
+              toolCalls: ceilingResult.toolCalls?.map((tc) => ({
+                id: tc.id,
+                name: tc.name,
+                arguments: tc.arguments,
+              })),
+            });
+
+            // No tool calls → summary is done
+            if (!ceilingResult.toolCalls || ceilingResult.toolCalls.length === 0) {
+              return ceilingResult.content;
+            }
+
+            // Execute the allowed tool calls (memory writes, etc.)
+            const ceilingToolResults: ProviderToolResult[] = [];
+            for (const tc of ceilingResult.toolCalls) {
+              bus.emitSync(new ToolCallEvent(sessionKey, tc.name, tc.arguments, SOURCE));
+              const tr = await ceilingRegistry.execute(tc, context);
+              bus.emitSync(
+                new ToolResultEvent(
+                  sessionKey, tc.name, tr.data,
+                  tr.status === 'error' ? tr.error : undefined, SOURCE,
+                ),
+              );
+              ceilingToolResults.push({
+                toolCallId: tc.id,
+                content: tr.status === 'error' ? `Error: ${tr.error}` : JSON.stringify(tr.data),
+                isError: tr.status === 'error',
+              });
+            }
+
+            // Persist tool results
+            sessionManager.addMessage(sessionKey, {
+              role: 'tool',
+              content: JSON.stringify(
+                ceilingToolResults.map((r) => ({ toolCallId: r.toolCallId, content: r.content })),
+              ),
+              toolResults: ceilingToolResults.map((r) => ({
+                toolCallId: r.toolCallId,
+                content: r.content,
+                isError: r.isError,
+              })),
+            });
+
+            ceilingIteration++;
+          }
+
+          // Ceiling mini-loop exhausted — force one final text-only turn
+          console.warn(
+            `[InferenceLoop] ceiling mini-loop exhausted (${DEFAULT_CEILING_MAX_ITERATIONS} iterations) — ` +
+            `forcing text-only summary`,
+          );
+          const finalHistory = sessionManager.getHistory(sessionKey);
+          const finalMessages = finalHistory.map(sessionMessageToMessage);
+          const finalResult = await router.route({
+            messages: finalMessages,
+            tools: undefined, // No tools — must produce text
             model,
             systemPromptTiers,
           });
-
-          // Persist the summary as an assistant message
           sessionManager.addMessage(sessionKey, {
             role: 'assistant',
-            content: summaryResult.content,
+            content: finalResult.content,
           });
-
-          return summaryResult.content;
+          return finalResult.content;
         }
       }
 

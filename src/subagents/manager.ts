@@ -154,8 +154,11 @@ export class SubAgentManager {
     };
 
     // Context ceiling for subagents — same hard threshold as main agent
-    const hardThreshold = Math.min(this.agentConfig.compactionThreshold + 0.1, 0.95);
-    const contextCeiling = Math.floor(this.agentConfig.contextWindow * hardThreshold);
+    const sendHardThreshold = Math.min(this.agentConfig.compactionThreshold + 0.1, 0.95);
+    const sendContextCeiling: import('../tools/inference-loop.js').ContextCeilingOptions = {
+      ceiling: Math.floor(this.agentConfig.contextWindow * sendHardThreshold),
+      instructions: this.agentConfig.compactionInstructions,
+    };
 
     const inferencePromise = loop.run(
       run.sessionKey,
@@ -173,7 +176,7 @@ export class SubAgentManager {
       isCancelled,
       undefined, // systemPromptTiers
       onProgress,
-      contextCeiling,
+      sendContextCeiling,
     );
 
     if (timeoutSeconds > 0) {
@@ -293,7 +296,10 @@ export class SubAgentManager {
 
       // Context ceiling for subagents — same hard threshold as main agent
       const spawnHardThreshold = Math.min(this.agentConfig.compactionThreshold + 0.1, 0.95);
-      const spawnContextCeiling = Math.floor(this.agentConfig.contextWindow * spawnHardThreshold);
+      const spawnContextCeiling: import('../tools/inference-loop.js').ContextCeilingOptions = {
+        ceiling: Math.floor(this.agentConfig.contextWindow * spawnHardThreshold),
+        instructions: this.agentConfig.compactionInstructions,
+      };
 
       const inferencePromise = loop.run(
         run.sessionKey,

@@ -302,7 +302,10 @@ export class AgentRuntime {
       // compaction boundary mid-loop. Computed as compactionThreshold + 0.1
       // (capped at 0.95) × contextWindow.
       const hardThreshold = Math.min(this.config.compactionThreshold + 0.1, 0.95);
-      const contextCeiling = Math.floor(this.config.contextWindow * hardThreshold);
+      const contextCeilingOptions: import('../tools/inference-loop.js').ContextCeilingOptions = {
+        ceiling: Math.floor(this.config.contextWindow * hardThreshold),
+        instructions: this.config.compactionInstructions,
+      };
 
       const loop = new InferenceLoop();
       const response = await loop.run(
@@ -321,7 +324,7 @@ export class AgentRuntime {
         () => cancellationToken.cancelled,
         systemPromptTiers,
         undefined, // onProgress — not used in main agent
-        contextCeiling,
+        contextCeilingOptions,
       );
 
       // ── 8. Emit response (skip if cancelled — /stop already sent confirmation) ──

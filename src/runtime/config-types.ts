@@ -157,4 +157,13 @@ export interface EtaConfig {
     /** HuggingFace model ID. Default: 'Xenova/whisper-tiny.en' */
     model?: string;
   };
+
+  /**
+   * Custom instructions for the forced progress summary when context ceiling is hit.
+   * Your rules for good remembering. If not set, a sensible default is used.
+   *
+   * Example: "Preserve tool call results and decision rationale. Focus on actionable
+   * state, not emotional context. Use memory_write to save critical findings."
+   */
+  compactionInstructions?: string;
 }

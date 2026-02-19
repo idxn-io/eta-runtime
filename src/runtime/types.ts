@@ -179,4 +179,18 @@ export interface AgentConfig {
    * Optional — voice transcription is disabled if absent or if enabled=false.
    */
   voice?: VoiceConfig;
+
+  /**
+   * Custom instructions for the context ceiling forced summary.
+   * When the inference loop hits the hard token ceiling mid-tool-chain,
+   * it forces the model to summarize progress. This string customizes
+   * what that summary should capture — your rules for good remembering.
+   *
+   * The model also gets access to memory tools (memory_write, memory_read,
+   * memory_search) during the ceiling turn so it can persist important
+   * findings outside the session before compaction rolls them up.
+   *
+   * If not provided, a sensible default is used.
+   */
+  compactionInstructions?: string;
 }

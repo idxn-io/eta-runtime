@@ -681,7 +681,7 @@ describe('InferenceLoop streaming', () => {
       undefined, // isCancelled
       undefined, // systemPromptTiers
       undefined, // onProgress
-      80000,    // contextCeiling — 80K threshold
+      { ceiling: 80000 },  // contextCeiling — 80K threshold
     );
 
     // The result should be the forced summary, not another tool call
@@ -690,7 +690,7 @@ describe('InferenceLoop streaming', () => {
     // Router should have been called exactly twice: once for tool call, once for summary
     expect(router.route).toHaveBeenCalledTimes(2);
 
-    // The second call should have no tools (forced text-only)
+    // The second call should have no tools (no memory tools in registry → empty ceiling registry)
     const secondCall = router.route.mock.calls[1]![0];
     expect(secondCall.tools).toBeUndefined();
 
@@ -742,7 +742,7 @@ describe('InferenceLoop streaming', () => {
       undefined,
       undefined,
       undefined,
-      80000, // ceiling at 80K — usage is only 50K, should NOT trigger
+      { ceiling: 80000 }, // ceiling at 80K — usage is only 50K, should NOT trigger
     );
 
     // Should get the normal final answer, not a forced summary
@@ -782,6 +782,148 @@ describe('InferenceLoop streaming', () => {
     );
 
     expect(result).toBe('Normal completion.');
+  });
+
+  it('allows memory tools during ceiling turn and runs mini-loop', async () => {
+    // Simulate: ceiling hit, model calls memory_write, then produces summary
+    const mainToolCall = makeInferenceResult({
+      content: '',
+      toolCalls: [{ id: 'tc-1', name: 'do_thing', arguments: {} }],
+      usage: { inputTokens: 85000, outputTokens: 50 },
+      stopReason: 'tool_use',
+    });
+    // Ceiling turn iteration 1: model calls memory_write
+    const ceilingWriteCall = makeInferenceResult({
+      content: '',
+      toolCalls: [{ id: 'tc-mem', name: 'memory_write', arguments: { path: 'memory/test.md', content: 'findings' } }],
+      usage: { inputTokens: 86000, outputTokens: 30 },
+      stopReason: 'tool_use',
+    });
+    // Ceiling turn iteration 2: model produces summary text
+    const ceilingSummary = makeInferenceResult({
+      content: 'Saved findings to memory. Progress: completed X, remaining: Y.',
+      toolCalls: undefined,
+      usage: { inputTokens: 87000, outputTokens: 80 },
+      stopReason: 'end',
+    });
+
+    const router = makeMockRouter([mainToolCall, ceilingWriteCall, ceilingSummary]);
+
+    // Register both the main tool and a mock memory_write
+    const mainTool = makeSimpleToolDef('do_thing', { result: 'ok' });
+    const memWriteTool = makeSimpleToolDef('memory_write', { written: true });
+    const registry = new ToolRegistry();
+    registry.register(mainTool);
+    registry.register(memWriteTool);
+
+    const ctx = makeContext(bus);
+    const history: SessionMessage[] = [];
+    const sessionManager = {
+      getHistory: vi.fn(() => [...history]),
+      addMessage: vi.fn((key: string, msg: Partial<SessionMessage>) => {
+        const full: SessionMessage = {
+          id: crypto.randomUUID(),
+          timestamp: Date.now(),
+          tokenEstimate: 10,
+          role: 'user' as const,
+          content: '',
+          ...msg,
+        };
+        history.push(full);
+        return full;
+      }),
+      updateTokenUsage: vi.fn(),
+      getTokenBudget: vi.fn(() => ({
+        used: 85000,
+        limit: 100000,
+        remaining: 15000,
+      })),
+    };
+
+    const result = await loop.run(
+      'test-session',
+      'test-model',
+      sessionManager as unknown as SessionManager,
+      router as unknown as ModelRouter,
+      registry,
+      ctx,
+      25,
+      false,
+      undefined,
+      undefined,
+      undefined,
+      { ceiling: 80000, allowedTools: ['memory_write'] },
+    );
+
+    expect(result).toBe('Saved findings to memory. Progress: completed X, remaining: Y.');
+
+    // Router called 3 times: main tool call, ceiling memory_write, ceiling summary
+    expect(router.route).toHaveBeenCalledTimes(3);
+
+    // Second call (ceiling turn 1) should have memory_write tool available
+    const secondCall = router.route.mock.calls[1]![0];
+    expect(secondCall.tools).toBeDefined();
+    expect(secondCall.tools).toHaveLength(1);
+    expect(secondCall.tools[0].name).toBe('memory_write');
+
+    // Third call (ceiling turn 2) should also have memory_write
+    const thirdCall = router.route.mock.calls[2]![0];
+    expect(thirdCall.tools).toBeDefined();
+
+    // memory_write should have been executed during ceiling turn
+    expect(memWriteTool.handler).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses custom compaction instructions when provided', async () => {
+    const toolCallResult = makeInferenceResult({
+      content: '',
+      toolCalls: [{ id: 'tc-1', name: 'do_thing', arguments: {} }],
+      usage: { inputTokens: 85000, outputTokens: 50 },
+      stopReason: 'tool_use',
+    });
+    const summaryResult = makeInferenceResult({
+      content: 'Custom summary.',
+      toolCalls: undefined,
+      stopReason: 'end',
+    });
+
+    const router = makeMockRouter([toolCallResult, summaryResult]);
+    const registry = new ToolRegistry();
+    registry.register(makeSimpleToolDef('do_thing'));
+    const ctx = makeContext(bus);
+    const history: SessionMessage[] = [];
+    const sessionManager = {
+      getHistory: vi.fn(() => [...history]),
+      addMessage: vi.fn((key: string, msg: Partial<SessionMessage>) => {
+        const full: SessionMessage = {
+          id: crypto.randomUUID(), timestamp: Date.now(), tokenEstimate: 10,
+          role: 'user' as const, content: '', ...msg,
+        };
+        history.push(full);
+        return full;
+      }),
+      updateTokenUsage: vi.fn(),
+      getTokenBudget: vi.fn(() => ({ used: 85000, limit: 100000, remaining: 15000 })),
+    };
+
+    const customInstructions = 'Focus on decisions and commitments. Ignore emotional context.';
+
+    await loop.run(
+      'test-session', 'test-model',
+      sessionManager as unknown as SessionManager,
+      router as unknown as ModelRouter,
+      registry, ctx, 25, false,
+      undefined, undefined, undefined,
+      { ceiling: 80000, instructions: customInstructions },
+    );
+
+    // Verify custom instructions were injected
+    const addedMessages = sessionManager.addMessage.mock.calls.map((c: any[]) => c[1]);
+    const ceilingSysMsg = addedMessages.find(
+      (m: any) => m.role === 'user' && typeof m.content === 'string' &&
+        m.content.includes('Focus on decisions and commitments'),
+    );
+    expect(ceilingSysMsg).toBeDefined();
   });
 
   it('stops iterating when done=true chunk arrives mid-stream', async () => {
