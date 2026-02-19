@@ -142,7 +142,10 @@ export async function run(opts: WatchdogOptions): Promise<void> {
     console.log(`[watchdog] spawning runtime: ${entryPath} (attempt ${restarts + 1}/${opts.maxRestarts})`);
 
     // stdio: 'inherit' — child shares our file descriptors (stdout/stderr passthrough)
-    const child = spawn('node', [entryPath], { stdio: 'inherit' });
+    // Use process.execPath (not bare 'node') so the child uses the same
+    // Node binary as the watchdog — avoids systemd PATH resolving to a
+    // system Node that doesn't support ESM imports.
+    const child = spawn(process.execPath, [entryPath], { stdio: 'inherit' });
     current = child;
     console.log(`[watchdog] runtime pid=${child.pid}`);
 
