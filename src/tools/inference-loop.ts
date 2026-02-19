@@ -239,9 +239,15 @@ export class InferenceLoop {
   ): Promise<InferenceResult> {
     let accumulatedText = '';
     const completedToolCalls: ToolCall[] = [];
+    let finalUsage: InferenceResult['usage'] | undefined;
 
     for await (const chunk of router.routeStream(request)) {
-      if (chunk.done) break;
+      if (chunk.done) {
+        if (chunk.usage) {
+          finalUsage = chunk.usage;
+        }
+        break;
+      }
 
       // Text delta — accumulate and broadcast
       if (chunk.delta) {
@@ -267,8 +273,8 @@ export class InferenceLoop {
     return {
       content: accumulatedText,
       toolCalls: completedToolCalls.length > 0 ? completedToolCalls : undefined,
-      usage: {
-        inputTokens: 0, // unavailable from stream
+      usage: finalUsage ?? {
+        inputTokens: 0,
         outputTokens: Math.ceil(accumulatedText.length / 4),
       },
       model: request.model,
