@@ -94,6 +94,14 @@ export interface SessionMetadata {
    * Undefined until the first inference response is received.
    */
   lastKnownInputTokens?: number;
+  /**
+   * Estimated non-message token overhead (system prompt + tool schemas).
+   * Computed as lastKnownInputTokens - totalTokens (heuristic message estimate).
+   * Used to avoid compaction loops: shouldCompact subtracts this from the
+   * real token count so it only evaluates message growth, not fixed overhead.
+   * Undefined until first inference after compaction.
+   */
+  systemPromptOverhead?: number;
 }
 
 // ─── Session ──────────────────────────────────────────────────────────────────

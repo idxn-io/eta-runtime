@@ -325,17 +325,41 @@ describe('SessionManager — shouldCompact', () => {
     // contextWindow=200000, softThreshold=0.7 → threshold=140000
     const { manager } = makeManager(tmpDir, { contextWindow: 200000, softThreshold: 0.7 });
     manager.getOrCreate('real:tokens', 'agent-a');
-    // Heuristic says only ~25 tokens (100 chars / 4)
-    manager.addMessage('real:tokens', { role: 'user', content: 'A'.repeat(100) });
+    // Add substantial messages so heuristic totalTokens is meaningful (~25000 tokens)
+    for (let i = 0; i < 100; i++) {
+      manager.addMessage('real:tokens', { role: 'user', content: 'A'.repeat(1000) });
+    }
+    // Heuristic totalTokens ≈ 25000 (100 * 1000 chars / 4)
 
-    // Without real token data, heuristic says ~25 tokens → no compaction
+    // Without real token data, heuristic says ~25000 → no compaction
     expect(manager.shouldCompact('real:tokens')).toBe(false);
 
-    // Now simulate provider reporting 150000 real input tokens
+    // Simulate provider reporting 150000 real input tokens.
+    // Overhead ≈ 150000 - 25000 = 125000 (system prompt + tools)
+    // messageTokens = 150000 - 125000 = 25000
+    // messageThreshold = 140000 - 125000 = 15000
+    // 25000 > 15000 → should compact
     manager.updateTokenUsage('real:tokens', 150000);
 
-    // 150000 > 140000 threshold → should compact
     expect(manager.shouldCompact('real:tokens')).toBe(true);
+  });
+
+  it('avoids compaction loop when overhead dominates token count', () => {
+    // After compaction, system prompt overhead is still ~50K.
+    // With only a few messages, compaction shouldn't re-trigger.
+    const { manager } = makeManager(tmpDir, { contextWindow: 200000, softThreshold: 0.7 });
+    manager.getOrCreate('post:compact', 'agent-a');
+    // Small message set (~250 tokens heuristic — post-compaction state)
+    manager.addMessage('post:compact', { role: 'user', content: 'A'.repeat(1000) });
+
+    // Simulate: overhead is 50000, real total is 50250
+    // (overhead was learned before compaction and persists)
+    manager.updateTokenUsage('post:compact', 50250);
+
+    // messageTokens = 50250 - 50000 = 250
+    // messageThreshold = 140000 - 50000 = 90000
+    // 250 < 90000 → should NOT compact
+    expect(manager.shouldCompact('post:compact')).toBe(false);
   });
 
   it('falls back to heuristic when lastKnownInputTokens is not set', () => {

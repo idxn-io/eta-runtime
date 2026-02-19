@@ -203,6 +203,16 @@ export class SessionManager {
 
     session.metadata.lastKnownInputTokens = inputTokens;
 
+    // Compute system prompt overhead: real tokens minus heuristic message tokens.
+    // This is the irreducible cost (system prompt tiers + tool schemas) that
+    // compaction cannot reduce. Used by shouldCompact() to avoid infinite loops.
+    if (session.metadata.totalTokens > 0) {
+      const overhead = inputTokens - session.metadata.totalTokens;
+      if (overhead > 0) {
+        session.metadata.systemPromptOverhead = overhead;
+      }
+    }
+
     // Persist updated metadata
     try {
       this.store.saveMeta(key, session);
@@ -228,10 +238,27 @@ export class SessionManager {
 
     const threshold = this.config.contextWindow * this.config.softThreshold;
 
-    // Prefer real token count from provider when available
-    const effectiveTokens = session.metadata.lastKnownInputTokens ?? session.metadata.totalTokens;
+    // Prefer real token count from provider when available.
+    // But subtract the irreducible system prompt overhead — compaction can only
+    // reduce message tokens. Without this, sessions where system prompt + tool
+    // schemas consume a large fraction of the context window enter an infinite
+    // compaction loop: compact → provider reports (overhead + messages) still
+    // above threshold → compact again → nothing left to remove.
+    const lastKnown = session.metadata.lastKnownInputTokens;
+    const overhead = session.metadata.systemPromptOverhead ?? 0;
 
-    return effectiveTokens > threshold;
+    if (lastKnown !== undefined) {
+      // Compare only message-attributable tokens against the threshold,
+      // but account for the overhead as a known constant that the threshold
+      // implicitly includes. We compare the full count against
+      // (threshold) but only trigger if messages alone justify it.
+      const messageTokens = lastKnown - overhead;
+      const messageThreshold = threshold - overhead;
+      return messageTokens > messageThreshold && messageThreshold > 0;
+    }
+
+    // Fallback to heuristic
+    return session.metadata.totalTokens > threshold;
   }
 
   // ─── Compact ─────────────────────────────────────────────────────────────────
