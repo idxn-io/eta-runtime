@@ -57,6 +57,7 @@ import type { CronJobDefinition, SchedulerConfig } from '../scheduler/index.js';
 import { ModuleLoader, createModuleTools } from '../modules/index.js';
 import { EmbeddingProvider, VectorStore, MemoryIndexer, createMemoryTools } from '../memory/index.js';
 import { SubAgentManager, createSubAgentTools } from '../subagents/index.js';
+import type { EtaConfig } from './config-types.js';
 
 // ─── Boot Result ──────────────────────────────────────────────────────────────
 
@@ -73,15 +74,26 @@ export interface BootResult {
 // ─── boot() ───────────────────────────────────────────────────────────────────
 
 /**
- * Boot the agent from a config file path.
+ * Boot the agent from a config object or a config file path.
  *
- * @param configPath  Absolute or relative path to eta.json
+ * Two entry points:
+ *   boot(config: EtaConfig) — JS/TS entry point (eta.js calls this directly)
+ *   boot(configPath: string) — legacy JSON entry point (main.ts loads a file)
+ *
+ * The JS entry point is preferred: it's type-safe, supports env vars,
+ * and eliminates the JSON parsing/validation layer entirely.
  */
-export async function boot(configPath: string): Promise<BootResult> {
-  const absConfigPath = path.resolve(configPath);
+export async function boot(configOrPath: string | EtaConfig): Promise<BootResult> {
+  let config: AgentConfig;
 
-  // ── 1. Load and validate config ──────────────────────────────────────────
-  const config = loadConfig(absConfigPath);
+  if (typeof configOrPath === 'string') {
+    // Legacy: load from JSON file
+    const absConfigPath = path.resolve(configOrPath);
+    config = loadConfig(absConfigPath);
+  } else {
+    // New: convert EtaConfig to AgentConfig
+    config = etaConfigToAgentConfig(configOrPath);
+  }
 
   console.log(`[boot] starting agent '${config.id}' (${config.name ?? config.id})`);
   console.log(`[boot] model=${config.model} contextWindow=${config.contextWindow}`);
@@ -404,11 +416,9 @@ const DEFAULT_HEARTBEAT_PROMPT =
 
 /**
  * Auto-create the heartbeat job if it doesn't exist in the store.
- * The heartbeat fires every `heartbeatIntervalMs` ms (default 30 min) and
- * injects the heartbeat prompt into the main session.
- *
- * The heartbeat is a systemEvent job — it doesn't create isolated sessions,
- * it injects into the agent's main conversation session.
+ * The heartbeat fires every `heartbeatIntervalMs` ms (default 60 min) and
+ * runs in an isolated session to avoid polluting the main conversation
+ * (which would bust prompt cache and inflate token costs).
  */
 function ensureHeartbeatJob(
   store: JobStore,
@@ -418,16 +428,16 @@ function ensureHeartbeatJob(
   const existing = store.get('heartbeat');
   if (existing !== undefined) return;
 
-  const everyMs = schedulerConfig.heartbeatIntervalMs ?? 1_800_000; // 30 min default
-  const text = schedulerConfig.heartbeatPrompt ?? DEFAULT_HEARTBEAT_PROMPT;
+  const everyMs = schedulerConfig.heartbeatIntervalMs ?? 3_600_000; // 60 min default
+  const prompt = schedulerConfig.heartbeatPrompt ?? DEFAULT_HEARTBEAT_PROMPT;
 
   const heartbeat: CronJobDefinition = {
     id: 'heartbeat',
     name: 'Heartbeat',
     schedule: { kind: 'every', everyMs },
-    payload: { kind: 'systemEvent', text },
+    payload: { kind: 'agentTurn', message: prompt },
     delivery: { mode: 'none' },
-    sessionTarget: 'main',
+    sessionTarget: 'isolated',
     enabled: true,
     createdAt: Date.now(),
     mainSessionKey: schedulerConfig.mainSessionKey,
@@ -446,6 +456,46 @@ function ensureHeartbeatJob(
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
+
+// ─── EtaConfig → AgentConfig conversion ───────────────────────────────────────
+
+/**
+ * Convert the user-facing EtaConfig (from eta.js) to the internal AgentConfig
+ * that the rest of boot() expects.
+ *
+ * This bridges the clean external API with the existing internal types,
+ * applying defaults and resolving paths.
+ */
+function etaConfigToAgentConfig(eta: EtaConfig): AgentConfig {
+  const homeDir = process.env.HOME ?? '/home/you';
+  const defaultEtaDir = path.resolve(homeDir, '.eta');
+
+  return {
+    id: eta.id ?? eta.name.toLowerCase().replace(/[^a-z0-9-]/g, '-'),
+    name: eta.name,
+    model: eta.model,
+    fallbacks: eta.fallbacks,
+    contextWindow: eta.contextWindow ?? 131072,
+    compactionThreshold: eta.compactionThreshold ?? 0.8,
+    maxToolIterations: eta.maxToolIterations ?? 25,
+    workspaceDir: eta.workspaceDir ?? path.resolve(homeDir, '.openclaw/workspace'),
+    sessionsDir: eta.sessionsDir ?? path.resolve(defaultEtaDir, 'sessions'),
+    persona: eta.persona ? {
+      basePrompt: eta.persona.basePrompt ?? 'SOUL.md',
+      contextFiles: eta.persona.contextFiles,
+      memoryFiles: eta.persona.memoryFiles,
+      longTermMemory: eta.persona.longTermMemory,
+    } : undefined,
+    providers: eta.providers.map((p) => ({
+      ...p,
+    })),
+    aliases: eta.aliases,
+    channels: eta.channels?.map((ch) => ({
+      ...ch,
+    })),
+    scheduler: eta.scheduler,
+  } as AgentConfig;
+}
 
 // ─── Recovery ─────────────────────────────────────────────────────────────────
 
@@ -627,7 +677,8 @@ function createChannelPlugin(channelConfig: ChannelConfig): ChannelPlugin | null
     case 'browser': {
       const token = (channelConfig['token'] as string | undefined) ?? 'openclaw';
       const port = (channelConfig['port'] as number | undefined) ?? 3737;
-      return new BrowserChannelPlugin({ token, port });
+      const users = (channelConfig['users'] as any[] | undefined);
+      return new BrowserChannelPlugin({ token, port, users });
     }
 
     default: {

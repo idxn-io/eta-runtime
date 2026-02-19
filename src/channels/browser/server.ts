@@ -36,6 +36,8 @@ export interface ClientMessage {
   type: 'message';
   content: string;
   token?: string;
+  username?: string;
+  password?: string;
 }
 
 // Server → Client (discriminated union)

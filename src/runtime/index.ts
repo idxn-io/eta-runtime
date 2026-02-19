@@ -4,14 +4,25 @@
  * Public API barrel export for Eta's runtime module.
  */
 
-// ─── Types ────────────────────────────────────────────────────────────────────
+// ─── Internal Types (used by boot internals) ─────────────────────────────────
 export type {
   AgentConfig,
-  PersonaConfig,
-  ChannelConfig,
-  ProviderConfig,
-  SchedulerConfig,
+  PersonaConfig as AgentPersonaConfig,
+  ChannelConfig as AgentChannelConfig,
+  ProviderConfig as AgentProviderConfig,
+  SchedulerConfig as AgentSchedulerConfig,
 } from './types.js';
+
+// ─── External Config Types (user-facing, for eta.js) ─────────────────────────
+export type {
+  EtaConfig,
+  ProviderConfig,
+  ChannelConfig,
+  PersonaConfig,
+  SchedulerConfig,
+  BrowserChannelConfig,
+  TelegramChannelConfig,
+} from './config-types.js';
 
 // ─── Context Builder ──────────────────────────────────────────────────────────
 export { ContextBuilder } from './context-builder.js';

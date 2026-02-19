@@ -168,6 +168,35 @@ function toAnthropicMessages(
     }
   }
 
+  // ── Conversation-level cache breakpoints ────────────────────────────────
+  // Place cache_control on the last user-role message in the conversation.
+  // This tells Anthropic to cache everything from system prompt through
+  // this message. Next turn only pays for new messages after the breakpoint.
+  // Minimum cacheable prefix is 1024 tokens — small conversations won't benefit,
+  // but the breakpoint is harmless if below threshold.
+  if (converted.length >= 2) {
+    // Find the last user-role message and add cache breakpoint
+    for (let i = converted.length - 1; i >= 0; i--) {
+      const m = converted[i]!;
+      if (m.role === 'user') {
+        // Content can be string or array of blocks
+        if (typeof m.content === 'string') {
+          // Convert to block format so we can add cache_control
+          (converted[i] as any).content = [{
+            type: 'text',
+            text: m.content,
+            cache_control: { type: 'ephemeral' },
+          }];
+        } else if (Array.isArray(m.content) && m.content.length > 0) {
+          // Add cache_control to the last block in this message
+          const lastBlock = m.content[m.content.length - 1] as any;
+          lastBlock.cache_control = { type: 'ephemeral' };
+        }
+        break;
+      }
+    }
+  }
+
   return { messages: converted, system };
 }
 
@@ -247,14 +276,22 @@ export class AnthropicProvider implements LLMProvider {
         ? buildTieredSystemParam(request.systemPromptTiers)
         : system;
 
-    const tools: Anthropic.Messages.Tool[] | undefined = request.tools?.map((td) => ({
-      name: td.name,
-      description: td.description,
-      input_schema: {
-        type: 'object' as const,
-        ...(td.parameters as Record<string, unknown>),
-      },
-    }));
+    const tools: Anthropic.Messages.Tool[] | undefined = request.tools?.map((td, i, arr) => {
+      const tool: any = {
+        name: td.name,
+        description: td.description,
+        input_schema: {
+          type: 'object' as const,
+          ...(td.parameters as Record<string, unknown>),
+        },
+      };
+      // Add cache breakpoint on the last tool definition
+      // Tool schemas are static — cache them alongside system prompt
+      if (i === arr.length - 1) {
+        tool.cache_control = { type: 'ephemeral' };
+      }
+      return tool;
+    });
 
     let lastError: Error | undefined;
     for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
@@ -322,14 +359,20 @@ export class AnthropicProvider implements LLMProvider {
         ? buildTieredSystemParam(request.systemPromptTiers)
         : system;
 
-    const tools: Anthropic.Messages.Tool[] | undefined = request.tools?.map((td) => ({
-      name: td.name,
-      description: td.description,
-      input_schema: {
-        type: 'object' as const,
-        ...(td.parameters as Record<string, unknown>),
-      },
-    }));
+    const tools: Anthropic.Messages.Tool[] | undefined = request.tools?.map((td, i, arr) => {
+      const tool: any = {
+        name: td.name,
+        description: td.description,
+        input_schema: {
+          type: 'object' as const,
+          ...(td.parameters as Record<string, unknown>),
+        },
+      };
+      if (i === arr.length - 1) {
+        tool.cache_control = { type: 'ephemeral' };
+      }
+      return tool;
+    });
 
     const stream = await this.client.messages.create({
       model: request.model,

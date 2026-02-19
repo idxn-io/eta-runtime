@@ -40,9 +40,18 @@ import type { BrowserServerConfig, ClientMessage } from './server.js';
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 
+export interface BrowserUser {
+  username: string;
+  password: string;
+  /** Contact ID for session/event filtering (e.g. Telegram user ID for cross-channel identity) */
+  contactId?: string;
+}
+
 export interface BrowserChannelConfig {
-  /** Auth token clients must present. Required — no default. */
-  token: string;
+  /** Auth token clients must present (legacy single-token mode) */
+  token?: string;
+  /** Authorized browser users (preferred over token) */
+  users?: BrowserUser[];
   /** Port the HTTP + WS server binds to. Default: 3737 */
   port?: number;
   /** Override static file directory (useful in tests) */
@@ -57,8 +66,8 @@ export class BrowserChannelPlugin implements ChannelPlugin {
   private readonly config: BrowserChannelConfig;
   private readonly server: BrowserServer;
 
-  /** Per-connection auth state: ws → authenticated */
-  private readonly authState = new Map<WebSocket, boolean>();
+  /** Per-connection auth state: ws → authenticated user (or null) */
+  private readonly authState = new Map<WebSocket, BrowserUser | true>();
 
   /** Per-session message history (circular buffer, ~50 messages) */
   private readonly sessionHistory = new Map<string, SessionMessage[]>();
@@ -87,8 +96,9 @@ export class BrowserChannelPlugin implements ChannelPlugin {
       void this.handleSend(event);
     });
 
-    // Wire up streaming chunk delivery
+    // Wire up streaming chunk delivery (browser sessions only)
     const unsubChunk = bus.subscribe(InferenceChunkEvent, (event) => {
+      if (!event.sessionKey?.startsWith('main:browser:')) return;
       this.server.broadcast({ type: 'chunk', delta: event.delta });
     });
 
@@ -191,7 +201,7 @@ export class BrowserChannelPlugin implements ChannelPlugin {
    * Silently ignores events targeted at other channels.
    */
   async handleSend(event: MessageSendEvent): Promise<void> {
-    if (event.channel !== 'browser' && event.channel !== '') {
+    if (event.channel !== 'browser') {
       return;
     }
     this.server.broadcast({ type: 'message', content: event.content, final: true });
@@ -212,20 +222,19 @@ export class BrowserChannelPlugin implements ChannelPlugin {
   // ─── Inbound (WS → bus) ────────────────────────────────────────────────────
 
   private handleClientMessage(ws: WebSocket, msg: ClientMessage): void {
-    const authed = this.authState.get(ws) ?? false;
+    const authed = this.authState.get(ws);
 
     if (!authed) {
-      // First message must include the auth token
-      const token = msg.token ?? '';
-      if (!this.validateToken(token)) {
+      // First message must include credentials
+      const authResult = this.authenticate(msg);
+      if (!authResult) {
         this.server.send(ws, { type: 'auth', status: 'denied' });
         ws.close();
         return;
       }
 
       // Authenticated — register and ack
-      this.authState.set(ws, true);
-      // Add to the broadcast set only after auth succeeds
+      this.authState.set(ws, authResult);
       this.server.clients.add(ws);
       this.server.send(ws, { type: 'auth', status: 'ok' });
       
@@ -236,12 +245,20 @@ export class BrowserChannelPlugin implements ChannelPlugin {
       if (msg.content.trim() === '') return;
     }
 
+    // Resolve user identity for this connection
+    const user = this.authState.get(ws);
+    const userId = (user && typeof user === 'object' && user.contactId)
+      ? user.contactId
+      : (user && typeof user === 'object' && user.username)
+        ? user.username
+        : 'browser-user';
+
     // Auth is confirmed — emit inbound event on the bus
     if (this.bus === null) return;
 
     const event = new MessageReceivedEvent(
       'browser',
-      'browser-user',
+      userId,
       msg.content,
       undefined,
       undefined,
@@ -249,6 +266,34 @@ export class BrowserChannelPlugin implements ChannelPlugin {
     );
 
     void this.bus.emit(event);
+  }
+
+  /**
+   * Authenticate a client message. Supports both legacy token mode
+   * and user/password mode.
+   * Returns the matched BrowserUser, `true` for legacy token auth, or null on failure.
+   */
+  private authenticate(msg: ClientMessage): BrowserUser | true | null {
+    // Try user/password auth first
+    if (this.config.users && this.config.users.length > 0) {
+      const username = (msg as any).username ?? '';
+      const password = (msg as any).password ?? '';
+      if (username && password) {
+        const match = this.config.users.find(
+          (u) => u.username === username && u.password === password,
+        );
+        return match ?? null;
+      }
+      // Fall through to token auth if no username/password provided
+    }
+
+    // Legacy token auth
+    const token = msg.token ?? '';
+    if (this.config.token && this.validateToken(token)) {
+      return true;
+    }
+
+    return null;
   }
 
   private validateToken(token: string): boolean {

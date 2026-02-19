@@ -1,0 +1,127 @@
+/**
+ * src/runtime/config-types.ts
+ *
+ * Typed configuration for the Eta runtime boot() function.
+ *
+ * This replaces the loosely-typed JSON config with a proper TypeScript
+ * interface. The entry point (eta.js) imports boot() and passes a
+ * strongly-typed config object — no more JSON parsing or field plucking.
+ *
+ * Plugin configs are opaque to the runtime: each channel/module defines
+ * its own config shape. The runtime just passes them through.
+ */
+
+// ─── Provider Config ──────────────────────────────────────────────────────────
+
+export interface AnthropicProviderConfig {
+  id: string;
+  type: 'anthropic';
+  apiKey: string;
+  defaultModel?: string;
+}
+
+export interface OpenAICompatProviderConfig {
+  id: string;
+  type: 'openai-compat';
+  apiKey: string;
+  baseUrl: string;
+  defaultModel?: string;
+}
+
+export type ProviderConfig = AnthropicProviderConfig | OpenAICompatProviderConfig;
+
+// ─── Channel Config ───────────────────────────────────────────────────────────
+
+/**
+ * Channel configs are plugin-defined. The runtime only cares about
+ * `type` and `enabled`. Everything else is passed to the plugin's
+ * constructor/factory.
+ */
+export interface BaseChannelConfig {
+  type: string;
+  enabled?: boolean;
+}
+
+export interface TelegramChannelConfig extends BaseChannelConfig {
+  type: 'telegram';
+  token: string;
+  allowlist?: number[];
+  streamDebounceMs?: number;
+}
+
+export interface BrowserChannelConfig extends BaseChannelConfig {
+  type: 'browser';
+  token?: string;
+  port?: number;
+  users?: Array<{
+    username: string;
+    password: string;
+    contactId?: string;
+  }>;
+}
+
+export type ChannelConfig = TelegramChannelConfig | BrowserChannelConfig | BaseChannelConfig;
+
+// ─── Persona Config ───────────────────────────────────────────────────────────
+
+export interface PersonaConfig {
+  /** Base system prompt file (relative to workspace) */
+  basePrompt?: string;
+  /** Additional context files injected into system prompt */
+  contextFiles?: string[];
+  /** "auto" = today + yesterday daily logs, or explicit list */
+  memoryFiles?: 'auto' | string[];
+  /** Enable MEMORY.md long-term memory injection */
+  longTermMemory?: boolean;
+}
+
+// ─── Scheduler Config ─────────────────────────────────────────────────────────
+
+export interface SchedulerConfig {
+  schedulerDir?: string;
+  tickIntervalMs?: number;
+  defaultTimeoutSeconds?: number;
+  heartbeatIntervalMs?: number;
+  heartbeatPrompt?: string;
+  mainSessionKey?: string;
+}
+
+// ─── Root Config ──────────────────────────────────────────────────────────────
+
+export interface EtaConfig {
+  /** Agent identity */
+  name: string;
+  id?: string;
+
+  /** Primary model alias */
+  model: string;
+  /** Fallback model aliases (tried in order) */
+  fallbacks?: string[];
+
+  /** Model alias → actual model ID mappings */
+  aliases?: Record<string, string>;
+
+  /** Context window size for the primary model */
+  contextWindow?: number;
+  /** Compaction threshold (0-1, fraction of context window) */
+  compactionThreshold?: number;
+  /** Max tool iterations per inference loop */
+  maxToolIterations?: number;
+
+  /** Workspace directory (where SOUL.md, memory/, etc. live) */
+  workspaceDir?: string;
+  /** Session storage directory */
+  sessionsDir?: string;
+
+  /** Persona / system prompt configuration */
+  persona?: PersonaConfig;
+
+  /** LLM providers */
+  providers: ProviderConfig[];
+
+  /** Channel plugins */
+  channels?: ChannelConfig[];
+
+  /** Scheduler configuration */
+  scheduler?: SchedulerConfig;
+}

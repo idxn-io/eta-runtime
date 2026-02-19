@@ -285,10 +285,12 @@
 <div id="auth-pane">
   <div id="auth-box">
     <h2>Eta</h2>
-    <p>Enter your access token to connect.</p>
-    <input id="token-input" type="password" placeholder="Access token" autocomplete="off" />
+    <p>Sign in to connect.</p>
+    <input id="username-input" type="text" placeholder="Username" autocomplete="username" />
+    <input id="password-input" type="password" placeholder="Password" autocomplete="current-password" />
+    <input id="token-input" type="password" placeholder="Or enter access token" autocomplete="off" style="opacity:0.6; font-size:11px;" />
     <div id="auth-error"></div>
-    <button id="connect-btn">Connect</button>
+    <button id="connect-btn">Sign In</button>
   </div>
 </div>
 
@@ -322,7 +324,9 @@ const MAX_RECONNECT_DELAY_MS = 30_000;
 
 // ── State ──────────────────────────────────────────────────────
 let ws         = null;   // WebSocket instance
-let token      = '';     // auth token from URL param or auth pane
+let token      = '';     // auth token (legacy mode)
+let username   = '';     // username (user/pass mode)
+let password   = '';     // password (user/pass mode)
 let authed     = false;  // whether auth was accepted by server
 let reconnectDelay = RECONNECT_DELAY_MS;
 let reconnectTimer = null;
@@ -355,10 +359,12 @@ function clearChatLog() {
 }
 
 // ── DOM refs ───────────────────────────────────────────────────
-const authPane   = document.getElementById('auth-pane');
-const tokenInput = document.getElementById('token-input');
-const connectBtn = document.getElementById('connect-btn');
-const authError  = document.getElementById('auth-error');
+const authPane      = document.getElementById('auth-pane');
+const usernameInput = document.getElementById('username-input');
+const passwordInput = document.getElementById('password-input');
+const tokenInput    = document.getElementById('token-input');
+const connectBtn    = document.getElementById('connect-btn');
+const authError     = document.getElementById('auth-error');
 
 const statusDot  = document.getElementById('status-dot');
 const statusText = document.getElementById('status-text');
@@ -389,14 +395,33 @@ const sendBtn    = document.getElementById('send-btn');
 
 // ── Auth UI ────────────────────────────────────────────────────
 connectBtn.addEventListener('click', () => {
-  const val = tokenInput.value.trim();
-  if (!val) { authError.textContent = 'Token is required.'; return; }
-  token = val;
+  const user = usernameInput.value.trim();
+  const pass = passwordInput.value.trim();
+  const tok  = tokenInput.value.trim();
+
+  if (!user && !tok) {
+    authError.textContent = 'Username or access token required.';
+    return;
+  }
+  if (user && !pass) {
+    authError.textContent = 'Password required.';
+    return;
+  }
+
+  username = user;
+  password = pass;
+  token = tok;
   authError.textContent = '';
   connectBtn.disabled = true;
   connect();
 });
 
+usernameInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') passwordInput.focus();
+});
+passwordInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') connectBtn.click();
+});
 tokenInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') connectBtn.click();
 });
@@ -413,8 +438,14 @@ function connect() {
   ws = new WebSocket(WS_URL);
 
   ws.addEventListener('open', () => {
-    // Send auth immediately on connect (first message must include token)
-    ws.send(JSON.stringify({ type: 'message', content: '', token }));
+    // Send auth immediately on connect
+    let authMsg;
+    if (username && password) {
+      authMsg = { type: 'message', content: '', username, password };
+    } else {
+      authMsg = { type: 'message', content: '', token };
+    }
+    ws.send(JSON.stringify(authMsg));
   });
 
   ws.addEventListener('message', (evt) => {
