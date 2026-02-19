@@ -64,16 +64,19 @@ export interface MeshHubChannelConfig extends BaseChannelConfig {
   type: 'mesh-hub';
   port: number;
   bindAddress: string;
-  secret: string;
+  keyPath: string;
   peerId?: string;
-  peers?: Record<string, { allowedCapabilities?: string[] }>;
+  trustedPeers?: Record<string, { publicKey: string; capabilities?: string[]; description?: string }>;
+  trustedPeersPath?: string;
+  allowRegistration?: boolean;
 }
 
 export interface MeshSpokeChannelConfig extends BaseChannelConfig {
   type: 'mesh-spoke';
   hubUrl: string;
   peerId: string;
-  secret: string;
+  keyPath: string;
+  hubPublicKey?: string;
   capabilities: string[];
   reconnectIntervalMs?: number;
 }

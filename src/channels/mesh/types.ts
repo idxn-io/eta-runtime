@@ -16,10 +16,14 @@
 // ─── Mesh Message Types ────────────────────────────────────────────────────────
 
 export type MeshMessageType =
-  // Lifecycle
-  | 'auth'
+  // Lifecycle / Auth
+  | 'auth.challenge'
+  | 'auth.response'
   | 'auth.ok'
   | 'auth.fail'
+  | 'peer.register'
+  | 'peer.registered'
+  | 'peer.denied'
   | 'ping'
   | 'pong'
   | 'status'
@@ -144,18 +148,79 @@ export interface FileReadyPayload {
 
 // ─── Auth Payloads ─────────────────────────────────────────────────────────────
 
-export interface AuthPayload {
+/**
+ * Step 1: Hub sends a challenge to the connecting spoke.
+ */
+export interface AuthChallengePayload {
+  challenge: string;
+}
+
+/**
+ * Step 2: Spoke responds with its identity and signed challenge.
+ */
+export interface AuthResponsePayload {
   peerId: string;
-  secret: string;
+  /** Base64 Ed25519 public key (32 bytes raw) */
+  publicKey: string;
+  /** Base64 signature of the challenge string */
+  signature: string;
   capabilities: string[];
 }
 
+/**
+ * Step 3: Hub confirms or denies.
+ */
 export interface AuthOkPayload {
   assignedPeerId: string;
 }
 
 export interface AuthFailPayload {
   reason: string;
+}
+
+/**
+ * Peer registration request (spoke → hub, for unknown peers).
+ * Hub operator must approve before the peer can authenticate.
+ */
+export interface PeerRegisterPayload {
+  peerId: string;
+  publicKey: string;
+  capabilities: string[];
+  /** Human-readable description (e.g. "RunPod A40 worker") */
+  description?: string;
+}
+
+// Legacy compat — remove after migration
+export interface AuthPayload {
+  peerId: string;
+  secret: string;
+  capabilities: string[];
+}
+
+// ─── Config Types ──────────────────────────────────────────────────────────────
+
+// ─── Trusted Peer Entry ────────────────────────────────────────────────────────
+
+export interface TrustedPeer {
+  /** Base64-encoded Ed25519 public key */
+  publicKey: string;
+  /** Allowed capabilities for this peer */
+  capabilities?: string[];
+  /** Human-readable label */
+  description?: string;
+  /** When the peer was approved (ISO timestamp) */
+  approvedAt?: string;
+}
+
+// ─── Pending Registration ──────────────────────────────────────────────────────
+
+export interface PendingRegistration {
+  peerId: string;
+  publicKey: string;
+  capabilities: string[];
+  description?: string;
+  requestedAt: number;
+  remoteAddress: string;
 }
 
 // ─── Config Types ──────────────────────────────────────────────────────────────
@@ -167,12 +232,20 @@ export interface MeshHubConfig {
   port: number;
   /** Bind address — should be WireGuard interface IP */
   bindAddress: string;
-  /** Shared secret for authentication */
-  secret: string;
+  /** Path to hub's Ed25519 private key (generates if missing) */
+  keyPath: string;
   /** Local peer ID */
   peerId: string;
-  /** Known peers and their allowed capabilities */
-  peers?: Record<string, { allowedCapabilities?: string[] }>;
+  /**
+   * Trusted peers — keyed by peer ID.
+   * Only peers in this map can authenticate.
+   * Populated by operator approval or mesh_approve_peer tool.
+   */
+  trustedPeers: Record<string, TrustedPeer>;
+  /** Path to persist trusted peers (JSON file, auto-saved on changes) */
+  trustedPeersPath?: string;
+  /** Allow unknown peers to request registration (default true) */
+  allowRegistration?: boolean;
 }
 
 export interface MeshSpokeConfig {
@@ -182,8 +255,10 @@ export interface MeshSpokeConfig {
   hubUrl: string;
   /** This instance's peer ID */
   peerId: string;
-  /** Shared secret */
-  secret: string;
+  /** Path to spoke's Ed25519 private key (generates if missing) */
+  keyPath: string;
+  /** Hub's public key (base64) — spoke verifies hub identity */
+  hubPublicKey?: string;
   /** Capabilities this instance offers */
   capabilities: string[];
   /** Reconnect interval in ms (default 5000) */

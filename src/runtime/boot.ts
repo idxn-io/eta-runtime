@@ -788,27 +788,30 @@ function createChannelPlugin(channelConfig: ChannelConfig): ChannelPlugin | null
     case 'mesh-hub': {
       const meshPort = (channelConfig['port'] as number | undefined) ?? 9800;
       const bindAddress = (channelConfig['bindAddress'] as string | undefined) ?? '0.0.0.0';
-      const secret = channelConfig['secret'] as string | undefined;
+      const keyPath = channelConfig['keyPath'] as string | undefined;
       const peerId = (channelConfig['peerId'] as string | undefined) ?? 'hub';
-      const peers = channelConfig['peers'] as Record<string, { allowedCapabilities?: string[] }> | undefined;
-      if (!secret) {
-        console.warn('[boot] mesh-hub channel missing secret — skipping');
+      const trustedPeers = (channelConfig['trustedPeers'] as Record<string, any> | undefined) ?? {};
+      const trustedPeersPath = channelConfig['trustedPeersPath'] as string | undefined;
+      const allowRegistration = channelConfig['allowRegistration'] as boolean | undefined;
+      if (!keyPath) {
+        console.warn('[boot] mesh-hub channel missing keyPath — skipping');
         return null;
       }
-      return new MeshHubPlugin({ type: 'mesh-hub', port: meshPort, bindAddress, secret, peerId, peers });
+      return new MeshHubPlugin({ type: 'mesh-hub', port: meshPort, bindAddress, keyPath, peerId, trustedPeers, trustedPeersPath, allowRegistration });
     }
 
     case 'mesh-spoke': {
       const hubUrl = channelConfig['hubUrl'] as string | undefined;
       const peerId = channelConfig['peerId'] as string | undefined;
-      const secret = channelConfig['secret'] as string | undefined;
+      const keyPath = channelConfig['keyPath'] as string | undefined;
+      const hubPublicKey = channelConfig['hubPublicKey'] as string | undefined;
       const capabilities = (channelConfig['capabilities'] as string[] | undefined) ?? [];
       const reconnectIntervalMs = channelConfig['reconnectIntervalMs'] as number | undefined;
-      if (!hubUrl || !peerId || !secret) {
-        console.warn('[boot] mesh-spoke channel missing hubUrl/peerId/secret — skipping');
+      if (!hubUrl || !peerId || !keyPath) {
+        console.warn('[boot] mesh-spoke channel missing hubUrl/peerId/keyPath — skipping');
         return null;
       }
-      return new MeshSpokePlugin({ type: 'mesh-spoke', hubUrl, peerId, secret, capabilities, reconnectIntervalMs });
+      return new MeshSpokePlugin({ type: 'mesh-spoke', hubUrl, peerId, keyPath, hubPublicKey, capabilities, reconnectIntervalMs });
     }
 
     default: {

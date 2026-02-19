@@ -3,17 +3,22 @@
  *
  * MeshHubPlugin — WebSocket server for Eta Mesh.
  *
- * Runs on the always-on local instance. Accepts connections from spoke
- * instances (e.g., RunPod GPU workers), authenticates them via shared
- * secret, and routes typed messages between peers and the local event bus.
+ * Auth flow (Ed25519 challenge-response):
+ *   1. Spoke connects via WebSocket
+ *   2. Hub sends auth.challenge with random nonce
+ *   3. Spoke signs nonce with its private key, sends auth.response
+ *   4. Hub verifies signature against trusted peers list
+ *   5. If unknown peer and registration enabled, queues for approval
  *
- * This is a ChannelPlugin but unlike Telegram/Browser, it does NOT create
- * normal chat sessions. Mesh messages are routed to MeshMessageEvent on
- * the event bus, which modules and tools can subscribe to. The plugin
- * also exposes MeshActions for proactive outbound messaging.
+ * Threat model:
+ * - Spoke keys are ephemeral (cloud containers are untrusted after shutdown)
+ * - Hub key is root of trust (never leaves INFINITY-COMPLEX)
+ * - Compromised spoke key only grants that spoke's capability scope
+ * - Revocation = remove from trusted peers
  */
 
 import { randomUUID } from 'node:crypto';
+import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { EventBus } from '../../core/event-bus.js';
 import type { MessageSendEvent } from '../../core/event-types.js';
@@ -23,9 +28,18 @@ import type {
   MeshMessage,
   MeshActions,
   PeerInfo,
-  AuthPayload,
+  TrustedPeer,
+  PendingRegistration,
+  AuthResponsePayload,
+  PeerRegisterPayload,
 } from './types.js';
 import { MeshMessageEvent } from './events.js';
+import {
+  loadOrGenerateKeyPair,
+  generateChallenge,
+  verifyChallenge,
+  type MeshKeyPair,
+} from './crypto.js';
 
 // ─── Connected Peer ────────────────────────────────────────────────────────────
 
@@ -37,6 +51,8 @@ interface ConnectedPeer {
   lastSeen: number;
   latencyMs?: number;
   authenticated: boolean;
+  /** Pending challenge for unauthenticated connections */
+  pendingChallenge?: string;
   pingTimer?: ReturnType<typeof setInterval>;
 }
 
@@ -48,21 +64,52 @@ export class MeshHubPlugin implements ChannelPlugin, MeshActions {
   private config: MeshHubConfig;
   private bus: EventBus | null = null;
   private wss: WebSocketServer | null = null;
+  private keyPair: MeshKeyPair | null = null;
   private connectedPeers = new Map<string, ConnectedPeer>();
   private pendingReplies = new Map<string, {
     resolve: (msg: MeshMessage) => void;
     reject: (err: Error) => void;
     timer: ReturnType<typeof setTimeout>;
   }>();
+  private trustedPeers: Map<string, TrustedPeer>;
+  private _pendingRegistrations = new Map<string, PendingRegistration>();
 
   constructor(config: MeshHubConfig) {
     this.config = config;
+    this.trustedPeers = new Map(Object.entries(config.trustedPeers ?? {}));
+
+    // Load persisted trusted peers if path configured
+    if (config.trustedPeersPath && existsSync(config.trustedPeersPath)) {
+      try {
+        const saved = JSON.parse(readFileSync(config.trustedPeersPath, 'utf-8'));
+        for (const [id, peer] of Object.entries(saved)) {
+          if (!this.trustedPeers.has(id)) {
+            this.trustedPeers.set(id, peer as TrustedPeer);
+          }
+        }
+      } catch (err) {
+        console.warn('[mesh-hub] failed to load trusted peers file:', (err as Error).message);
+      }
+    }
+  }
+
+  /** Pending peer registrations awaiting operator approval */
+  get pendingRegistrations(): PendingRegistration[] {
+    return Array.from(this._pendingRegistrations.values());
   }
 
   // ── ChannelPlugin lifecycle ──────────────────────────────────────────────
 
   async start(bus: EventBus): Promise<void> {
     this.bus = bus;
+
+    // Load or generate hub keypair
+    const { keyPair, generated } = loadOrGenerateKeyPair(this.config.keyPath);
+    this.keyPair = keyPair;
+    if (generated) {
+      console.log(`[mesh-hub] generated new Ed25519 keypair at ${this.config.keyPath}`);
+    }
+    console.log(`[mesh-hub] hub public key: ${keyPair.publicKeyBase64}`);
 
     this.wss = new WebSocketServer({
       port: this.config.port,
@@ -73,8 +120,9 @@ export class MeshHubPlugin implements ChannelPlugin, MeshActions {
       const remoteAddr = req.socket.remoteAddress ?? 'unknown';
       console.log(`[mesh-hub] incoming connection from ${remoteAddr}`);
 
-      // Unauthenticated peer — must send auth within 5s
       const tempId = `pending-${randomUUID().slice(0, 8)}`;
+      const challenge = generateChallenge();
+
       const peer: ConnectedPeer = {
         id: tempId,
         ws,
@@ -82,9 +130,17 @@ export class MeshHubPlugin implements ChannelPlugin, MeshActions {
         connectedAt: Date.now(),
         lastSeen: Date.now(),
         authenticated: false,
+        pendingChallenge: challenge,
       };
 
-      // Auth timeout
+      // Send challenge immediately
+      this.sendTo(ws, {
+        type: 'auth.challenge',
+        to: tempId,
+        payload: { challenge },
+      });
+
+      // Auth timeout — 10s to respond to challenge
       const authTimeout = setTimeout(() => {
         if (!peer.authenticated) {
           console.warn(`[mesh-hub] auth timeout for ${remoteAddr} — disconnecting`);
@@ -95,7 +151,7 @@ export class MeshHubPlugin implements ChannelPlugin, MeshActions {
           });
           ws.close(4001, 'auth timeout');
         }
-      }, 5000);
+      }, 10_000);
 
       ws.on('message', (data) => {
         try {
@@ -103,17 +159,19 @@ export class MeshHubPlugin implements ChannelPlugin, MeshActions {
           peer.lastSeen = Date.now();
 
           if (!peer.authenticated) {
-            // First message must be auth
-            if (msg.type === 'auth') {
+            if (msg.type === 'auth.response') {
               clearTimeout(authTimeout);
-              this.handleAuth(peer, msg);
+              this.handleAuthResponse(peer, msg, remoteAddr);
+            } else if (msg.type === 'peer.register') {
+              clearTimeout(authTimeout);
+              this.handleRegistration(peer, msg, remoteAddr);
             } else {
               this.sendTo(ws, {
                 type: 'auth.fail',
                 to: tempId,
-                payload: { reason: 'must authenticate first' },
+                payload: { reason: 'expected auth.response or peer.register' },
               });
-              ws.close(4002, 'unauthenticated');
+              ws.close(4002, 'bad auth sequence');
             }
             return;
           }
@@ -124,7 +182,7 @@ export class MeshHubPlugin implements ChannelPlugin, MeshActions {
         }
       });
 
-      ws.on('close', (code, reason) => {
+      ws.on('close', (code) => {
         clearTimeout(authTimeout);
         if (peer.pingTimer) clearInterval(peer.pingTimer);
         if (peer.authenticated) {
@@ -151,15 +209,13 @@ export class MeshHubPlugin implements ChannelPlugin, MeshActions {
   }
 
   async stop(): Promise<void> {
-    // Clear all ping timers
     for (const peer of this.connectedPeers.values()) {
       if (peer.pingTimer) clearInterval(peer.pingTimer);
       peer.ws.close(1001, 'hub shutting down');
     }
     this.connectedPeers.clear();
 
-    // Clear pending replies
-    for (const [id, pending] of this.pendingReplies) {
+    for (const [, pending] of this.pendingReplies) {
       pending.reject(new Error('hub shutting down'));
       clearTimeout(pending.timer);
     }
@@ -176,8 +232,6 @@ export class MeshHubPlugin implements ChannelPlugin, MeshActions {
   }
 
   handleSend(_event: MessageSendEvent): Promise<void> {
-    // Mesh doesn't use the normal message send flow.
-    // Messages go through MeshActions instead.
     return Promise.resolve();
   }
 
@@ -191,63 +245,67 @@ export class MeshHubPlugin implements ChannelPlugin, MeshActions {
     };
   }
 
-  /**
-   * Mesh actions — NOT the same as ChannelActions.
-   * Mesh uses structured typed messages, not chat-style send.
-   * Access via `(plugin as MeshHubPlugin).meshActions` or cast.
-   */
   get meshActions(): MeshActions {
     return this;
   }
 
-  // ── Auth ─────────────────────────────────────────────────────────────────
+  // ── Auth (Ed25519 challenge-response) ────────────────────────────────────
 
-  private handleAuth(peer: ConnectedPeer, msg: MeshMessage): void {
-    const payload = msg.payload as unknown as AuthPayload;
+  private handleAuthResponse(peer: ConnectedPeer, msg: MeshMessage, remoteAddr: string): void {
+    const payload = msg.payload as unknown as AuthResponsePayload;
 
-    if (payload.secret !== this.config.secret) {
-      console.warn(`[mesh-hub] auth failed for '${payload.peerId}' — bad secret`);
-      this.sendTo(peer.ws, {
-        type: 'auth.fail',
-        to: payload.peerId,
-        payload: { reason: 'invalid secret' },
-      });
-      peer.ws.close(4003, 'auth failed');
+    if (!peer.pendingChallenge) {
+      this.sendTo(peer.ws, { type: 'auth.fail', to: peer.id, payload: { reason: 'no pending challenge' } });
+      peer.ws.close(4003, 'no challenge');
       return;
     }
 
-    // Check if peer ID is in allowed list (if configured)
-    if (this.config.peers && !(payload.peerId in this.config.peers)) {
-      console.warn(`[mesh-hub] auth failed for '${payload.peerId}' — unknown peer`);
-      this.sendTo(peer.ws, {
-        type: 'auth.fail',
-        to: payload.peerId,
-        payload: { reason: 'unknown peer ID' },
-      });
-      peer.ws.close(4004, 'unknown peer');
+    // Verify signature
+    const valid = verifyChallenge(peer.pendingChallenge, payload.signature, payload.publicKey);
+    if (!valid) {
+      console.warn(`[mesh-hub] auth failed for '${payload.peerId}' — invalid signature`);
+      this.sendTo(peer.ws, { type: 'auth.fail', to: peer.id, payload: { reason: 'invalid signature' } });
+      peer.ws.close(4003, 'bad signature');
       return;
     }
 
-    // Disconnect existing connection with same peer ID (reconnect)
+    // Check trusted peers list
+    const trusted = this.trustedPeers.get(payload.peerId);
+    if (!trusted) {
+      console.warn(`[mesh-hub] auth failed for '${payload.peerId}' — not in trusted peers`);
+      this.sendTo(peer.ws, { type: 'auth.fail', to: peer.id, payload: { reason: 'unknown peer — use peer.register to request access' } });
+      peer.ws.close(4004, 'untrusted peer');
+      return;
+    }
+
+    // Verify public key matches what we have on file
+    if (trusted.publicKey !== payload.publicKey) {
+      console.warn(`[mesh-hub] auth failed for '${payload.peerId}' — public key mismatch (possible key rotation or impersonation)`);
+      this.sendTo(peer.ws, { type: 'auth.fail', to: peer.id, payload: { reason: 'public key mismatch' } });
+      peer.ws.close(4005, 'key mismatch');
+      return;
+    }
+
+    // Auth success — disconnect any existing connection with same ID
     const existing = this.connectedPeers.get(payload.peerId);
     if (existing) {
       console.log(`[mesh-hub] peer '${payload.peerId}' reconnecting — closing old connection`);
       if (existing.pingTimer) clearInterval(existing.pingTimer);
-      existing.ws.close(4005, 'superseded');
+      existing.ws.close(4006, 'superseded');
       this.connectedPeers.delete(payload.peerId);
     }
 
     peer.id = payload.peerId;
-    peer.capabilities = payload.capabilities ?? [];
+    peer.capabilities = trusted.capabilities ?? payload.capabilities ?? [];
     peer.authenticated = true;
+    peer.pendingChallenge = undefined;
 
     this.connectedPeers.set(peer.id, peer);
 
-    // Start keepalive ping every 30s
+    // Start keepalive
     peer.pingTimer = setInterval(() => {
       if (peer.ws.readyState === WebSocket.OPEN) {
-        const pingTime = Date.now();
-        this.sendTo(peer.ws, { type: 'ping', to: peer.id, payload: { t: pingTime } });
+        this.sendTo(peer.ws, { type: 'ping', to: peer.id, payload: { t: Date.now() } });
       }
     }, 30_000);
 
@@ -258,44 +316,136 @@ export class MeshHubPlugin implements ChannelPlugin, MeshActions {
       replyTo: msg.id,
     });
 
-    console.log(`[mesh-hub] peer '${peer.id}' authenticated — capabilities: [${peer.capabilities.join(', ')}]`);
+    console.log(`[mesh-hub] peer '${peer.id}' authenticated (Ed25519) — capabilities: [${peer.capabilities.join(', ')}]`);
 
-    // Emit to event bus
     if (this.bus) {
       this.bus.emit(new MeshMessageEvent(
-        'hub',
-        peer.id,
-        'peer.connected',
+        'hub', peer.id, 'peer.connected',
         { peerId: peer.id, capabilities: peer.capabilities },
         'mesh-hub',
       ));
     }
   }
 
+  // ── Peer Registration ────────────────────────────────────────────────────
+
+  private handleRegistration(peer: ConnectedPeer, msg: MeshMessage, remoteAddr: string): void {
+    const payload = msg.payload as unknown as PeerRegisterPayload;
+
+    if (this.config.allowRegistration === false) {
+      this.sendTo(peer.ws, { type: 'peer.denied', to: peer.id, payload: { reason: 'registration disabled' } });
+      peer.ws.close(4007, 'registration disabled');
+      return;
+    }
+
+    // Already trusted?
+    if (this.trustedPeers.has(payload.peerId)) {
+      this.sendTo(peer.ws, { type: 'peer.denied', to: peer.id, payload: { reason: 'peer ID already registered — use auth.response' } });
+      peer.ws.close(4008, 'already registered');
+      return;
+    }
+
+    // Queue for approval
+    this._pendingRegistrations.set(payload.peerId, {
+      peerId: payload.peerId,
+      publicKey: payload.publicKey,
+      capabilities: payload.capabilities,
+      description: payload.description,
+      requestedAt: Date.now(),
+      remoteAddress: remoteAddr,
+    });
+
+    this.sendTo(peer.ws, {
+      type: 'peer.registered',
+      to: peer.id,
+      payload: { message: 'registration queued — awaiting operator approval' },
+      replyTo: msg.id,
+    });
+
+    console.log(`[mesh-hub] peer '${payload.peerId}' requested registration from ${remoteAddr} — awaiting approval`);
+
+    // Notify on event bus so the agent can surface it
+    if (this.bus) {
+      this.bus.emit(new MeshMessageEvent(
+        peer.id, this.config.peerId, 'peer.register',
+        { ...payload, remoteAddress: remoteAddr },
+        'mesh-hub',
+      ));
+    }
+
+    peer.ws.close(4009, 'registration queued');
+  }
+
+  // ── Peer Trust Management (called by tools) ─────────────────────────────
+
+  approvePeer(peerId: string, capabilityOverrides?: string[]): boolean {
+    const pending = this._pendingRegistrations.get(peerId);
+    if (!pending) return false;
+
+    const trusted: TrustedPeer = {
+      publicKey: pending.publicKey,
+      capabilities: capabilityOverrides ?? pending.capabilities,
+      description: pending.description,
+      approvedAt: new Date().toISOString(),
+    };
+
+    this.trustedPeers.set(peerId, trusted);
+    this._pendingRegistrations.delete(peerId);
+    this.persistTrustedPeers();
+
+    console.log(`[mesh-hub] approved peer '${peerId}'`);
+    return true;
+  }
+
+  denyPeer(peerId: string): boolean {
+    const deleted = this._pendingRegistrations.delete(peerId);
+    if (deleted) console.log(`[mesh-hub] denied peer '${peerId}'`);
+    return deleted;
+  }
+
+  revokePeer(peerId: string): boolean {
+    const deleted = this.trustedPeers.delete(peerId);
+    if (deleted) {
+      // Disconnect if currently connected
+      const connected = this.connectedPeers.get(peerId);
+      if (connected) {
+        connected.ws.close(4010, 'revoked');
+        this.connectedPeers.delete(peerId);
+      }
+      this.persistTrustedPeers();
+      console.log(`[mesh-hub] revoked peer '${peerId}'`);
+    }
+    return deleted;
+  }
+
+  private persistTrustedPeers(): void {
+    if (!this.config.trustedPeersPath) return;
+    try {
+      const obj: Record<string, TrustedPeer> = {};
+      for (const [id, peer] of this.trustedPeers) {
+        obj[id] = peer;
+      }
+      writeFileSync(this.config.trustedPeersPath, JSON.stringify(obj, null, 2));
+    } catch (err) {
+      console.error('[mesh-hub] failed to persist trusted peers:', (err as Error).message);
+    }
+  }
+
   // ── Message Routing ──────────────────────────────────────────────────────
 
   private handleMessage(peer: ConnectedPeer, msg: MeshMessage): void {
-    // Handle pong (keepalive response)
     if (msg.type === 'pong') {
       const sentAt = (msg.payload as { t?: number }).t;
-      if (sentAt) {
-        peer.latencyMs = Date.now() - sentAt;
-      }
+      if (sentAt) peer.latencyMs = Date.now() - sentAt;
       return;
     }
 
-    // Handle ping from spoke
     if (msg.type === 'ping') {
-      this.sendTo(peer.ws, {
-        type: 'pong',
-        to: peer.id,
-        payload: msg.payload,
-        replyTo: msg.id,
-      });
+      this.sendTo(peer.ws, { type: 'pong', to: peer.id, payload: msg.payload, replyTo: msg.id });
       return;
     }
 
-    // Check for pending reply resolution
+    // Pending reply resolution
     if (msg.replyTo && this.pendingReplies.has(msg.replyTo)) {
       const pending = this.pendingReplies.get(msg.replyTo)!;
       clearTimeout(pending.timer);
@@ -304,7 +454,7 @@ export class MeshHubPlugin implements ChannelPlugin, MeshActions {
       return;
     }
 
-    // Route to specific peer if addressed
+    // Route to specific peer
     if (msg.to !== '*' && msg.to !== this.config.peerId) {
       const target = this.connectedPeers.get(msg.to);
       if (target && target.ws.readyState === WebSocket.OPEN) {
@@ -318,13 +468,8 @@ export class MeshHubPlugin implements ChannelPlugin, MeshActions {
     // Emit to local event bus
     if (this.bus) {
       this.bus.emit(new MeshMessageEvent(
-        peer.id,
-        msg.to,
-        msg.type,
-        msg.payload,
-        'mesh-hub',
-        undefined,
-        msg,
+        peer.id, msg.to, msg.type, msg.payload,
+        'mesh-hub', undefined, msg,
       ));
     }
   }
@@ -340,7 +485,6 @@ export class MeshHubPlugin implements ChannelPlugin, MeshActions {
     };
 
     if (msg.to === '*') {
-      // Broadcast to all peers
       for (const peer of this.connectedPeers.values()) {
         if (peer.ws.readyState === WebSocket.OPEN) {
           peer.ws.send(JSON.stringify(fullMsg));
