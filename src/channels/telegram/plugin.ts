@@ -892,6 +892,31 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     const chatId = this.resolveChatIdFromSession(sessionKey);
     if (chatId === null) return;
 
+    // If there's an active stream from iteration 0, finalize it now.
+    // The streamed content was the model's initial response before it decided
+    // to call tools. That content is already visible to the user — flush the
+    // last edit and release the placeholder so the final MessageSendEvent
+    // doesn't overwrite it with only the post-tool-call response.
+    const stream = this.activeStreams.get(sessionKey);
+    if (stream !== undefined) {
+      if (stream.timer !== null) {
+        clearTimeout(stream.timer);
+        stream.timer = null;
+      }
+      // Do a final flush so the streamed text is complete
+      if (stream.messageId > 0) {
+        const html = markdownToTelegramHtml(stream.accumulated);
+        try {
+          await this.bot.api.editMessageText(stream.chatId, stream.messageId, html, {
+            parse_mode: 'HTML',
+          });
+        } catch {
+          // Best effort — the message may have been deleted
+        }
+      }
+      this.activeStreams.delete(sessionKey);
+    }
+
     let state = this.activeToolProgress.get(sessionKey);
 
     if (state === undefined) {
