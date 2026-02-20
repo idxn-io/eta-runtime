@@ -49,7 +49,9 @@ import {
   ShortwaveChannelPlugin,
   MeshHubPlugin,
   MeshSpokePlugin,
+  ChannelManager,
   createMeshTools,
+  createChannelTools,
 } from '../channels/index.js';
 import type { ChannelPlugin, MeshActions } from '../channels/index.js';
 import type { ChannelActions } from '../channels/types.js';
@@ -71,6 +73,7 @@ export interface BootResult {
   bus: EventBus;
   runtime: AgentRuntime;
   channels: ChannelPlugin[];
+  channelManager: ChannelManager;
   scheduler: Scheduler | null;
   moduleLoader: ModuleLoader;
   subAgentManager: SubAgentManager;
@@ -309,52 +312,27 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
   // ── Recovery check — surface watchdog recovery info on next user turn ────
   processRecoveryFile(sessionsDir, sessionManager, config);
 
-  // ── 10–11. Create + start channel plugins ─────────────────────────────────
-  const enabledChannelConfigs = config.channels.filter((c) => c.enabled);
-  const channels: ChannelPlugin[] = [];
+  // ── 10–11. Channel manager — create, start, and manage channel lifecycles ──
+  const channelActionsMap = new Map<string, ChannelActions>();
+  const channelManager = new ChannelManager(
+    bus,
+    channelActionsMap,
+    createChannelPlugin as (config: { type: string; enabled?: boolean; [key: string]: unknown }) => ChannelPlugin | null,
+    ['telegram'], // primary channels — failure is fatal
+  );
 
-  for (const channelConfig of enabledChannelConfigs) {
-    const plugin = createChannelPlugin(channelConfig);
-    if (plugin === null) continue;
-    channels.push(plugin);
-  }
+  const channels = await channelManager.startAll(config.channels);
 
-  // Start all channels — failures are non-fatal for non-primary channels.
-  // The primary channel (telegram) failing is still fatal. Secondary channels
-  // (browser, mesh) log a warning and continue — the agent can function without them.
-  const failedChannels: ChannelPlugin[] = [];
-  for (const channel of channels) {
-    try {
-      await channel.start(bus);
-      console.log(`[boot] channel '${channel.id}' started`);
-    } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      if (channel.id === 'telegram') {
-        // Telegram is the primary channel — can't run without it
-        throw new Error(`[boot] primary channel 'telegram' failed to start: ${errMsg}`);
-      }
-      console.warn(`[boot] channel '${channel.id}' failed to start (non-fatal): ${errMsg}`);
-      failedChannels.push(channel);
-    }
+  // Register channel lifecycle tools — agent can restart failed channels
+  const channelTools = createChannelTools(channelManager);
+  for (const tool of channelTools) {
+    toolRegistry.register(tool);
   }
-  // Remove failed channels so shutdown doesn't try to stop them
-  for (const failed of failedChannels) {
-    const idx = channels.indexOf(failed);
-    if (idx >= 0) channels.splice(idx, 1);
-  }
+  console.log(`[boot] registered ${channelTools.length} channel tools`);
 
   // ── 11b. Register message tool with channel actions ───────────────────────
-  // Collect channel actions from each started plugin.
-  // Only channels that implement the optional `actions` getter are included.
-  // The Map is built once here; the getter captures it by reference so
-  // channel actions added after boot (unlikely but possible) are visible.
-  const channelActionsMap = new Map<string, ChannelActions>();
-  for (const channel of channels) {
-    if ('actions' in channel && channel.actions != null) {
-      channelActionsMap.set(channel.id, channel.actions);
-    }
-  }
-
+  // The channelActionsMap is mutated in place by ChannelManager — the message
+  // tool captures it by reference, so channel restarts are immediately visible.
   const messageTool = createMessageTool(
     (channelId: string) => channelActionsMap.get(channelId) ?? null,
   );
@@ -436,9 +414,19 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
   // ── 13. Telegram BotFather setup ──────────────────────────────────────────
   await setupTelegramBot(config, toolRegistry);
 
-  // ── 14. Boot summary ──────────────────────────────────────────────────────
+  // ── 14. Surface channel failures in context builder ────────────────────────
+  const channelFailures = channelManager.getFailures();
+  if (channelFailures.length > 0) {
+    contextBuilder.setChannelFailures(
+      channelFailures.map((f) => ({ channelId: f.channelId, error: f.error })),
+    );
+    console.warn(`[boot] ${channelFailures.length} channel(s) failed — agent will be notified`);
+  }
+
+  // ── 15. Boot summary ──────────────────────────────────────────────────────
   const channelIds = channels.map((c) => c.id).join(', ') || '(none)';
-  console.log(`[boot] agent '${config.id}' ready — channels: ${channelIds}`);
+  const failedIds = channelFailures.map((f) => f.channelId).join(', ');
+  console.log(`[boot] agent '${config.id}' ready — channels: ${channelIds}${failedIds ? ` | failed: ${failedIds}` : ''}`);
   console.log(`[boot] workspace: ${workspaceDir}`);
   console.log(`[boot] sessions: ${sessionsDir}`);
   console.log(`[boot] modules: ${modulesDir} (${moduleLoader.list().length} loaded)`);
@@ -458,14 +446,14 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
 
     // Send shutdown notice to the main Telegram session before stopping
     try {
-      const tgChannel = channels.find((c) => c.id === 'telegram') as TelegramChannelPlugin | undefined;
-      if (tgChannel?.actions && config.scheduler?.mainSessionKey) {
+      const tgPlugin = channelManager.getChannel('telegram') as TelegramChannelPlugin | undefined;
+      if (tgPlugin?.actions && config.scheduler?.mainSessionKey) {
         const userId = config.scheduler.mainSessionKey.split(':').pop();
         if (userId) {
           const msg = reason
             ? `🔄 Going offline — ${reason}`
             : '🔄 Going offline for restart...';
-          await tgChannel.actions.send(userId, msg);
+          await tgPlugin.actions.send(userId, msg);
         }
       }
     } catch {
@@ -478,14 +466,7 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
       console.log('[boot] scheduler stopped');
     }
 
-    for (const channel of channels) {
-      try {
-        await channel.stop();
-        console.log(`[boot] channel '${channel.id}' stopped`);
-      } catch (err) {
-        console.error(`[boot] error stopping channel '${channel.id}':`, err);
-      }
-    }
+    await channelManager.stopAll();
 
     // Dispose all loaded modules (calls dispose() on each, unsubscribes tracked handlers)
     try {
@@ -561,7 +542,7 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
     wakeTimer.unref();
   }
 
-  return { bus, runtime, channels, scheduler, moduleLoader, subAgentManager, shutdown };
+  return { bus, runtime, channels, channelManager, scheduler, moduleLoader, subAgentManager, shutdown };
 }
 
 // ─── Heartbeat ────────────────────────────────────────────────────────────────

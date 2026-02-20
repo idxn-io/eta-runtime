@@ -47,8 +47,26 @@ const SOURCE = 'context-builder';
 
 // ─── ContextBuilder ───────────────────────────────────────────────────────────
 
+/** Channel failure info for runtime context injection */
+export interface ChannelFailureInfo {
+  channelId: string;
+  error: string;
+}
+
 export class ContextBuilder {
+  /** Failed channels to surface in the runtime context block */
+  private failures: ChannelFailureInfo[] = [];
+
   constructor(private readonly config: AgentConfig) {}
+
+  /**
+   * Set channel failures to inject into the runtime context block.
+   * Called by boot() after channel startup so the agent sees failures
+   * on its very first inference turn and can investigate/restart them.
+   */
+  setChannelFailures(failures: ChannelFailureInfo[]): void {
+    this.failures = failures;
+  }
 
   // ─── Public API ─────────────────────────────────────────────────────────────
 
@@ -270,6 +288,15 @@ export class ContextBuilder {
       `Time: ${dateStr}`,
       `Token budget: ${budget.used} used / ${budget.limit} total | system prompt budget: ${systemBudget} tokens`,
     ];
+
+    // Surface channel failures so the agent can investigate and recover
+    if (this.failures.length > 0) {
+      lines.push('');
+      lines.push('⚠️ **Channel failures at boot** — investigate and use channel_restart to recover:');
+      for (const f of this.failures) {
+        lines.push(`- **${f.channelId}** failed: ${f.error}`);
+      }
+    }
 
     return lines.join('\n');
   }
