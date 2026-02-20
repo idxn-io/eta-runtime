@@ -12,7 +12,8 @@
  */
 
 import type { ToolDefinition, ToolContext } from '../../tools/types.js';
-import type { MeshActions, TaskRequestPayload } from './types.js';
+import type { MeshActions, TaskRequestPayload, TaskAcceptPayload } from './types.js';
+import { connectToStream, type StreamConnection } from './stream-client.js';
 
 export function createMeshTools(
   getMeshActions: () => MeshActions | null,
@@ -207,5 +208,120 @@ export function createMeshTools(
     },
   };
 
-  return [meshPeers, meshSend, meshRequest, meshTask];
+  const meshStream: ToolDefinition = {
+    name: 'mesh_stream',
+    description: 'Start a streaming task with a mesh peer. Returns a stream connection for bidirectional communication.',
+    parameters: {
+      type: 'object',
+      properties: {
+        to: {
+          type: 'string',
+          description: 'Target peer ID',
+        },
+        taskType: {
+          type: 'string', 
+          description: 'Type of streaming task (e.g., "tts-stream", "stt-stream", "video-stream")',
+        },
+        description: {
+          type: 'string',
+          description: 'Human-readable description of the streaming task',
+        },
+        params: {
+          type: 'object',
+          description: 'Task-specific parameters including protocol and metadata',
+        },
+        protocol: {
+          type: 'string',
+          description: 'Stream protocol: "audio-pcm", "audio-opus", "text-chunks", "raw" (default: "raw")',
+        },
+        timeoutMs: {
+          type: 'number',
+          description: 'Connection timeout in milliseconds (default 30000)',
+        },
+      },
+      required: ['to', 'taskType', 'description', 'params'],
+    },
+    handler: async (execParams: Record<string, unknown>) => {
+      const mesh = getMeshActions();
+      if (!mesh) return { status: 'error', error: 'mesh not available' };
+
+      const to = execParams.to as string;
+      const taskType = execParams.taskType as string;
+      const description = execParams.description as string;
+      const params = (execParams.params as Record<string, unknown>) ?? {};
+      const protocol = (execParams.protocol as string) ?? 'raw';
+      const timeoutMs = (execParams.timeoutMs as number) ?? 30_000;
+
+      // Add streaming metadata to params
+      const streamingParams = {
+        ...params,
+        streaming: true,
+        protocol,
+      };
+
+      const taskPayload: TaskRequestPayload = {
+        taskId: `stream-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        taskType,
+        description,
+        params: streamingParams,
+        timeoutMs,
+      };
+
+      try {
+        // Send task.request and wait for task.accept
+        const reply = await mesh.request(
+          { to, type: 'task.request', payload: taskPayload as unknown as Record<string, unknown> },
+          timeoutMs,
+        );
+
+        if (reply.type === 'task.accept') {
+          const acceptPayload = reply.payload as unknown as TaskAcceptPayload;
+          
+          if (!acceptPayload.stream) {
+            return {
+              status: 'error',
+              error: 'task accepted but no stream endpoint provided',
+            };
+          }
+
+          // Connect to the stream endpoint
+          const streamConnection = await connectToStream(
+            acceptPayload.stream.endpoint,
+            { connectionTimeoutMs: timeoutMs }
+          );
+
+          return {
+            status: 'success',
+            data: {
+              taskId: taskPayload.taskId,
+              streamId: acceptPayload.stream.streamId,
+              endpoint: acceptPayload.stream.endpoint,
+              protocol: acceptPayload.stream.protocol,
+              metadata: acceptPayload.stream.metadata,
+              // Note: StreamConnection object is not serializable, so we can't return it directly
+              // The caller will need to use mesh APIs to interact with the stream
+              connected: streamConnection.connected,
+            },
+          };
+        } else if (reply.type === 'task.failed') {
+          return {
+            status: 'error',
+            error: `streaming task rejected: ${(reply.payload as any).error}`,
+          };
+        } else {
+          return {
+            status: 'error',
+            error: `unexpected reply type: ${reply.type}`,
+          };
+        }
+      } catch (err) {
+        return {
+          status: 'error',
+          error: `streaming task '${taskPayload.taskId}' failed: ${(err as Error).message}`,
+        };
+      }
+    },
+  };
+
+  return [meshPeers, meshSend, meshRequest, meshTask, meshStream];
 }

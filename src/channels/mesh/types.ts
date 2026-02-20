@@ -43,6 +43,8 @@ export type MeshMessageType =
   | 'file.accept'
   | 'file.reject'
   | 'file.ready'
+  // Streaming
+  | 'stream.offer'
   // Tripartite deliberation
   | 'deliberation.start'
   | 'deliberation.ideate'
@@ -104,6 +106,27 @@ export interface TaskFailedPayload {
   taskId: string;
   error: string;
   durationMs: number;
+}
+
+// ─── Streaming Payloads ────────────────────────────────────────────────────────
+
+export interface StreamOfferPayload {
+  /** Unique stream identifier */
+  streamId: string;
+  /** Links back to the task.request that initiated this */
+  taskId: string;
+  /** WebSocket URL, e.g. "ws://10.0.0.2:9801/stream/{streamId}" */
+  endpoint: string;
+  /** Stream protocol: 'audio-pcm', 'audio-opus', 'text-chunks', 'raw' */
+  protocol: string;
+  /** Codec info, sample rate, channels, etc. */
+  metadata?: Record<string, unknown>;
+}
+
+export interface TaskAcceptPayload {
+  taskId: string;
+  /** Present if the task involves streaming */
+  stream?: StreamOfferPayload;
 }
 
 // ─── Inference Payloads ────────────────────────────────────────────────────────

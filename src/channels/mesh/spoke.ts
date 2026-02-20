@@ -25,10 +25,14 @@ import type {
   PeerInfo,
   AuthChallengePayload,
   TaskRequestPayload,
+  TaskAcceptPayload,
   InferenceRequestPayload,
 } from './types.js';
 import { MeshMessageEvent } from './events.js';
 import { loadOrGenerateKeyPair, signChallenge, type MeshKeyPair } from './crypto.js';
+import { EventEmitter } from 'node:events';
+import { createStreamServer, type StreamServer } from './stream-server.js';
+import type { StreamConnection } from './stream-client.js';
 
 // ─── Task Handler ─────────────────────────────────────────────────────────────
 
@@ -39,6 +43,16 @@ import { loadOrGenerateKeyPair, signChallenge, type MeshKeyPair } from './crypto
 export type MeshTaskHandler = (
   taskType: string,
   params: Record<string, unknown>,
+) => Promise<{ result: unknown; durationMs: number }>;
+
+/**
+ * Handler for incoming streaming task requests from the mesh.
+ * Returns the result payload and handles bidirectional streaming.
+ */
+export type MeshStreamTaskHandler = (
+  taskType: string,
+  params: Record<string, unknown>,
+  stream: StreamConnection,
 ) => Promise<{ result: unknown; durationMs: number }>;
 
 export class MeshSpokePlugin implements ChannelPlugin, MeshActions {
@@ -56,6 +70,8 @@ export class MeshSpokePlugin implements ChannelPlugin, MeshActions {
   private hubLatencyMs?: number;
   private connectedAt?: number;
   private taskHandler: MeshTaskHandler | null = null;
+  private streamTaskHandler: MeshStreamTaskHandler | null = null;
+  private activeStreams = new Map<string, StreamServer>();
   private pendingReplies = new Map<string, {
     resolve: (msg: MeshMessage) => void;
     reject: (err: Error) => void;
@@ -72,6 +88,14 @@ export class MeshSpokePlugin implements ChannelPlugin, MeshActions {
    */
   setTaskHandler(handler: MeshTaskHandler): void {
     this.taskHandler = handler;
+  }
+
+  /**
+   * Register a handler for incoming streaming task requests.
+   * Called by modules that support streaming (e.g., TTS, STT).
+   */
+  setStreamTaskHandler(handler: MeshStreamTaskHandler): void {
+    this.streamTaskHandler = handler;
   }
 
   async start(bus: EventBus): Promise<void> {
@@ -107,6 +131,13 @@ export class MeshSpokePlugin implements ChannelPlugin, MeshActions {
       clearTimeout(pending.timer);
     }
     this.pendingReplies.clear();
+
+    // Close active stream servers
+    for (const [streamId, stream] of this.activeStreams) {
+      console.log(`[mesh-spoke] closing stream ${streamId}`);
+      await stream.close().catch(err => console.error(`failed to close stream ${streamId}:`, err));
+    }
+    this.activeStreams.clear();
 
     if (this.ws) { this.ws.close(1000, 'spoke shutting down'); this.ws = null; }
     this.authenticated = false;
@@ -290,6 +321,17 @@ export class MeshSpokePlugin implements ChannelPlugin, MeshActions {
 
     console.log(`[mesh-spoke] task.request: ${payload.taskType} — "${payload.description}" (${payload.taskId})`);
 
+    // Check if this is a streaming task (taskType ends with '-stream' or has streaming: true in params)
+    const isStreamingTask = payload.taskType.endsWith('-stream') || 
+                           (payload.params.streaming === true);
+
+    if (isStreamingTask) {
+      // Handle streaming task
+      await this.handleStreamingTask(msg, payload, startTime);
+      return;
+    }
+
+    // Handle regular task
     if (!this.taskHandler) {
       this.sendRaw({
         type: 'task.failed',
@@ -330,6 +372,203 @@ export class MeshSpokePlugin implements ChannelPlugin, MeshActions {
       });
       console.error(`[mesh-spoke] task.failed: ${payload.taskId} — ${(err as Error).message}`);
     }
+  }
+
+  private async handleStreamingTask(
+    msg: MeshMessage, 
+    payload: TaskRequestPayload, 
+    startTime: number
+  ): Promise<void> {
+    if (!this.streamTaskHandler) {
+      this.sendRaw({
+        type: 'task.failed',
+        to: msg.from,
+        payload: {
+          taskId: payload.taskId,
+          error: 'no streaming task handler registered on this spoke',
+          durationMs: Date.now() - startTime,
+        },
+        replyTo: msg.id,
+      });
+      return;
+    }
+
+    try {
+      // Create ephemeral stream server
+      const streamServer = await createStreamServer({
+        connectionTimeoutMs: payload.timeoutMs ?? 30_000,
+        bindAddress: '0.0.0.0', // Listen on all interfaces (WireGuard VPN)
+      });
+      
+      // Track the stream
+      this.activeStreams.set(streamServer.streamId, streamServer);
+      
+      // Clean up stream when it closes
+      streamServer.on('close', () => {
+        this.activeStreams.delete(streamServer.streamId);
+      });
+
+      // Determine the endpoint URL (assume WireGuard network)
+      const hubAddress = this.extractHubAddress();
+      const endpoint = `ws://${hubAddress}:${streamServer.port}/stream/${streamServer.streamId}`;
+      
+      // Send task.accept with stream offer
+      const acceptPayload: TaskAcceptPayload = {
+        taskId: payload.taskId,
+        stream: {
+          streamId: streamServer.streamId,
+          taskId: payload.taskId,
+          endpoint,
+          protocol: (payload.params.protocol as string) ?? 'raw',
+          metadata: payload.params.metadata as Record<string, unknown> ?? {},
+        },
+      };
+
+      this.sendRaw({
+        type: 'task.accept',
+        to: msg.from,
+        payload: acceptPayload as unknown as Record<string, unknown>,
+        replyTo: msg.id,
+      });
+
+      console.log(`[mesh-spoke] streaming task accepted: ${payload.taskId} at ${endpoint}`);
+
+      // Wait for client connection and handle the streaming task
+      streamServer.on('connection', async (ws) => {
+        console.log(`[mesh-spoke] client connected to stream ${streamServer.streamId}`);
+        
+        // Create a StreamConnection wrapper for the server-side WebSocket
+        const streamConnection = this.createStreamConnectionFromWebSocket(ws);
+        
+        try {
+          const { result, durationMs } = await this.streamTaskHandler!(
+            payload.taskType,
+            payload.params,
+            streamConnection
+          );
+          
+          // Send task.complete
+          this.sendRaw({
+            type: 'task.complete',
+            to: msg.from,
+            payload: {
+              taskId: payload.taskId,
+              result,
+              durationMs,
+            },
+          });
+          
+          console.log(`[mesh-spoke] streaming task complete: ${payload.taskId} (${durationMs}ms)`);
+        } catch (err) {
+          // Send task.failed
+          this.sendRaw({
+            type: 'task.failed',
+            to: msg.from,
+            payload: {
+              taskId: payload.taskId,
+              error: (err as Error).message,
+              durationMs: Date.now() - startTime,
+            },
+          });
+          
+          console.error(`[mesh-spoke] streaming task failed: ${payload.taskId} — ${(err as Error).message}`);
+        } finally {
+          // Close the stream server
+          await streamServer.close();
+        }
+      });
+
+      // Handle stream server errors
+      streamServer.on('error', (err) => {
+        console.error(`[mesh-spoke] stream server error for ${payload.taskId}:`, err);
+        this.sendRaw({
+          type: 'task.failed',
+          to: msg.from,
+          payload: {
+            taskId: payload.taskId,
+            error: `stream server error: ${err.message}`,
+            durationMs: Date.now() - startTime,
+          },
+        });
+      });
+
+    } catch (err) {
+      this.sendRaw({
+        type: 'task.failed',
+        to: msg.from,
+        payload: {
+          taskId: payload.taskId,
+          error: `failed to create stream server: ${(err as Error).message}`,
+          durationMs: Date.now() - startTime,
+        },
+        replyTo: msg.id,
+      });
+      console.error(`[mesh-spoke] failed to create stream for ${payload.taskId}:`, err);
+    }
+  }
+
+  private extractHubAddress(): string {
+    // Extract the hub's IP address from the WebSocket URL
+    // hubUrl format: "ws://10.0.0.1:9800"
+    const url = new URL(this.config.hubUrl);
+    return url.hostname;
+  }
+
+  /**
+   * Wrap a server-side WebSocket into a StreamConnection interface.
+   * Routes WS events through EventEmitter so stream task handlers
+   * get a uniform API regardless of client vs server side.
+   */
+  private createStreamConnectionFromWebSocket(ws: WebSocket): StreamConnection {
+    const emitter = new EventEmitter() as StreamConnection;
+
+    // Wire properties
+    Object.defineProperty(emitter, 'connected', {
+      get: () => ws.readyState === WebSocket.OPEN,
+    });
+    Object.defineProperty(emitter, 'endpoint', { value: 'server-side' });
+
+    // Wire send methods
+    emitter.sendBinary = (data: Buffer): boolean => {
+      if (ws.readyState !== WebSocket.OPEN) return false;
+      ws.send(data);
+      return true;
+    };
+
+    emitter.sendControl = (data: 'start' | 'stop' | 'end'): boolean => {
+      if (ws.readyState !== WebSocket.OPEN) return false;
+      ws.send(JSON.stringify({ type: 'control', data }));
+      return true;
+    };
+
+    emitter.sendText = (data: string, seq?: number): boolean => {
+      if (ws.readyState !== WebSocket.OPEN) return false;
+      ws.send(JSON.stringify({ type: 'text', data, seq }));
+      return true;
+    };
+
+    emitter.close = (): void => {
+      ws.close(1000, 'task complete');
+    };
+
+    // Forward WS messages as typed events
+    ws.on('message', (raw, isBinary) => {
+      if (isBinary) {
+        emitter.emit('frame', raw);
+      } else {
+        try {
+          const frame = JSON.parse(raw.toString());
+          emitter.emit('frame', frame);
+          if (frame.type === 'control') emitter.emit('control', frame.data);
+          if (frame.type === 'text') emitter.emit('text', frame.data, frame.seq);
+        } catch { /* ignore parse errors */ }
+      }
+    });
+
+    ws.on('close', (code, reason) => emitter.emit('close', code, reason.toString()));
+    ws.on('error', (err) => emitter.emit('error', err));
+
+    return emitter;
   }
 
   private async handleInferenceRequest(msg: MeshMessage): Promise<void> {
