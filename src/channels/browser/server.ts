@@ -100,7 +100,11 @@ export class BrowserServer {
       });
 
       this.httpServer.once('error', reject);
-      this.httpServer.listen(this.config.port, () => {
+
+      // SO_REUSEADDR: allow binding even if the previous process's socket is in
+      // TIME_WAIT. Without this, rapid restarts (systemd, watchdog) fail with
+      // EADDRINUSE because the kernel holds the port for ~60s after close.
+      this.httpServer.listen({ port: this.config.port, exclusive: false }, () => {
         resolve();
       });
     });

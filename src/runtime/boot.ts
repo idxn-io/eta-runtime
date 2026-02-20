@@ -319,10 +319,28 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
     channels.push(plugin);
   }
 
-  // Start all channels
+  // Start all channels — failures are non-fatal for non-primary channels.
+  // The primary channel (telegram) failing is still fatal. Secondary channels
+  // (browser, mesh) log a warning and continue — the agent can function without them.
+  const failedChannels: ChannelPlugin[] = [];
   for (const channel of channels) {
-    await channel.start(bus);
-    console.log(`[boot] channel '${channel.id}' started`);
+    try {
+      await channel.start(bus);
+      console.log(`[boot] channel '${channel.id}' started`);
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (channel.id === 'telegram') {
+        // Telegram is the primary channel — can't run without it
+        throw new Error(`[boot] primary channel 'telegram' failed to start: ${errMsg}`);
+      }
+      console.warn(`[boot] channel '${channel.id}' failed to start (non-fatal): ${errMsg}`);
+      failedChannels.push(channel);
+    }
+  }
+  // Remove failed channels so shutdown doesn't try to stop them
+  for (const failed of failedChannels) {
+    const idx = channels.indexOf(failed);
+    if (idx >= 0) channels.splice(idx, 1);
   }
 
   // ── 11b. Register message tool with channel actions ───────────────────────
@@ -495,6 +513,9 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
   // ── 16. Watchdog heartbeat — write timestamp every 60s so the watchdog ──
   //        can detect a hung process (stale > 180s = hung)
   const watchdogHeartbeatPath = path.join(sessionsDir, '.watchdog-heartbeat');
+  // Write immediately so the watchdog doesn't see a stale file from the
+  // previous run while we're still booting. The interval handles the rest.
+  try { fs.writeFileSync(watchdogHeartbeatPath, Date.now().toString()); } catch { /* non-fatal */ }
   const wdHeartbeatTimer = setInterval(() => {
     try { fs.writeFileSync(watchdogHeartbeatPath, Date.now().toString()); } catch { /* non-fatal */ }
   }, 60_000);

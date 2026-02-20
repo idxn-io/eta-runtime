@@ -1,51 +1,139 @@
 /**
  * src/memory/embeddings.ts
  *
- * Local embedding provider using @huggingface/transformers (transformers.js).
+ * Embedding provider that delegates to a worker thread.
  *
  * Model: Xenova/all-MiniLM-L6-v2
  *   - 384-dimensional output
- *   - ~23MB download, cached at ~/.cache/huggingface/ after first use
- *   - Runs fully on CPU — no GPU required, no API calls
+ *   - ~23MB download, cached after first use
+ *   - Runs on CPU in a worker thread — never blocks the main event loop
  *
  * Design:
- * - Lazy initialization: the model is NOT loaded at construction time.
- *   It loads on the first call to embed() or embedBatch().
- *   This keeps boot time fast even if memory search is never used.
- * - The pipeline is cached after first load (singleton within the instance).
- * - Dynamic import is required because @huggingface/transformers is ESM-only
- *   and the dynamic import avoids blocking the Node module resolution at boot.
+ * - The worker thread is spawned lazily on first embed/embedBatch call.
+ * - The ONNX model loads lazily inside the worker on first request.
+ * - Requests are serialized via a pending-request map keyed by random ID.
+ * - The worker stays alive for the lifetime of the provider (warm inference).
+ * - dispose() terminates the worker and rejects any pending requests.
  */
+
+import * as path from 'node:path';
+import * as fs from 'node:fs';
+import { Worker } from 'node:worker_threads';
+import { fileURLToPath } from 'node:url';
+
+// ─── Worker path resolution ───────────────────────────────────────────────────
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+function resolveWorkerPath(): string {
+  // Sibling .js file (production — both in dist/)
+  const sibling = path.join(__dirname, 'embedding-worker.js');
+  if (fs.existsSync(sibling)) return sibling;
+
+  // From src/, look in dist/
+  const fromDist = path.resolve(__dirname, '../../dist/memory/embedding-worker.js');
+  if (fs.existsSync(fromDist)) return fromDist;
+
+  // Last resort: assume sibling
+  return sibling;
+}
+
+const WORKER_PATH = resolveWorkerPath();
+
+// ─── Types ────────────────────────────────────────────────────────────────────
+
+interface PendingRequest {
+  resolve: (embeddings: number[][]) => void;
+  reject: (error: Error) => void;
+}
+
+interface WorkerResultMessage {
+  type: 'result';
+  id: string;
+  embeddings: number[][];
+}
+
+interface WorkerErrorMessage {
+  type: 'error';
+  id: string;
+  error: string;
+}
+
+interface WorkerReadyMessage {
+  type: 'ready';
+}
+
+type WorkerMessage = WorkerResultMessage | WorkerErrorMessage | WorkerReadyMessage;
 
 // ─── EmbeddingProvider ────────────────────────────────────────────────────────
 
-const MODEL_ID = 'Xenova/all-MiniLM-L6-v2';
-
-/** Minimal interface matching the FeatureExtractionPipeline from transformers.js */
-interface FeatureExtractionPipeline {
-  (
-    text: string | string[],
-    options: { pooling: string; normalize: boolean },
-  ): Promise<{ tolist(): number[][] }>;
-}
-
 export class EmbeddingProvider {
-  /** Cached pipeline instance — null until first use */
-  private pipelineInstance: FeatureExtractionPipeline | null = null;
+  private worker: Worker | null = null;
+  private pending = new Map<string, PendingRequest>();
+  private idCounter = 0;
 
   /**
-   * Lazily load and return the embedding pipeline.
-   * Subsequent calls return the cached instance immediately.
+   * Lazily spawn the worker thread and wire up message handling.
    */
-  private async getPipeline(): Promise<FeatureExtractionPipeline> {
-    if (this.pipelineInstance !== null) {
-      return this.pipelineInstance;
-    }
+  private ensureWorker(): Worker {
+    if (this.worker !== null) return this.worker;
 
-    // Dynamic import keeps boot-time module resolution clean
-    const { pipeline } = await import('@huggingface/transformers');
-    this.pipelineInstance = (await pipeline('feature-extraction', MODEL_ID)) as unknown as FeatureExtractionPipeline;
-    return this.pipelineInstance;
+    this.worker = new Worker(WORKER_PATH);
+
+    this.worker.on('message', (msg: WorkerMessage) => {
+      if (msg.type === 'ready') return; // Worker alive signal — nothing to do
+
+      const req = this.pending.get(msg.id);
+      if (!req) return; // Orphaned response — ignore
+      this.pending.delete(msg.id);
+
+      if (msg.type === 'result') {
+        req.resolve(msg.embeddings);
+      } else {
+        req.reject(new Error(`Embedding worker error: ${msg.error}`));
+      }
+    });
+
+    this.worker.on('error', (err: Error) => {
+      console.error('[embeddings] worker error:', err.message);
+      // Reject all pending requests
+      for (const [id, req] of this.pending) {
+        req.reject(new Error(`Embedding worker crashed: ${err.message}`));
+        this.pending.delete(id);
+      }
+      this.worker = null; // Will re-spawn on next call
+    });
+
+    this.worker.on('exit', (code) => {
+      if (code !== 0) {
+        console.warn(`[embeddings] worker exited with code ${code}`);
+        // Reject all pending
+        for (const [id, req] of this.pending) {
+          req.reject(new Error(`Embedding worker exited with code ${code}`));
+          this.pending.delete(id);
+        }
+      }
+      this.worker = null;
+    });
+
+    // Don't let the worker keep the process alive during shutdown
+    this.worker.unref();
+
+    return this.worker;
+  }
+
+  /**
+   * Send texts to the worker and wait for embeddings.
+   */
+  private async embedViaWorker(texts: string[]): Promise<number[][]> {
+    const worker = this.ensureWorker();
+    const id = `emb-${++this.idCounter}`;
+
+    return new Promise<number[][]>((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      worker.postMessage({ type: 'embed', id, texts });
+    });
   }
 
   /**
@@ -53,9 +141,8 @@ export class EmbeddingProvider {
    * Returns a 384-dimensional float array.
    */
   async embed(text: string): Promise<number[]> {
-    const pipe = await this.getPipeline();
-    const output = await pipe(text, { pooling: 'mean', normalize: true });
-    return output.tolist()[0]!;
+    const results = await this.embedViaWorker([text]);
+    return results[0]!;
   }
 
   /**
@@ -64,8 +151,21 @@ export class EmbeddingProvider {
    */
   async embedBatch(texts: string[]): Promise<number[][]> {
     if (texts.length === 0) return [];
-    const pipe = await this.getPipeline();
-    const output = await pipe(texts, { pooling: 'mean', normalize: true });
-    return output.tolist();
+    return this.embedViaWorker(texts);
+  }
+
+  /**
+   * Terminate the worker thread and reject any pending requests.
+   * Called during shutdown to clean up resources.
+   */
+  dispose(): void {
+    if (this.worker) {
+      this.worker.terminate();
+      this.worker = null;
+    }
+    for (const [id, req] of this.pending) {
+      req.reject(new Error('EmbeddingProvider disposed'));
+      this.pending.delete(id);
+    }
   }
 }
