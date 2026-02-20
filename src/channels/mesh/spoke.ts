@@ -33,6 +33,7 @@ import { loadOrGenerateKeyPair, signChallenge, type MeshKeyPair } from './crypto
 import { EventEmitter } from 'node:events';
 import { createStreamServer, type StreamServer } from './stream-server.js';
 import type { StreamConnection } from './stream-client.js';
+import { serveBinaryPayloads } from './binary-transfer.js';
 
 // ─── Task Handler ─────────────────────────────────────────────────────────────
 
@@ -348,17 +349,23 @@ export class MeshSpokePlugin implements ChannelPlugin, MeshActions {
 
     try {
       const { result, durationMs } = await this.taskHandler(payload.taskType, payload.params);
+
+      // Check for binary payloads in the result and serve them via stream
+      // instead of encoding as base64 in the JSON envelope
+      const spokeAddress = this.getSpokeAddress();
+      const { result: cleanResult, servers } = await serveBinaryPayloads(result, spokeAddress);
+
       this.sendRaw({
         type: 'task.complete',
         to: msg.from,
         payload: {
           taskId: payload.taskId,
-          result,
+          result: cleanResult,
           durationMs,
         },
         replyTo: msg.id,
       });
-      console.log(`[mesh-spoke] task.complete: ${payload.taskId} (${durationMs}ms)`);
+      console.log(`[mesh-spoke] task.complete: ${payload.taskId} (${durationMs}ms, ${servers.length} binary transfers offered)`);
     } catch (err) {
       this.sendRaw({
         type: 'task.failed',
@@ -408,9 +415,9 @@ export class MeshSpokePlugin implements ChannelPlugin, MeshActions {
         this.activeStreams.delete(streamServer.streamId);
       });
 
-      // Determine the endpoint URL (assume WireGuard network)
-      const hubAddress = this.extractHubAddress();
-      const endpoint = `ws://${hubAddress}:${streamServer.port}/stream/${streamServer.streamId}`;
+      // Determine the endpoint URL using spoke's advertised address
+      const spokeAddr = this.getSpokeAddress();
+      const endpoint = `ws://${spokeAddr}:${streamServer.port}/stream/${streamServer.streamId}`;
       
       // Send task.accept with stream offer
       const acceptPayload: TaskAcceptPayload = {
@@ -507,9 +514,25 @@ export class MeshSpokePlugin implements ChannelPlugin, MeshActions {
     }
   }
 
-  private extractHubAddress(): string {
-    // Extract the hub's IP address from the WebSocket URL
-    // hubUrl format: "ws://10.0.0.1:9800"
+  /**
+   * Get this spoke's reachable address for binary transfer endpoints.
+   * Uses config.advertiseAddress if set, otherwise falls back to the
+   * WebSocket connection's local address.
+   */
+  private getSpokeAddress(): string {
+    if (this.config.advertiseAddress) {
+      return this.config.advertiseAddress;
+    }
+    // Fall back to the local address of the WebSocket connection
+    // This is the spoke's IP from the perspective of the hub connection
+    if (this.ws) {
+      const localAddr = (this.ws as any)._socket?.localAddress;
+      if (localAddr && localAddr !== '::' && localAddr !== '0.0.0.0') {
+        return localAddr;
+      }
+    }
+    // Last resort: use the hub's address (probably wrong for binary transfer
+    // but better than nothing)
     const url = new URL(this.config.hubUrl);
     return url.hostname;
   }

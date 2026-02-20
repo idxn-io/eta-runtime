@@ -301,6 +301,12 @@ export interface MeshSpokeConfig {
   reconnectIntervalMs?: number;
   /** Local services this spoke can proxy to */
   services?: MeshServiceConfig[];
+  /**
+   * This spoke's reachable IP address (for binary transfer endpoints).
+   * Should be the WireGuard VPN address so the hub can connect back.
+   * If not set, falls back to the WebSocket connection's local address.
+   */
+  advertiseAddress?: string;
 }
 
 // ─── MeshActions ───────────────────────────────────────────────────────────────

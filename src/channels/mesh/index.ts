@@ -16,6 +16,8 @@ export type { MeshKeyPair } from './crypto.js';
 export { createStreamServer, type StreamServer } from './stream-server.js';
 export { connectToStream, type StreamConnection } from './stream-client.js';
 export type { StreamFrame, StreamControlFrame, StreamTextFrame } from './stream-server.js';
+export { serveBinaryPayloads, receiveBinaryPayloads } from './binary-transfer.js';
+export type { BinaryTransferOffer, BinaryTransferResult } from './binary-transfer.js';
 export type {
   MeshHubConfig,
   MeshSpokeConfig,
