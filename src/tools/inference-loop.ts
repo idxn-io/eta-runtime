@@ -183,6 +183,14 @@ export class InferenceLoop {
         })),
       });
 
+      // ── 4b. Strip processed images from session history ─────────────────────
+      // Now that the model has responded, any images in earlier messages are
+      // dead weight — the model already consumed them. Replace base64 data
+      // with lightweight text stubs to prevent re-sending on every future
+      // inference call. This runs on every iteration but is a fast no-op
+      // when there are no images to strip.
+      sessionManager.stripProcessedImages(sessionKey);
+
       // ── 5. Check for tool calls ────────────────────────────────────────────
 
       if (!result.toolCalls || result.toolCalls.length === 0) {

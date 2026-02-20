@@ -592,10 +592,12 @@ describe('AgentRuntime voice transcription (M14)', () => {
 
     const history = sm.getHistory('main:telegram:999');
     const userMsg = history.find((m) => m.role === 'user');
-    // M13 vision: images produce ContentPart[] not text placeholders
-    expect(Array.isArray(userMsg?.content)).toBe(true);
-    const parts = userMsg?.content as Array<{ type: string }>;
-    expect(parts.some((p) => p.type === 'image')).toBe(true);
+    // After inference completes, processed images are stripped from session
+    // history to prevent re-sending base64 data on every subsequent turn.
+    // The user message content is now a text stub (string), not ContentPart[].
+    expect(typeof userMsg?.content).toBe('string');
+    expect(userMsg?.content as string).toContain('[Image:');
+    expect(userMsg?.content as string).toContain('already analyzed');
     // transcribe() must NOT have been called for image media
     expect(vi.mocked((transcriber as unknown as { transcribe: ReturnType<typeof vi.fn> }).transcribe))
       .not.toHaveBeenCalled();

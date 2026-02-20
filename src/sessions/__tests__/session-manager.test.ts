@@ -519,3 +519,178 @@ describe('SessionManager — archive', () => {
     void s1; // silence unused warning
   });
 });
+
+// ─── Strip Processed Images ─────────────────────────────────────────────────
+
+describe('SessionManager — stripProcessedImages', () => {
+  let tmpDir: string;
+
+  beforeEach(() => { tmpDir = makeTmpDir(); });
+  afterEach(() => { removeTmpDir(tmpDir); });
+
+  it('strips base64 data from images that the model has responded to', () => {
+    const { manager } = makeManager(tmpDir);
+    manager.getOrCreate('img:strip', 'agent-a');
+
+    // User sends an image message
+    manager.addMessage('img:strip', {
+      role: 'user',
+      content: [
+        { type: 'text', text: 'What is in this image?' },
+        { type: 'image', imageBase64: 'A'.repeat(100_000), mimeType: 'image/jpeg' },
+      ],
+    });
+
+    // Model responds (proves it consumed the image)
+    manager.addMessage('img:strip', {
+      role: 'assistant',
+      content: 'I see a screenshot of a tweet about Rust in aerospace.',
+    });
+
+    const result = manager.stripProcessedImages('img:strip');
+    expect(result).toBe(1);
+
+    // Verify the image data is gone
+    const history = manager.getHistory('img:strip');
+    const userMsg = history.find(m => m.role === 'user');
+    expect(typeof userMsg!.content).toBe('string');
+    expect((userMsg!.content as string)).toContain('[Image: image/jpeg');
+    expect((userMsg!.content as string)).toContain('already analyzed');
+    expect((userMsg!.content as string)).toContain('What is in this image?');
+    // No base64 in the content
+    expect((userMsg!.content as string)).not.toContain('AAAA');
+  });
+
+  it('does not strip images that have not been responded to yet', () => {
+    const { manager } = makeManager(tmpDir);
+    manager.getOrCreate('img:unprocessed', 'agent-a');
+
+    // User sends an image but no assistant response yet
+    manager.addMessage('img:unprocessed', {
+      role: 'user',
+      content: [
+        { type: 'text', text: 'Check this out' },
+        { type: 'image', imageBase64: 'B'.repeat(50_000), mimeType: 'image/png' },
+      ],
+    });
+
+    const result = manager.stripProcessedImages('img:unprocessed');
+    expect(result).toBe(0);
+
+    // Image data should still be intact
+    const history = manager.getHistory('img:unprocessed');
+    const userMsg = history.find(m => m.role === 'user');
+    expect(Array.isArray(userMsg!.content)).toBe(true);
+  });
+
+  it('returns 0 for session with no images', () => {
+    const { manager } = makeManager(tmpDir);
+    manager.getOrCreate('img:noimg', 'agent-a');
+
+    manager.addMessage('img:noimg', { role: 'user', content: 'Hello' });
+    manager.addMessage('img:noimg', { role: 'assistant', content: 'Hi there!' });
+
+    const result = manager.stripProcessedImages('img:noimg');
+    expect(result).toBe(0);
+  });
+
+  it('returns 0 for unknown session', () => {
+    const { manager } = makeManager(tmpDir);
+    const result = manager.stripProcessedImages('nonexistent');
+    expect(result).toBe(0);
+  });
+
+  it('updates token estimates after stripping', () => {
+    const { manager } = makeManager(tmpDir);
+    manager.getOrCreate('img:tokens', 'agent-a');
+
+    manager.addMessage('img:tokens', {
+      role: 'user',
+      content: [
+        { type: 'text', text: 'Describe' },
+        { type: 'image', imageBase64: 'C'.repeat(200_000), mimeType: 'image/jpeg' },
+      ],
+    });
+
+    manager.addMessage('img:tokens', {
+      role: 'assistant',
+      content: 'A large image.',
+    });
+
+    const budgetBefore = manager.getTokenBudget('img:tokens');
+    manager.stripProcessedImages('img:tokens');
+    const budgetAfter = manager.getTokenBudget('img:tokens');
+
+    // After stripping, the heuristic token count should be much smaller
+    // (the 1600-token flat image estimate replaced with a ~20-token stub)
+    expect(budgetAfter.used).toBeLessThan(budgetBefore.used);
+  });
+
+  it('persists stripped session to disk', () => {
+    const { manager, store } = makeManager(tmpDir);
+    manager.getOrCreate('img:persist', 'agent-a');
+
+    manager.addMessage('img:persist', {
+      role: 'user',
+      content: [
+        { type: 'text', text: 'Look at this' },
+        { type: 'image', imageBase64: 'D'.repeat(80_000), mimeType: 'image/png' },
+      ],
+    });
+
+    manager.addMessage('img:persist', {
+      role: 'assistant',
+      content: 'Interesting image.',
+    });
+
+    manager.stripProcessedImages('img:persist');
+
+    // Reload from disk to verify persistence
+    const reloaded = store.load('img:persist');
+    expect(reloaded).not.toBeNull();
+    const userMsg = reloaded!.messages.find(m => m.role === 'user');
+    expect(typeof userMsg!.content).toBe('string');
+    expect((userMsg!.content as string)).not.toContain('DDDD');
+  });
+
+  it('handles multiple images across multiple messages', () => {
+    const { manager } = makeManager(tmpDir);
+    manager.getOrCreate('img:multi', 'agent-a');
+
+    // First image
+    manager.addMessage('img:multi', {
+      role: 'user',
+      content: [
+        { type: 'text', text: 'Image 1' },
+        { type: 'image', imageBase64: 'E'.repeat(50_000), mimeType: 'image/jpeg' },
+      ],
+    });
+    manager.addMessage('img:multi', {
+      role: 'assistant',
+      content: 'Saw image 1.',
+    });
+
+    // Second image
+    manager.addMessage('img:multi', {
+      role: 'user',
+      content: [
+        { type: 'text', text: 'Image 2' },
+        { type: 'image', imageBase64: 'F'.repeat(60_000), mimeType: 'image/png' },
+        { type: 'image', imageBase64: 'G'.repeat(40_000), mimeType: 'image/webp' },
+      ],
+    });
+    manager.addMessage('img:multi', {
+      role: 'assistant',
+      content: 'Saw images 2 and 3.',
+    });
+
+    const result = manager.stripProcessedImages('img:multi');
+    expect(result).toBe(3); // 1 from first message + 2 from second
+
+    const history = manager.getHistory('img:multi');
+    const userMsgs = history.filter(m => m.role === 'user');
+    for (const msg of userMsgs) {
+      expect(typeof msg.content).toBe('string');
+    }
+  });
+});

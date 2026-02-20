@@ -308,6 +308,96 @@ export class SessionManager {
     void result; // result is used by Compactor internally; we acknowledge it here
   }
 
+  // ─── Strip Processed Images ──────────────────────────────────────────────────
+
+  /**
+   * Replace base64 image data in processed messages with lightweight text stubs.
+   *
+   * "Processed" means the model has already seen and responded to the image —
+   * the base64 is dead weight on every subsequent inference call.
+   *
+   * Strategy:
+   * - Walk backwards through history to find ContentPart[] messages with images
+   * - Only strip if a later assistant message exists (proof the model consumed it)
+   * - Replace the ContentPart[] with a plain text description
+   * - Recalculate token estimates and rewrite session to disk
+   *
+   * Returns the number of images stripped, or 0 if nothing changed.
+   */
+  stripProcessedImages(key: string): number {
+    const session = this.cache.get(key);
+    if (session === undefined) return 0;
+
+    let stripped = 0;
+    let sawAssistantResponse = false;
+
+    // Walk backwards: once we see an assistant message, any earlier image
+    // messages have been "consumed" by the model.
+    for (let i = session.messages.length - 1; i >= 0; i--) {
+      const msg = session.messages[i];
+
+      if (msg.role === 'assistant' && typeof msg.content === 'string' && msg.content.length > 0) {
+        sawAssistantResponse = true;
+        continue;
+      }
+
+      // Only strip images in messages the model has already responded to
+      if (!sawAssistantResponse) continue;
+
+      if (msg.role === 'user' && Array.isArray(msg.content)) {
+        const hasImage = msg.content.some((p) => p.type === 'image');
+        if (!hasImage) continue;
+
+        // Build a text summary of the stripped content
+        const textParts: string[] = [];
+        let imageCount = 0;
+        let totalImageBytes = 0;
+
+        for (const part of msg.content) {
+          if (part.type === 'text' && part.text) {
+            textParts.push(part.text);
+          } else if (part.type === 'image') {
+            imageCount++;
+            const b64Len = part.imageBase64?.length ?? 0;
+            const rawBytes = Math.floor(b64Len * 3 / 4);
+            totalImageBytes += rawBytes;
+            const sizeStr = rawBytes > 1024
+              ? `${(rawBytes / 1024).toFixed(0)}KB`
+              : `${rawBytes}B`;
+            textParts.push(`[Image: ${part.mimeType ?? 'image/jpeg'}, ~${sizeStr} — already analyzed]`);
+          }
+        }
+
+        // Replace content with plain text
+        const newContent = textParts.join('\n');
+        msg.content = newContent;
+
+        // Recalculate token estimate for this message
+        const newEstimate = this.estimator.estimate(newContent);
+        const oldEstimate = msg.tokenEstimate;
+        msg.tokenEstimate = newEstimate;
+
+        // Update running total
+        session.metadata.totalTokens += (newEstimate - oldEstimate);
+        stripped += imageCount;
+      }
+    }
+
+    if (stripped > 0) {
+      // Rewrite session to disk (images are gone from in-memory, persist that)
+      try {
+        this.store.save(key, session);
+        console.log(
+          `[session-manager] stripped ${stripped} processed image(s) from session ${key}`,
+        );
+      } catch (err) {
+        console.error(`[session-manager] failed to persist image-stripped session ${key}:`, err);
+      }
+    }
+
+    return stripped;
+  }
+
   // ─── Archive ─────────────────────────────────────────────────────────────────
 
   /**

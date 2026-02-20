@@ -27,6 +27,7 @@ type MockSessionManager = {
   getHistory: ReturnType<typeof vi.fn>;
   addMessage: ReturnType<typeof vi.fn>;
   updateTokenUsage: ReturnType<typeof vi.fn>;
+  stripProcessedImages: ReturnType<typeof vi.fn>;
 };
 
 function makeMockSessionManager(
@@ -47,6 +48,7 @@ function makeMockSessionManager(
       return full;
     }),
     updateTokenUsage: vi.fn(),
+    stripProcessedImages: vi.fn(() => 0),
   };
   return manager;
 }
@@ -662,6 +664,7 @@ describe('InferenceLoop streaming', () => {
         return full;
       }),
       updateTokenUsage: vi.fn(),
+      stripProcessedImages: vi.fn(() => 0),
       getTokenBudget: vi.fn(() => ({
         used: 85000, // Always reports 85K — over the 80K ceiling
         limit: 100000,
@@ -833,6 +836,7 @@ describe('InferenceLoop streaming', () => {
         return full;
       }),
       updateTokenUsage: vi.fn(),
+      stripProcessedImages: vi.fn(() => 0),
       getTokenBudget: vi.fn(() => ({
         used: 85000,
         limit: 100000,
@@ -903,6 +907,7 @@ describe('InferenceLoop streaming', () => {
         return full;
       }),
       updateTokenUsage: vi.fn(),
+      stripProcessedImages: vi.fn(() => 0),
       getTokenBudget: vi.fn(() => ({ used: 85000, limit: 100000, remaining: 15000 })),
     };
 
