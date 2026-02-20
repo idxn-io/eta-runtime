@@ -6,13 +6,16 @@
 
 export { MeshHubPlugin } from './hub.js';
 export { MeshSpokePlugin } from './spoke.js';
-export type { MeshTaskHandler } from './spoke.js';
+export type { MeshTaskHandler, MeshStreamTaskHandler } from './spoke.js';
 export { MeshMessageEvent, MeshPeerEvent } from './events.js';
 export { createMeshTools } from './tools.js';
 export { createServiceHandlers, createVoiceboxHandler } from './service-handler.js';
 export type { ServiceHandler, ServiceResult } from './service-handler.js';
 export { generateKeyPair, loadOrGenerateKeyPair, signChallenge, verifyChallenge, generateChallenge } from './crypto.js';
 export type { MeshKeyPair } from './crypto.js';
+export { createStreamServer, type StreamServer } from './stream-server.js';
+export { connectToStream, type StreamConnection } from './stream-client.js';
+export type { StreamFrame, StreamControlFrame, StreamTextFrame } from './stream-server.js';
 export type {
   MeshHubConfig,
   MeshSpokeConfig,
@@ -21,9 +24,11 @@ export type {
   MeshActions,
   PeerInfo,
   TaskRequestPayload,
+  TaskAcceptPayload,
   TaskProgressPayload,
   TaskCompletePayload,
   TaskFailedPayload,
+  StreamOfferPayload,
   InferenceRequestPayload,
   InferenceResultPayload,
   FileOfferPayload,
