@@ -248,6 +248,19 @@ export interface MeshHubConfig {
   allowRegistration?: boolean;
 }
 
+/**
+ * A local service that the spoke can proxy task requests to.
+ * The spoke's task handler routes matching taskTypes to the service's HTTP API.
+ */
+export interface MeshServiceConfig {
+  /** Service identifier (e.g. 'voicebox') */
+  id: string;
+  /** Base URL of the local HTTP API */
+  baseUrl: string;
+  /** Task types this service handles (e.g. ['tts', 'stt', 'voice-profiles']) */
+  taskTypes: string[];
+}
+
 export interface MeshSpokeConfig {
   type: 'mesh-spoke';
   enabled?: boolean;
@@ -263,6 +276,8 @@ export interface MeshSpokeConfig {
   capabilities: string[];
   /** Reconnect interval in ms (default 5000) */
   reconnectIntervalMs?: number;
+  /** Local services this spoke can proxy to */
+  services?: MeshServiceConfig[];
 }
 
 // ─── MeshActions ───────────────────────────────────────────────────────────────

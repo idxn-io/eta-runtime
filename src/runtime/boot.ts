@@ -52,6 +52,7 @@ import {
   ChannelManager,
   createMeshTools,
   createChannelTools,
+  createServiceHandlers,
 } from '../channels/index.js';
 import type { ChannelPlugin, MeshActions } from '../channels/index.js';
 import type { ChannelActions } from '../channels/types.js';
@@ -59,6 +60,7 @@ import { AgentRuntime } from './agent-runtime.js';
 import { CommandRouter } from './command-router.js';
 import { ContextBuilder } from './context-builder.js';
 import type { AgentConfig, ChannelConfig } from './types.js';
+import type { MeshSpokeChannelConfig } from './config-types.js';
 import { VoiceTranscriber } from '../voice/index.js';
 import { JobStore, Scheduler, createCronTools } from '../scheduler/index.js';
 import type { CronJobDefinition, SchedulerConfig } from '../scheduler/index.js';
@@ -363,8 +365,29 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
 
     // Wire up task handler for spoke instances
     if (meshChannel instanceof MeshSpokePlugin) {
+      // Build service handlers from spoke config
+      const spokeConfig = config.channels?.find(
+        (c) => c.type === 'mesh-spoke',
+      ) as MeshSpokeChannelConfig | undefined;
+      const serviceHandlers = spokeConfig?.services
+        ? createServiceHandlers(spokeConfig.services as import('../channels/mesh/types.js').MeshServiceConfig[])
+        : [];
+      const serviceTaskMap = new Map<string, (typeof serviceHandlers)[0]>();
+      for (const handler of serviceHandlers) {
+        for (const tt of handler.taskTypes) {
+          serviceTaskMap.set(tt, handler);
+          console.log(`[boot] service "${handler.id}" registered for task type: ${tt}`);
+        }
+      }
+
       meshChannel.setTaskHandler(async (taskType, params) => {
         const startTime = Date.now();
+
+        // Check service handlers first
+        const serviceHandler = serviceTaskMap.get(taskType);
+        if (serviceHandler) {
+          return serviceHandler.handle(taskType, params);
+        }
 
         if (taskType === 'inference') {
           // Direct inference via ModelRouter
@@ -388,10 +411,15 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
         }
 
         if (taskType === 'status') {
+          const serviceList = serviceHandlers.map((h) => ({
+            id: h.id,
+            taskTypes: h.taskTypes,
+          }));
           return {
             result: {
               peerId: config.id ?? 'spoke',
               model: config.model,
+              services: serviceList,
               uptimeMs: Date.now() - startTime,
             },
             durationMs: Date.now() - startTime,
@@ -400,7 +428,7 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
 
         throw new Error(`unsupported task type: ${taskType}`);
       });
-      console.log('[boot] mesh spoke task handler wired to ModelRouter');
+      console.log(`[boot] mesh spoke task handler wired (${serviceHandlers.length} service handler(s))`);
     }
   }
 

@@ -20,7 +20,7 @@ export { ShortwaveChannelPlugin } from './shortwave/index.js';
 export type { ShortwaveChannelConfig } from './shortwave/index.js';
 
 // ─── Mesh (cross-instance) channel ──────────────────────────────────────────
-export { MeshHubPlugin, MeshSpokePlugin, MeshMessageEvent, MeshPeerEvent, createMeshTools } from './mesh/index.js';
+export { MeshHubPlugin, MeshSpokePlugin, MeshMessageEvent, MeshPeerEvent, createMeshTools, createServiceHandlers } from './mesh/index.js';
 export type { MeshHubConfig, MeshSpokeConfig, MeshActions, MeshMessage, PeerInfo } from './mesh/index.js';
 
 // ─── Channel manager + tools ────────────────────────────────────────────────

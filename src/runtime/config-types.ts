@@ -71,6 +71,12 @@ export interface MeshHubChannelConfig extends BaseChannelConfig {
   allowRegistration?: boolean;
 }
 
+export interface MeshSpokeServiceConfig {
+  id: string;
+  baseUrl: string;
+  taskTypes: string[];
+}
+
 export interface MeshSpokeChannelConfig extends BaseChannelConfig {
   type: 'mesh-spoke';
   hubUrl: string;
@@ -79,6 +85,7 @@ export interface MeshSpokeChannelConfig extends BaseChannelConfig {
   hubPublicKey?: string;
   capabilities: string[];
   reconnectIntervalMs?: number;
+  services?: MeshSpokeServiceConfig[];
 }
 
 export type ChannelConfig =
