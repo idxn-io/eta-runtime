@@ -1,29 +1,38 @@
 /**
  * src/sessions/compactor.ts
  *
- * v2 compaction strategy for Eta sessions.
+ * v3 compaction strategy for Eta sessions.
  *
  * Key insight: In agent sessions, 90-95% of token usage is tool call/result
  * pairs (exec outputs, file reads, search results). The model processes these,
  * produces a text response, and the raw tool output is never needed again.
  *
+ * CRITICAL (v3): Processed tool sequences are DELETED entirely — no stubs.
+ * v2 left "[Tool: exec(...) — N tokens compacted]" stubs as assistant messages.
+ * The model learned this pattern and began generating fake stubs as text output
+ * instead of making real tool calls — a compaction-induced hallucination bug.
+ * Stubs are indistinguishable from model text, so the model mimics them.
+ * Fix: just drop the tool sequences. The model's text response that followed
+ * already captured the meaningful output. No trace = no mimicry.
+ *
  * Strategy:
  * 1. Separate system prompt (first message if role=system)
- * 2. **Collapse processed tool pairs to stubs** — once the model has responded
- *    with a text message after a tool sequence, the full tool I/O is replaced
- *    with a compact stub: "[Used read on compactor.ts — 180 lines, 4800 tokens]"
+ * 2. **Delete processed tool sequences** — once the model has responded
+ *    with a text message after a tool sequence, the full tool I/O is removed.
+ *    Only the model's text responses and user messages survive.
  * 3. Walk messages newest-to-oldest within the overhead-aware budget
  * 4. Summarise everything that didn't make the cut via a cheap model call
  * 5. Reassemble: [system?, summary, ...preserved]
  * 6. Emit SessionCompactedEvent
  *
- * Tool collapsing is the primary compaction mechanism. The budget walk + summary
- * is a secondary safety net for long sessions where even the stubs accumulate.
+ * Tool deletion is the primary compaction mechanism. The budget walk + summary
+ * is a secondary safety net for long sessions.
  *
  * What NOT to do here:
  * - No significance scoring (M12)
  * - No agent review of the summary (M12)
  * - No embedding-based recall (M10)
+ * - NO STUBS — never put tool-like text in assistant messages
  */
 
 import { EventBus, messageToText } from '../core/index.js';
@@ -75,19 +84,23 @@ export class Compactor {
 
     const originalCount = body.length;
 
-    // ── Step 2: Collapse processed tool pairs ───────────────────────────────
+    // ── Step 2: Delete processed tool sequences ──────────────────────────────
     //
     // A "processed" tool sequence is:
     //   assistant(toolCalls) → tool(toolResults) → ... → assistant(text, no toolCalls)
     //                                                  or user (new turn)
     //
     // The final assistant text or next user message proves the model already
-    // consumed the tool results. The full tool I/O can be replaced with stubs.
+    // consumed the tool results. The full tool I/O is DELETED — no stubs.
+    //
+    // v2 left stubs like "[Tool: exec(...) — N tokens compacted]" which the
+    // model learned to mimic, generating fake tool outputs as text instead of
+    // making real tool calls. Deleting entirely prevents this.
     //
     // We preserve the LAST tool sequence (the one the model might still be
     // mid-processing) and all conversation messages.
 
-    body = this.collapseProcessedTools(body);
+    body = this.deleteProcessedTools(body);
 
     // ── Step 3: Budget walk ─────────────────────────────────────────────────
     //
@@ -162,22 +175,30 @@ export class Compactor {
     return result;
   }
 
-  // ─── Tool Collapsing ────────────────────────────────────────────────────────
+  // ─── Tool Deletion ───────────────────────────────────────────────────────────
 
   /**
-   * Replace processed tool call/result pairs with lightweight stubs.
+   * Delete processed tool call/result sequences entirely.
    *
    * Walks the message list and identifies "processed" tool sequences — where
    * the model made tool calls, received results, and then produced a text
-   * response (proving it consumed the results). The full tool I/O is replaced
-   * with a single assistant message containing a brief stub.
+   * response (proving it consumed the results). The full tool I/O is REMOVED.
+   *
+   * NO STUBS ARE LEFT. v2 left stubs like "[Tool: exec(...) — N tokens compacted]"
+   * as assistant-role messages. The model learned this pattern and began generating
+   * fake tool output as text instead of making real tool calls. This was a
+   * compaction-induced hallucination that resulted in the model confidently
+   * reporting fabricated command outputs. Deleting entirely prevents mimicry.
+   *
+   * The model's text response that followed the tool sequence already captures
+   * the meaningful information. The raw tool I/O is dead weight.
    *
    * The most recent unprocessed tool sequence is kept intact (the model may
    * still need those results for its current reasoning).
    *
    * Returns a new array — does not mutate the input.
    */
-  private collapseProcessedTools(body: SessionMessage[]): SessionMessage[] {
+  private deleteProcessedTools(body: SessionMessage[]): SessionMessage[] {
     // First pass: identify tool sequence boundaries.
     // A sequence is: assistant(toolCalls) [→ tool]* → terminal
     // where terminal = assistant(text, no toolCalls) or user message.
@@ -187,10 +208,6 @@ export class Compactor {
       startIdx: number;
       /** Index of the last tool result message in this sequence */
       endIdx: number;
-      /** Tool calls made in this sequence */
-      calls: Array<{ name: string; args: Record<string, unknown> }>;
-      /** Token count of the full sequence (assistant + tool messages) */
-      totalTokens: number;
       /** Whether a text response or user message follows (= model consumed results) */
       processed: boolean;
     }
@@ -206,8 +223,6 @@ export class Compactor {
         const seq: ToolSequence = {
           startIdx: i,
           endIdx: i,
-          calls: msg.toolCalls.map(tc => ({ name: tc.name, args: tc.arguments })),
-          totalTokens: msg.tokenEstimate,
           processed: false,
         };
 
@@ -215,7 +230,6 @@ export class Compactor {
         let j = i + 1;
         while (j < body.length && body[j].role === 'tool') {
           seq.endIdx = j;
-          seq.totalTokens += body[j].tokenEstimate;
           j++;
         }
 
@@ -228,8 +242,6 @@ export class Compactor {
           if (next.role === 'user') {
             seq.processed = true;
           } else if (next.role === 'assistant') {
-            // Any assistant message after tool results means the model processed them.
-            // It either responded with text OR made more tool calls (chaining).
             seq.processed = true;
           }
         }
@@ -243,115 +255,21 @@ export class Compactor {
       }
     }
 
-    // If no sequences found, nothing to collapse
+    // If no sequences found, nothing to delete
     if (sequences.length === 0) return body;
 
-    // Second pass: rebuild the message list, replacing processed sequences with stubs.
-    const result: SessionMessage[] = [];
-    let bodyIdx = 0;
-
+    // Build a set of indices to delete
+    const toDelete = new Set<number>();
     for (const seq of sequences) {
-      // Copy everything before this sequence
-      while (bodyIdx < seq.startIdx) {
-        result.push(body[bodyIdx]);
-        bodyIdx++;
-      }
-
       if (seq.processed) {
-        // Replace with a stub
-        const stub = this.buildToolStub(seq.calls, seq.totalTokens);
-        result.push(stub);
-      } else {
-        // Keep the full sequence (most recent, unprocessed)
         for (let k = seq.startIdx; k <= seq.endIdx; k++) {
-          result.push(body[k]);
+          toDelete.add(k);
         }
       }
-
-      bodyIdx = seq.endIdx + 1;
     }
 
-    // Copy anything remaining after the last sequence
-    while (bodyIdx < body.length) {
-      result.push(body[bodyIdx]);
-      bodyIdx++;
-    }
-
-    return result;
-  }
-
-  /**
-   * Build a compact stub message summarizing a tool sequence.
-   *
-   * Format: "[Used tool1(key_arg), tool2(key_arg) — N tokens recovered]"
-   * The stub preserves WHAT was done but not the raw output.
-   */
-  private buildToolStub(
-    calls: Array<{ name: string; args: Record<string, unknown> }>,
-    totalTokens: number,
-  ): SessionMessage {
-    const callSummaries = calls.map(c => {
-      const keyArg = this.extractKeyArg(c.name, c.args);
-      return keyArg ? `${c.name}(${keyArg})` : c.name;
-    });
-
-    // Deduplicate repeated tool names for readability
-    // e.g. "exec, exec, exec" → "exec ×3"
-    const counts = new Map<string, number>();
-    for (const s of callSummaries) {
-      counts.set(s, (counts.get(s) ?? 0) + 1);
-    }
-    const deduped = [...counts.entries()].map(([name, count]) =>
-      count > 1 ? `${name} ×${count}` : name,
-    );
-
-    const text = `[Tool: ${deduped.join(', ')} — ${totalTokens} tokens compacted]`;
-
-    return {
-      id: crypto.randomUUID(),
-      role: 'assistant',
-      content: text,
-      timestamp: Date.now(),
-      tokenEstimate: this.estimator.estimate(text),
-    };
-  }
-
-  /**
-   * Extract the most informative argument from a tool call for the stub.
-   * Returns a short string, or null if no good candidate.
-   */
-  private extractKeyArg(toolName: string, args: Record<string, unknown>): string | null {
-    // Map of tool names to their most informative argument
-    const keyArgMap: Record<string, string[]> = {
-      exec: ['command'],
-      read: ['path'],
-      write: ['path'],
-      edit: ['path'],
-      web_search: ['query'],
-      web_fetch: ['url'],
-      pty_send: ['name', 'input'],
-      pty_read: ['name'],
-      pty_create: ['name'],
-      memory_read: ['path'],
-      memory_write: ['path'],
-      memory_search: ['query'],
-      message: ['action', 'target'],
-      image: ['path', 'url'],
-      subagent_spawn: ['label'],
-    };
-
-    const candidates = keyArgMap[toolName] ?? Object.keys(args).slice(0, 1);
-
-    for (const key of candidates) {
-      const val = args[key];
-      if (val !== undefined && val !== null) {
-        const str = String(val);
-        // Truncate long values (e.g. long commands)
-        return str.length > 60 ? str.slice(0, 57) + '...' : str;
-      }
-    }
-
-    return null;
+    // Rebuild the message list, skipping deleted indices
+    return body.filter((_, idx) => !toDelete.has(idx));
   }
 
   // ─── Summary Generation ───────────────────────────────────────────────────────

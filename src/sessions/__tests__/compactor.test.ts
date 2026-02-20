@@ -1,11 +1,15 @@
 /**
  * src/sessions/__tests__/compactor.test.ts
  *
- * Tests for the Compactor v1 strategy.
+ * Tests for the Compactor v3 strategy (stub-free).
+ *
+ * v3 DELETES processed tool sequences entirely — no stubs.
+ * v2 left stubs like "[Tool: exec(...) — N tokens compacted]" which the model
+ * learned to mimic, generating fake tool outputs instead of making real calls.
  *
  * The ModelRouter is mocked — no real API calls.
  * We verify the structural guarantees: preserved messages stay, old messages
- * are replaced by a summary, token counts drop.
+ * are replaced by a summary, token counts drop, NO STUBS in output.
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -294,16 +298,17 @@ function makeToolResultMessage(
   };
 }
 
-describe('Compactor — tool collapsing', () => {
+describe('Compactor — tool deletion (v3, no stubs)', () => {
   let bus: EventBus;
 
   beforeEach(() => {
     bus = new EventBus();
   });
 
-  it('collapses processed tool pairs to stubs', async () => {
+  it('deletes processed tool pairs entirely — no stubs', async () => {
     // Pattern: user → assistant(tool) → tool_result → assistant(text)
-    // The tool pair should be collapsed since the text response proves consumption.
+    // The tool pair should be DELETED since the text response proves consumption.
+    // v2 left stubs; v3 leaves nothing — prevents hallucination mimicry.
     const compactor = new Compactor(bus, makeConfig({ contextWindow: 10000 }));
 
     const messages = [
@@ -325,7 +330,7 @@ describe('Compactor — tool collapsing', () => {
 
     await compactor.compact(session, router);
 
-    // The 2000-token tool result should be collapsed to a small stub
+    // The 2000-token tool result should be deleted entirely
     const totalTokens = session.messages.reduce((s, m) => s + m.tokenEstimate, 0);
     expect(totalTokens).toBeLessThan(500); // way less than the 2060 original
     // The user message and assistant text should be preserved
@@ -336,8 +341,13 @@ describe('Compactor — tool collapsing', () => {
     expect(textContents.some(c => c.includes('Here is what the compactor does'))).toBe(true);
     // The raw tool result should NOT be preserved
     expect(textContents.some(c => c.includes('500 lines of code'))).toBe(false);
-    // A stub should exist mentioning the tool name
-    expect(textContents.some(c => c.includes('read(compactor.ts)'))).toBe(true);
+    // NO STUBS — the critical v3 invariant
+    expect(textContents.some(c => c.includes('Tool:'))).toBe(false);
+    expect(textContents.some(c => c.includes('compacted'))).toBe(false);
+    // No tool-role messages should remain
+    expect(session.messages.filter(m => m.role === 'tool')).toHaveLength(0);
+    // No assistant messages with toolCalls should remain
+    expect(session.messages.filter(m => m.toolCalls && m.toolCalls.length > 0)).toHaveLength(0);
   });
 
   it('preserves the most recent unprocessed tool sequence', async () => {
@@ -370,7 +380,7 @@ describe('Compactor — tool collapsing', () => {
     expect(toolMsg!.tokenEstimate).toBe(1500);
   });
 
-  it('collapses multi-tool calls into a single stub', async () => {
+  it('deletes multi-tool calls entirely', async () => {
     const compactor = new Compactor(bus, makeConfig({ contextWindow: 10000 }));
 
     const messages = [
@@ -398,14 +408,15 @@ describe('Compactor — tool collapsing', () => {
 
     await compactor.compact(session, router);
 
-    // Both tool calls should be in one stub
-    const stubMsg = session.messages.find(m =>
-      messageToText(m.content).includes('Tool:'),
-    );
-    expect(stubMsg).toBeDefined();
-    // Should mention both exec calls (possibly deduplicated)
-    const stubText = messageToText(stubMsg!.content);
-    expect(stubText).toContain('exec');
+    // Tool sequence deleted — only user message and text response remain
+    const nonSystem = session.messages.filter(m => m.role !== 'system');
+    expect(nonSystem).toHaveLength(2); // user + assistant text
+    expect(messageToText(nonSystem[0].content)).toContain('Find the PTY files');
+    expect(messageToText(nonSystem[1].content)).toContain('Found the PTY files');
+    // No stubs anywhere
+    const allText = session.messages.map(m => messageToText(m.content)).join(' ');
+    expect(allText).not.toContain('Tool:');
+    expect(allText).not.toContain('compacted');
   });
 
   it('collapses chained tool sequences (tool → more tools → text)', async () => {
@@ -491,13 +502,16 @@ describe('Compactor — tool collapsing', () => {
 
     const compactedTotal = session.messages.reduce((s, m) => s + m.tokenEstimate, 0);
 
-    // Should achieve at least 80% reduction
+    // Should achieve at least 80% reduction (even better now — no stubs at all)
     expect(compactedTotal).toBeLessThan(originalTotal * 0.2);
     // User messages and final text should survive
     const texts = session.messages.map(m => messageToText(m.content));
     expect(texts.some(t => t.includes('Implement the feature'))).toBe(true);
     expect(texts.some(t => t.includes('Feature implemented'))).toBe(true);
     expect(texts.some(t => t.includes('now test it'))).toBe(true);
+    // NO stubs — nothing for the model to mimic
+    expect(texts.some(t => t.includes('Tool:'))).toBe(false);
+    expect(texts.some(t => t.includes('compacted'))).toBe(false);
   });
 });
 
