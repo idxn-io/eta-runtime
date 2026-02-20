@@ -144,6 +144,21 @@ export interface BotLike {
     deleteMessage(chatId: number, messageId: number): Promise<unknown>;
     getFile(fileId: string): Promise<{ file_path?: string }>;
     sendChatAction(chatId: number, action: string): Promise<unknown>;
+    sendVoice(
+      chatId: number,
+      voice: unknown,
+      other?: Record<string, unknown>,
+    ): Promise<{ message_id: number }>;
+    sendAudio(
+      chatId: number,
+      audio: unknown,
+      other?: Record<string, unknown>,
+    ): Promise<{ message_id: number }>;
+    sendDocument(
+      chatId: number,
+      document: unknown,
+      other?: Record<string, unknown>,
+    ): Promise<{ message_id: number }>;
   };
   /** Register a typed message handler */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any

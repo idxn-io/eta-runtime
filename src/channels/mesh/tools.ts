@@ -11,8 +11,65 @@
  *   mesh_task    — delegate a task to a peer and wait for completion
  */
 
+import { writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import type { ToolDefinition, ToolContext } from '../../tools/types.js';
 import type { MeshActions, TaskRequestPayload } from './types.js';
+
+/**
+ * Binary extraction directory. Audio/binary results from mesh tasks
+ * are written here so they never enter conversation context.
+ */
+const BINARY_DIR = join(tmpdir(), 'eta-mesh-binary');
+
+/**
+ * Walk an object tree and replace any `{ _binary: true, data: "...", contentType: "..." }`
+ * nodes with `{ _file: "/path/to/file", contentType: "...", sizeBytes: N }`.
+ *
+ * This prevents base64 audio/binary from entering the conversation messages,
+ * which would burn enormous token counts (700k+ for a single TTS result).
+ */
+function extractBinaryPayloads(obj: unknown, prefix: string): unknown {
+  if (obj === null || obj === undefined || typeof obj !== 'object') return obj;
+  if (Array.isArray(obj)) return obj.map((item, i) => extractBinaryPayloads(item, `${prefix}-${i}`));
+
+  const record = obj as Record<string, unknown>;
+
+  // Is this a binary node from the service handler?
+  if (record._binary === true && typeof record.data === 'string') {
+    if (!existsSync(BINARY_DIR)) {
+      mkdirSync(BINARY_DIR, { recursive: true });
+    }
+
+    const contentType = (record.contentType as string) ?? 'application/octet-stream';
+    const ext = contentType.startsWith('audio/wav') ? '.wav'
+      : contentType.startsWith('audio/ogg') ? '.ogg'
+      : contentType.startsWith('audio/mpeg') ? '.mp3'
+      : contentType.startsWith('audio/') ? '.audio'
+      : contentType === 'application/zip' ? '.zip'
+      : '.bin';
+
+    const filename = `${prefix}-${Date.now()}${ext}`;
+    const filePath = join(BINARY_DIR, filename);
+
+    const buf = Buffer.from(record.data as string, 'base64');
+    writeFileSync(filePath, buf);
+
+    return {
+      _file: filePath,
+      contentType,
+      sizeBytes: buf.byteLength,
+    };
+  }
+
+  // Recurse into nested objects
+  const result: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    result[key] = extractBinaryPayloads(value, `${prefix}-${key}`);
+  }
+  return result;
+}
 
 export function createMeshTools(
   getMeshActions: () => MeshActions | null,
@@ -190,12 +247,19 @@ export function createMeshTools(
           timeoutMs,
         );
 
+        // Extract binary payloads (audio, zip, etc.) to temp files.
+        // This prevents base64 data from entering conversation context.
+        const cleanPayload = extractBinaryPayloads(
+          reply.payload,
+          `task-${taskPayload.taskId}`,
+        );
+
         return {
           status: 'success',
           data: {
             taskStatus: reply.type,
             taskId: taskPayload.taskId,
-            payload: reply.payload,
+            payload: cleanPayload,
           },
         };
       } catch (err) {

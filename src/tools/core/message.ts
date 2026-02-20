@@ -45,20 +45,22 @@ export function createMessageTool(
       'Lets the agent initiate outbound messages without waiting for an inbound event. ' +
       'Default channel: "telegram". ' +
       'Actions: send (new message), react (emoji reaction), reply (threaded reply), ' +
-      'delete (remove a message), edit (update message text).',
+      'delete (remove a message), edit (update message text), ' +
+      'sendFile (send audio/document/voice file from disk path).',
     parameters: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: ['send', 'react', 'reply', 'delete', 'edit'],
+          enum: ['send', 'react', 'reply', 'delete', 'edit', 'sendFile'],
           description:
             'The operation to perform. ' +
             '"send": send a new message to target. ' +
             '"react": add an emoji reaction to a message. ' +
             '"reply": reply to a specific message. ' +
             '"delete": delete a message. ' +
-            '"edit": edit the text of a previously sent message.',
+            '"edit": edit the text of a previously sent message. ' +
+            '"sendFile": send a file (audio/voice/document) from a local disk path.',
         },
         channel: {
           type: 'string',
@@ -97,6 +99,26 @@ export function createMessageTool(
           type: 'string',
           description:
             'Message ID to quote/reply-to within a "send" action (optional)',
+        },
+        filePath: {
+          type: 'string',
+          description:
+            'Absolute path to a file on disk (required for "sendFile" action)',
+        },
+        fileType: {
+          type: 'string',
+          enum: ['voice', 'audio', 'document'],
+          description:
+            'How to send the file: "voice" (plays inline), "audio" (with metadata), ' +
+            '"document" (generic). Default: "audio". (for "sendFile" action)',
+        },
+        caption: {
+          type: 'string',
+          description: 'Caption text for the file (optional, for "sendFile" action)',
+        },
+        duration: {
+          type: 'number',
+          description: 'Duration in seconds for audio/voice files (optional, for "sendFile" action)',
         },
         buttons: {
           type: 'array',
@@ -258,10 +280,48 @@ export function createMessageTool(
           }
         }
 
+        case 'sendFile': {
+          const target = params['target'] as string | undefined;
+          const filePath = params['filePath'] as string | undefined;
+
+          if (!target) {
+            return { status: 'error', error: '"sendFile" action requires "target" (chat ID)' };
+          }
+          if (!filePath) {
+            return { status: 'error', error: '"sendFile" action requires "filePath" (absolute path to file)' };
+          }
+
+          if (!channelActions.sendFile) {
+            return {
+              status: 'error',
+              error: `Channel '${channel}' does not support file sending`,
+            };
+          }
+
+          const fileType = params['fileType'] as 'voice' | 'audio' | 'document' | undefined;
+          const caption = params['caption'] as string | undefined;
+          const duration = params['duration'] as number | undefined;
+          const silent = params['silent'] as boolean | undefined;
+          const replyTo = params['replyTo'] as string | undefined;
+
+          try {
+            const result = await channelActions.sendFile(target, filePath, {
+              type: fileType,
+              caption,
+              duration,
+              silent,
+              replyTo,
+            });
+            return { status: 'success', data: result };
+          } catch (err) {
+            return { status: 'error', error: String(err) };
+          }
+        }
+
         default:
           return {
             status: 'error',
-            error: `Unknown action '${action}'. Valid actions: send, react, reply, delete, edit`,
+            error: `Unknown action '${action}'. Valid actions: send, react, reply, delete, edit, sendFile`,
           };
       }
     },

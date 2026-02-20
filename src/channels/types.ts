@@ -60,6 +60,24 @@ export interface ChannelActions {
   delete?(messageId: string, chatId: string): Promise<void>;
   /** Edit a sent message */
   edit?(messageId: string, chatId: string, content: string): Promise<void>;
+  /** Send a file (audio, image, document) to a chat */
+  sendFile?(target: string, filePath: string, options?: SendFileOptions): Promise<SendResult>;
+}
+
+/**
+ * Options for sending a file proactively.
+ */
+export interface SendFileOptions {
+  /** File type hint — determines how Telegram renders it */
+  type?: 'voice' | 'audio' | 'document';
+  /** Caption text */
+  caption?: string;
+  /** Duration in seconds (for audio/voice) */
+  duration?: number;
+  /** Send silently */
+  silent?: boolean;
+  /** Reply to this message ID */
+  replyTo?: string;
 }
 
 // ─── Capabilities ─────────────────────────────────────────────────────────────

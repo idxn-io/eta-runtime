@@ -48,6 +48,9 @@ interface MockBotApi {
   deleteMessage: Mock;
   getFile: Mock;
   sendChatAction: Mock;
+  sendVoice: Mock;
+  sendAudio: Mock;
+  sendDocument: Mock;
 }
 
 interface MockBot extends BotLike {
@@ -79,6 +82,15 @@ function createMockBot(): MockBot {
       .mockResolvedValue({ file_path: 'voice/file_1.oga' }),
     deleteMessage: vi.fn().mockResolvedValue(true),
     sendChatAction: vi.fn().mockResolvedValue(true),
+    sendVoice: vi.fn().mockImplementation(() =>
+      Promise.resolve({ message_id: ++messageIdCounter }),
+    ),
+    sendAudio: vi.fn().mockImplementation(() =>
+      Promise.resolve({ message_id: ++messageIdCounter }),
+    ),
+    sendDocument: vi.fn().mockImplementation(() =>
+      Promise.resolve({ message_id: ++messageIdCounter }),
+    ),
   };
 
   const bot: MockBot = {

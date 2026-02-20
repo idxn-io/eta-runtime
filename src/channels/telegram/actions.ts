@@ -15,7 +15,10 @@
  *   Error rather than crashing the agent or leaving the tool call unanswered.
  */
 
-import type { ChannelActions, SendOptions, SendResult } from '../types.js';
+import { createReadStream } from 'node:fs';
+import { stat } from 'node:fs/promises';
+import { InputFile } from 'grammy';
+import type { ChannelActions, SendOptions, SendResult, SendFileOptions } from '../types.js';
 import type { BotLike } from './plugin.js';
 
 // ─── TelegramActions ──────────────────────────────────────────────────────────
@@ -177,5 +180,65 @@ export class TelegramActions implements ChannelActions {
     } catch (err) {
       throw new Error(`Telegram editMessageText failed: ${String(err)}`);
     }
+  }
+
+  /**
+   * Send a file (audio, voice, document) to a Telegram chat.
+   *
+   * @param target   Telegram chat ID as a string (numeric)
+   * @param filePath Absolute path to the file on disk
+   * @param options  File type, caption, duration, etc.
+   */
+  async sendFile(target: string, filePath: string, options?: SendFileOptions): Promise<SendResult> {
+    const chatId = parseInt(target, 10);
+    if (isNaN(chatId)) {
+      throw new Error(`Invalid Telegram chat ID: '${target}' — must be a numeric string`);
+    }
+
+    // Verify file exists
+    try {
+      await stat(filePath);
+    } catch {
+      throw new Error(`File not found: ${filePath}`);
+    }
+
+    const fileType = options?.type ?? 'audio';
+    const other: Record<string, unknown> = {};
+
+    if (options?.caption) other['caption'] = options.caption;
+    if (options?.duration) other['duration'] = options.duration;
+    if (options?.silent) other['disable_notification'] = true;
+    if (options?.replyTo) {
+      const replyMsgId = parseInt(options.replyTo, 10);
+      if (!isNaN(replyMsgId)) {
+        other['reply_parameters'] = { message_id: replyMsgId };
+      }
+    }
+
+    const inputFile = new InputFile(createReadStream(filePath));
+
+    let result: { message_id: number };
+    try {
+      switch (fileType) {
+        case 'voice':
+          result = await this.bot.api.sendVoice(chatId, inputFile, other);
+          break;
+        case 'audio':
+          result = await this.bot.api.sendAudio(chatId, inputFile, other);
+          break;
+        case 'document':
+        default:
+          result = await this.bot.api.sendDocument(chatId, inputFile, other);
+          break;
+      }
+    } catch (err) {
+      throw new Error(`Telegram sendFile (${fileType}) failed: ${String(err)}`);
+    }
+
+    return {
+      messageId: result.message_id.toString(),
+      chatId: target,
+      timestamp: Date.now(),
+    };
   }
 }
