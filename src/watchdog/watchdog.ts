@@ -22,6 +22,8 @@ import type { RecoveryInfo, ModuleLoadJournalEntry } from './types.js';
 
 const HEARTBEAT_STALE_MS = 180_000; // 3 min — runtime writes heartbeat every 60s
 const HEARTBEAT_CHECK_MS = 30_000;  // poll heartbeat every 30s
+const RSS_CHECK_MS       = 30_000;  // poll /proc RSS every 30s
+const DEFAULT_RSS_LIMIT_MB = 2048;  // 2GB default
 
 // ─── CLI ──────────────────────────────────────────────────────────────────────
 
@@ -32,6 +34,8 @@ export interface WatchdogOptions {
   sessionsDir: string;
   maxRestarts: number;
   windowMs: number;
+  /** RSS limit in MB — kill process if exceeded. Default 2048 (2GB). */
+  rssLimitMB: number;
 }
 
 export function parseArgs(argv: string[]): WatchdogOptions {
@@ -39,13 +43,15 @@ export function parseArgs(argv: string[]): WatchdogOptions {
   let entryPath = path.join(homeDir, '.eta', 'eta.js');
   let sessionsDir = path.join(homeDir, '.eta', 'sessions');
   let maxRestarts = 5, windowMs = 600_000;
+  let rssLimitMB = DEFAULT_RSS_LIMIT_MB;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--entry' && argv[i + 1])              entryPath = path.resolve(argv[++i]!);
     else if (argv[i] === '--sessions-dir' && argv[i + 1])  sessionsDir = path.resolve(argv[++i]!);
     else if (argv[i] === '--max-restarts' && argv[i + 1])  maxRestarts = parseInt(argv[++i]!, 10);
     else if (argv[i] === '--restart-window' && argv[i + 1]) windowMs = parseInt(argv[++i]!, 10) * 1_000;
+    else if (argv[i] === '--rss-limit' && argv[i + 1])     rssLimitMB = parseInt(argv[++i]!, 10);
   }
-  return { entryPath, sessionsDir, maxRestarts, windowMs };
+  return { entryPath, sessionsDir, maxRestarts, windowMs, rssLimitMB };
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -86,7 +92,15 @@ export interface HealthSnapshot {
   };
 }
 
-const RSS_LIMIT_MB = 2048; // Kill if RSS exceeds 2GB
+/** Read RSS directly from /proc/PID/status. Returns MB or null on failure. */
+export function readProcRSS(pid: number): number | null {
+  try {
+    const status = fs.readFileSync(`/proc/${pid}/status`, 'utf-8');
+    const match = status.match(/^VmRSS:\s+(\d+)\s+kB$/m);
+    if (!match?.[1]) return null;
+    return Math.round(parseInt(match[1], 10) / 1024);
+  } catch { return null; } // process gone, /proc unavailable, etc.
+}
 
 /** Read the health snapshot file. Returns null if absent or unparseable. */
 export function readHealthSnapshot(sessionsDir: string): HealthSnapshot | null {
@@ -96,14 +110,7 @@ export function readHealthSnapshot(sessionsDir: string): HealthSnapshot | null {
   } catch { return null; }
 }
 
-/** True if the runtime's RSS exceeds the safety limit. */
-export function isMemoryExcessive(sessionsDir: string): boolean {
-  const snapshot = readHealthSnapshot(sessionsDir);
-  if (!snapshot) return false;
-  // Only act on recent snapshots (< 10 min old) to avoid stale reads
-  if (Date.now() - snapshot.timestamp > 600_000) return false;
-  return snapshot.memory.rssMB > RSS_LIMIT_MB;
-}
+
 
 function fmtExit(code: number | null, signal: string | null): string {
   return `code=${code ?? 'null'} signal=${signal ?? 'none'}`;
@@ -257,7 +264,6 @@ export async function run(opts: WatchdogOptions): Promise<void> {
     console.log(`[watchdog] runtime pid=${child.pid}`);
 
     // Heartbeat monitor — kill child if it stops writing the heartbeat file
-    // Also checks memory usage via .health.json — kills if RSS exceeds limit
     // Also checks for restart request sentinel file
     let oomKilled = false;
     let restartRequested = false;
@@ -280,22 +286,40 @@ export async function run(opts: WatchdogOptions): Promise<void> {
         child.kill('SIGKILL');
         return;
       }
-      if (isMemoryExcessive(sessionsDir)) {
+    }, HEARTBEAT_CHECK_MS);
+
+    // Out-of-process RSS monitor — reads /proc/PID/status directly
+    // Independent of runtime health file — catches growth even if runtime is hung
+    let procWarnedOnce = false;
+    const rssTimer = setInterval(() => {
+      if (!child.pid) return;
+      const rssMB = readProcRSS(child.pid);
+      if (rssMB === null) {
+        if (!procWarnedOnce) {
+          console.warn('[watchdog] /proc RSS read failed — skipping OOM check (non-Linux?)');
+          procWarnedOnce = true;
+        }
+        return;
+      }
+      if (rssMB > opts.rssLimitMB) {
+        // Also read the health file for heap breakdown if available
         const snapshot = readHealthSnapshot(sessionsDir);
+        const heapInfo = snapshot
+          ? ` (heap=${snapshot.memory.heapUsedMB}MB external=${snapshot.memory.externalMB}MB arrayBuffers=${snapshot.memory.arrayBuffersMB}MB)`
+          : '';
         console.error(
-          `[watchdog] RSS ${snapshot?.memory.rssMB ?? '?'}MB exceeds ${RSS_LIMIT_MB}MB limit — ` +
-          `killing for OOM (heap=${snapshot?.memory.heapUsedMB ?? '?'}MB ` +
-          `external=${snapshot?.memory.externalMB ?? '?'}MB ` +
-          `arrayBuffers=${snapshot?.memory.arrayBuffersMB ?? '?'}MB)`,
+          `[watchdog] /proc RSS ${rssMB}MB exceeds ${opts.rssLimitMB}MB limit — ` +
+          `killing for OOM${heapInfo}`,
         );
         oomKilled = true;
         handleCrash(sessionsDir, manifestDir, null, 'SIGKILL', 'oom', restarts);
         child.kill('SIGKILL');
       }
-    }, HEARTBEAT_CHECK_MS);
+    }, RSS_CHECK_MS);
 
     const { code, signal } = await waitForExit(child);
     clearInterval(hbTimer);
+    clearInterval(rssTimer);
     current = null;
 
     if (code === 0 && !restartRequested) {
