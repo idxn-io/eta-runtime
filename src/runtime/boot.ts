@@ -61,7 +61,7 @@ import { CommandRouter } from './command-router.js';
 import { ContextBuilder } from './context-builder.js';
 import type { AgentConfig, ChannelConfig } from './types.js';
 import type { MeshSpokeChannelConfig } from './config-types.js';
-import { VoiceTranscriber } from '../voice/index.js';
+import { VoiceTranscriber, WhisperServiceClient } from '../voice/index.js';
 import { JobStore, Scheduler, createCronTools } from '../scheduler/index.js';
 import type { CronJobDefinition, SchedulerConfig } from '../scheduler/index.js';
 import { ModuleLoader, createModuleTools } from '../modules/index.js';
@@ -309,10 +309,24 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
   }
 
   // ── 9. Voice transcriber (optional, M14) ─────────────────────────────────
-  let voiceTranscriber: VoiceTranscriber | undefined;
+  //   Uses the out-of-process whisper service (eta-whisper.service) for
+  //   transcription. No ONNX in-process — eliminates the 4GB+ native memory
+  //   leak that caused OOM kills on first voice message.
+  //
+  //   Falls back to in-process ONNX Whisper if the service is unavailable.
+  let voiceTranscriber: { transcribe(audio: Buffer): Promise<string> } | undefined;
   if (config.voice?.enabled) {
-    voiceTranscriber = new VoiceTranscriber(config.voice.model);
-    console.log(`[boot] voice transcription enabled — model: ${config.voice.model ?? 'Xenova/whisper-tiny.en'}`);
+    const whisperClient = new WhisperServiceClient();
+    const whisperAvailable = await whisperClient.isAvailable();
+
+    if (whisperAvailable) {
+      voiceTranscriber = whisperClient;
+      console.log('[boot] voice transcription enabled (out-of-process whisper service)');
+    } else {
+      console.warn('[boot] whisper service unavailable — falling back to in-process ONNX');
+      voiceTranscriber = new VoiceTranscriber(config.voice.model);
+      console.log(`[boot] voice transcription enabled (in-process) — model: ${config.voice.model ?? 'Xenova/whisper-tiny.en'}`);
+    }
   }
 
   // ── 10. Agent runtime ──────────────────────────────────────────────────────

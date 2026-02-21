@@ -35,7 +35,11 @@ import type { ToolRegistry } from '../tools/index.js';
 import { InferenceLoop } from '../tools/index.js';
 import type { AgentConfig } from './types.js';
 import type { ContextBuilder } from './context-builder.js';
-import type { VoiceTranscriber } from '../voice/index.js';
+/** Duck-typed transcriber — works with VoiceTranscriber or WhisperServiceClient */
+interface Transcriber {
+  transcribe(audio: Buffer): Promise<string>;
+}
+
 import type { CommandRouter } from './command-router.js';
 
 const SOURCE = 'agent-runtime';
@@ -62,7 +66,7 @@ export class AgentRuntime {
     private readonly modelRouter: ModelRouter,
     private readonly toolRegistry: ToolRegistry,
     private readonly contextBuilder: ContextBuilder,
-    private readonly voiceTranscriber?: VoiceTranscriber,
+    private readonly voiceTranscriber?: Transcriber,
   ) {}
 
   // ─── Command Router ─────────────────────────────────────────────────────────
