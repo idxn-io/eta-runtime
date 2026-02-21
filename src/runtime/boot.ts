@@ -38,7 +38,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { EventBus } from '../core/event-bus.js';
-import { MessageReceivedEvent, MessageSendEvent } from '../core/event-types.js';
+import { MessageReceivedEvent, MessageSendEvent, InferenceChunkEvent } from '../core/event-types.js';
 import { MeshMessageEvent } from '../channels/mesh/events.js';
 import type { RecoveryInfo } from '../watchdog/types.js';
 import { ModelRouter, AnthropicProvider, OpenAICompatProvider } from '../providers/index.js';
@@ -543,6 +543,45 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
       }
     });
 
+    // Typing relay: on first inference chunk for a group session, signal peers
+    const typingSent = new Set<string>();
+    bus.subscribe(InferenceChunkEvent, (event) => {
+      const sessionKey = event.sessionKey ?? '';
+      // Only relay for group sessions that have relay configs
+      const matchedRelay = relayConfigs.find((r) =>
+        sessionKey.includes(r.sessionKey),
+      );
+      if (!matchedRelay) return;
+      // Only send once per inference turn
+      if (typingSent.has(sessionKey)) return;
+      typingSent.add(sessionKey);
+
+      const mesh = getMeshActions();
+      if (!mesh) return;
+
+      console.log(`[chat-relay] typing signal → [${matchedRelay.peers.join(', ')}]`);
+      for (const peerId of matchedRelay.peers) {
+        void mesh.send({
+          type: 'chat.typing',
+          to: peerId,
+          payload: {
+            botName: matchedRelay.botName ?? botName,
+            sessionKey: matchedRelay.sessionKey,
+            timestamp: Date.now(),
+          },
+        }).catch(() => {});
+      }
+    });
+
+    // Clear typing tracking when message is sent (inference turn complete)
+    bus.subscribe(MessageSendEvent, (event) => {
+      const sessionKey = event.sessionKey ?? '';
+      typingSent.delete(sessionKey);
+      // Also delete with/without main: prefix
+      typingSent.delete(`main:${sessionKey}`);
+      typingSent.delete(sessionKey.replace(/^main:/, ''));
+    });
+
     // Inbound: when we receive a relayed message from mesh, inject as passive
     bus.subscribe(MeshMessageEvent, (event) => {
       if (event.meshType !== 'chat.relay') return;
@@ -601,6 +640,51 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
 
       void bus.emit(received);
     });
+
+    // Inbound typing: when a peer signals they're typing, abort our inference
+    // and wait for their actual message before responding
+    bus.subscribe(MeshMessageEvent, (event) => {
+      if (event.meshType !== 'chat.typing') return;
+
+      const payload = event.payload as {
+        botName?: string;
+        sessionKey?: string;
+        timestamp?: number;
+      };
+
+      if (!payload.sessionKey) return;
+
+      const fullSessionKey = payload.sessionKey.startsWith('main:')
+        ? payload.sessionKey
+        : `main:${payload.sessionKey}`;
+
+      // If we're currently inferring for this session, abort and wait
+      if (sessionState.isInFlight(fullSessionKey)) {
+        console.log(
+          `[chat-relay] typing signal from ${payload.botName ?? event.fromPeer} — aborting inference for ${fullSessionKey}`,
+        );
+        sessionState.setWaitingForSubstance(fullSessionKey, true);
+        sessionState.abortForRestart(fullSessionKey);
+      } else if (sessionState.get(fullSessionKey).groupDelay) {
+        // We're in the delay phase — just mark waiting for substance
+        // so we wait for their message before starting
+        console.log(
+          `[chat-relay] typing signal from ${payload.botName ?? event.fromPeer} — deferring inference for ${fullSessionKey}`,
+        );
+        sessionState.setWaitingForSubstance(fullSessionKey, true);
+        sessionState.clearGroupDelay(fullSessionKey);
+      }
+
+      // Safety timeout: if substance doesn't arrive within 30s, clear the flag
+      // so we don't wait forever (peer may have crashed mid-inference)
+      setTimeout(() => {
+        if (sessionState.isWaitingForSubstance(fullSessionKey)) {
+          console.warn(`[chat-relay] typing timeout for ${fullSessionKey} — clearing waitingForSubstance`);
+          sessionState.setWaitingForSubstance(fullSessionKey, false);
+        }
+      }, 30_000);
+    });
+
     const relayTargets = relayConfigs.map((r) => `${r.sessionKey} → [${r.peers.join(', ')}]`).join('; ');
     console.log(`[boot] chat relay wired: ${relayTargets}`);
   }

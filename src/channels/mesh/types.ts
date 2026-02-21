@@ -47,6 +47,7 @@ export type MeshMessageType =
   | 'stream.offer'
   // Chat relay (bot-to-bot group chat bridging)
   | 'chat.relay'
+  | 'chat.typing'
   // Tripartite deliberation
   | 'deliberation.start'
   | 'deliberation.ideate'

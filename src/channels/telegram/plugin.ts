@@ -40,6 +40,7 @@ import type { ChannelActions, ChannelCapabilities, ChannelPlugin } from '../type
 import { TelegramActions } from './actions.js';
 import { markdownToTelegramHtml, splitMessage } from './formatter.js';
 import { SessionStateStore } from '../../sessions/session-state.js';
+import type { ToolProgressEntry } from '../../sessions/session-state.js';
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 
@@ -87,35 +88,9 @@ interface TelegramSendExtras {
 type TelegramMessageSendEvent = MessageSendEvent & TelegramSendExtras;
 
 // ─── Internal streaming state ─────────────────────────────────────────────────
-
-interface StreamState {
-  chatId: number;
-  /** ID of the placeholder message sent on first chunk. 0 while the send is in flight. */
-  messageId: number;
-  /** Accumulated text so far */
-  accumulated: string;
-  /** Pending debounce timer, if any */
-  timer: ReturnType<typeof setTimeout> | null;
-}
-
-// ─── Tool progress state ──────────────────────────────────────────────────────
-
-interface ToolProgressEntry {
-  name: string;
-  status: 'running' | 'done' | 'error';
-  /** Brief result summary (truncated) */
-  summary?: string;
-}
-
-interface ToolProgressState {
-  chatId: number;
-  /** ID of the progress message (sent on first tool call) */
-  messageId: number;
-  /** Ordered list of tool calls in this inference turn */
-  tools: ToolProgressEntry[];
-  /** Debounce timer for batching rapid tool call/result pairs */
-  timer: ReturnType<typeof setTimeout> | null;
-}
+// StreamState, ToolProgressState, and ToolProgressEntry are now defined in
+// sessions/session-state.ts as TelegramStreamComponent, TelegramToolProgressComponent,
+// and ToolProgressEntry respectively.
 
 // ─── Bot abstraction (enables injection in tests) ─────────────────────────────
 
@@ -203,18 +178,9 @@ export class TelegramChannelPlugin implements ChannelPlugin {
    */
   private readonly sessionState: SessionStateStore;
 
-  /**
-   * Active streaming sessions: sessionKey → StreamState.
-   * Created on first InferenceChunkEvent; destroyed on final MessageSendEvent.
-   */
-  private readonly activeStreams = new Map<string, StreamState>();
-
-  /**
-   * Active tool progress indicators: sessionKey → ToolProgressState.
-   * Created on first ToolCallEvent; updated on ToolResultEvent; finalized
-   * (edited with response) on MessageSendEvent.
-   */
-  private readonly activeToolProgress = new Map<string, ToolProgressState>();
+  // activeStreams, activeToolProgress, and typingTimers are now managed by
+  // sessionState (SessionStateStore). See TelegramStreamComponent,
+  // TelegramToolProgressComponent, and TelegramTypingComponent.
 
 
 
@@ -332,21 +298,10 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     this.unsubs = [];
     this.bus = null;
 
-    // Cancel any pending debounce timers
-    for (const [, state] of this.activeStreams) {
-      if (state.timer !== null) clearTimeout(state.timer);
+    // Clean up all session state (streams, tool progress, typing timers)
+    for (const key of this.sessionState.keys()) {
+      this.sessionState.cleanup(key);
     }
-    this.activeStreams.clear();
-
-    // Cancel any pending tool progress timers
-    for (const [, state] of this.activeToolProgress) {
-      if (state.timer !== null) clearTimeout(state.timer);
-    }
-    this.activeToolProgress.clear();
-
-    // Cancel all typing indicator timers
-    for (const [, timer] of this.typingTimers) clearInterval(timer);
-    this.typingTimers.clear();
 
     if (this.bot !== null) {
       if (this.bot.isRunning()) {
@@ -544,18 +499,20 @@ export class TelegramChannelPlugin implements ChannelPlugin {
   }
 
   /** Active typing indicator timers per chatId */
-  private readonly typingTimers = new Map<number, ReturnType<typeof setInterval>>();
-
   /**
    * Start sending "typing..." indicators to a chat.
    * Telegram's typing indicator expires after ~5s, so we re-send every 4s.
    * Automatically cleared when handleSend fires for the same chat.
    * Disabled when typingIndicator config is false (useful in tests with fake timers).
+   *
+   * Accepts sessionKey for state tracking, chatId for API calls.
+   * Falls back to building sessionKey from chatId when not provided.
    */
-  private startTyping(chatId: number): void {
+  private startTyping(chatId: number, sessionKey?: string): void {
     if (this.config.typingIndicator === false) return;
-    // Don't stack timers for the same chat
-    this.stopTyping(chatId);
+    const key = sessionKey ?? this.buildSessionKey(chatId);
+    // Don't stack timers for the same session
+    this.stopTyping(chatId, key);
 
     if (this.bot === null) return;
     const bot = this.bot;
@@ -564,8 +521,6 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     void bot.api.sendChatAction(chatId, 'typing').catch(() => {});
 
     // Re-send every 4 seconds.
-    // Note: we store the raw timer ID. If tests use fake timers, the test
-    // must call stopTyping or stop() before advancing time to avoid infinite loops.
     const timer = setInterval(() => {
       void bot.api.sendChatAction(chatId, 'typing').catch(() => {});
     }, 4_000);
@@ -575,15 +530,12 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       timer.unref();
     }
 
-    this.typingTimers.set(chatId, timer);
+    this.sessionState.startTyping(key, chatId, timer);
   }
 
-  private stopTyping(chatId: number): void {
-    const timer = this.typingTimers.get(chatId);
-    if (timer !== undefined) {
-      clearInterval(timer);
-      this.typingTimers.delete(chatId);
-    }
+  private stopTyping(chatId: number, sessionKey?: string): void {
+    const key = sessionKey ?? this.buildSessionKey(chatId);
+    this.sessionState.stopTyping(key);
   }
 
   private emitReceived(
@@ -612,15 +564,15 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       (!isBot && hasMentions && !mentionsSelf)
     );
 
-    // Only show typing for active (non-passive) messages
-    if (!passive) {
-      this.startTyping(chatId);
-    }
-
     // In group chats, session key is scoped to the chat, not the user
     const sessionKey = isGroup
       ? `telegram:${chatId}`
       : this.buildSessionKey(userId);
+
+    // Only show typing for active (non-passive) messages
+    if (!passive) {
+      this.startTyping(chatId, sessionKey);
+    }
 
     const event = new MessageReceivedEvent(
       'telegram',
@@ -846,18 +798,20 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       return;
     }
 
+    // Resolve session key for state lookups
+    const sessionKey = event.sessionKey
+      ? this.toLocalSessionKey(event.sessionKey)
+      : this.buildSessionKey(parseInt(event.userId, 10) || 0);
+
     // Stop typing indicator — we're about to send the actual response
-    this.stopTyping(chatId);
+    this.stopTyping(chatId, sessionKey);
 
     // If there's an active stream for this session, finalize it instead of
     // sending a fresh message — edit the placeholder with the complete text.
     // Use the event's session key (normalized) — NOT buildSessionKey(userId),
     // because in group chats the session key is the group ID (telegram:-100XXX)
     // while userId is the human who triggered inference.
-    const sessionKey = event.sessionKey
-      ? this.toLocalSessionKey(event.sessionKey)
-      : this.buildSessionKey(parseInt(event.userId, 10) || 0);
-    const stream = this.activeStreams.get(sessionKey);
+    const stream = this.sessionState.getStream(sessionKey);
 
     // Slash command responses (from command-router) should always send fresh —
     // never try to edit a stream or tool progress placeholder.
@@ -869,7 +823,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
         clearTimeout(stream.timer);
         stream.timer = null;
       }
-      this.activeStreams.delete(sessionKey);
+      this.sessionState.clearStream(sessionKey);
 
       // If the placeholder never landed (messageId still 0), send fresh
       if (stream.messageId === 0) {
@@ -905,13 +859,13 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     // response as a NEW message. The progress indicator is scaffolding — it
     // shouldn't become the response (editing replaces tool status with prose,
     // losing the progress indicators and causing confusion if the edit fails).
-    const toolProgress = this.activeToolProgress.get(sessionKey);
+    const toolProgress = this.sessionState.getToolProgress(sessionKey);
     if (!isSlashCommand && toolProgress !== null && toolProgress !== undefined && toolProgress.chatId === chatId) {
       if (toolProgress.timer !== null) {
         clearTimeout(toolProgress.timer);
         toolProgress.timer = null;
       }
-      this.activeToolProgress.delete(sessionKey);
+      this.sessionState.clearToolProgress(sessionKey);
 
       // Delete the progress message (best-effort — don't block on failure)
       if (toolProgress.messageId > 0) {
@@ -995,20 +949,14 @@ export class TelegramChannelPlugin implements ChannelPlugin {
 
     // Don't start streaming if we already have tool progress — the tool
     // progress message will be used for the final response instead
-    if (this.activeToolProgress.has(sessionKey)) return;
+    if (this.sessionState.hasToolProgress(sessionKey)) return;
 
-    let state = this.activeStreams.get(sessionKey);
+    let state = this.sessionState.getStream(sessionKey);
 
     if (state === undefined) {
       // First chunk — create state immediately with messageId=0 (sentinel)
       // so subsequent chunks accumulate instead of sending more placeholders
-      state = {
-        chatId,
-        messageId: 0,
-        accumulated: event.delta,
-        timer: null,
-      };
-      this.activeStreams.set(sessionKey, state);
+      state = this.sessionState.startStream(sessionKey, chatId, event.delta);
 
       // Send the placeholder — update messageId when it resolves
       try {
@@ -1018,7 +966,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
         this.scheduleStreamEdit(sessionKey);
       } catch (err) {
         console.error('[telegram] failed to send streaming placeholder:', err);
-        this.activeStreams.delete(sessionKey);
+        this.sessionState.clearStream(sessionKey);
       }
       return;
     }
@@ -1033,7 +981,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
   }
 
   private scheduleStreamEdit(sessionKey: string): void {
-    const state = this.activeStreams.get(sessionKey);
+    const state = this.sessionState.getStream(sessionKey);
     if (state === undefined) return;
     if (state.timer !== null) clearTimeout(state.timer);
     state.timer = setTimeout(() => {
@@ -1043,7 +991,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
 
   private async flushStreamEdit(sessionKey: string): Promise<void> {
     if (this.bot === null) return;
-    const state = this.activeStreams.get(sessionKey);
+    const state = this.sessionState.getStream(sessionKey);
     if (state === undefined || state.messageId === 0) return;
     state.timer = null;
 
@@ -1110,7 +1058,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     // to call tools. That content is already visible to the user — flush the
     // last edit and release the placeholder so the final MessageSendEvent
     // doesn't overwrite it with only the post-tool-call response.
-    const stream = this.activeStreams.get(sessionKey);
+    const stream = this.sessionState.getStream(sessionKey);
     if (stream !== undefined) {
       if (stream.timer !== null) {
         clearTimeout(stream.timer);
@@ -1127,20 +1075,15 @@ export class TelegramChannelPlugin implements ChannelPlugin {
           // Best effort — the message may have been deleted
         }
       }
-      this.activeStreams.delete(sessionKey);
+      this.sessionState.clearStream(sessionKey);
     }
 
-    let state = this.activeToolProgress.get(sessionKey);
+    let state = this.sessionState.getToolProgress(sessionKey);
 
     if (state === undefined) {
       // First tool call — create state immediately with messageId=0 (sentinel)
-      state = {
-        chatId,
-        messageId: 0,
-        tools: [{ name: event.tool, status: 'running' }],
-        timer: null,
-      };
-      this.activeToolProgress.set(sessionKey, state);
+      state = this.sessionState.getOrCreateToolProgress(sessionKey, chatId);
+      state.tools.push({ name: event.tool, status: 'running' });
 
       try {
         const text = this.formatToolProgress(state.tools);
@@ -1152,7 +1095,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
         }
       } catch (err) {
         console.error('[telegram] failed to send tool progress message:', err);
-        this.activeToolProgress.delete(sessionKey);
+        this.sessionState.clearToolProgress(sessionKey);
       }
       return;
     }
@@ -1172,7 +1115,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     if (!rawKey) return;
 
     const sessionKey = this.toLocalSessionKey(rawKey);
-    const state = this.activeToolProgress.get(sessionKey);
+    const state = this.sessionState.getToolProgress(sessionKey);
     if (state === undefined) return;
 
     // Find the matching running tool (last one with this name that's still running)
@@ -1196,7 +1139,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
    * Batches rapid tool call/result pairs to avoid hitting edit rate limits.
    */
   private scheduleToolProgressUpdate(sessionKey: string): void {
-    const state = this.activeToolProgress.get(sessionKey);
+    const state = this.sessionState.getToolProgress(sessionKey);
     if (state === undefined) return;
 
     if (state.timer !== null) clearTimeout(state.timer);
@@ -1207,7 +1150,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
 
   private async flushToolProgressUpdate(sessionKey: string): Promise<void> {
     if (this.bot === null) return;
-    const state = this.activeToolProgress.get(sessionKey);
+    const state = this.sessionState.getToolProgress(sessionKey);
     if (state === undefined || state.messageId === 0) return;
     state.timer = null;
 
@@ -1268,25 +1211,10 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     const sessionKey = this.toLocalSessionKey(event.sessionKey ?? '');
     if (!sessionKey) return;
 
-    // Clear active stream state
-    const stream = this.activeStreams.get(sessionKey);
-    if (stream) {
-      if (stream.timer !== null) clearTimeout(stream.timer);
-      this.activeStreams.delete(sessionKey);
-    }
-
-    // Clear active tool progress state
-    const toolProgress = this.activeToolProgress.get(sessionKey);
-    if (toolProgress) {
-      if (toolProgress.timer !== null) clearTimeout(toolProgress.timer);
-      this.activeToolProgress.delete(sessionKey);
-    }
-
-    // Stop typing indicator
-    const chatId = this.resolveChatIdFromSession(sessionKey);
-    if (chatId !== null) {
-      this.stopTyping(chatId);
-    }
+    // Clear all Telegram-specific state for this session
+    this.sessionState.clearStream(sessionKey);
+    this.sessionState.clearToolProgress(sessionKey);
+    this.sessionState.stopTyping(sessionKey);
 
     console.log(`[telegram] cleared streaming/progress state for cancelled session ${sessionKey}`);
   }
