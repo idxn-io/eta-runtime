@@ -459,6 +459,23 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     return false;
   }
 
+  /**
+   * Check if a message contains any @mention entities (not just ones targeting this bot).
+   * Used to determine if a group message with mentions but NOT targeting this bot should be passive.
+   */
+  private messageHasMentions(ctx: { message?: { text?: string; caption?: string; entities?: Array<{ type: string }> } }): boolean {
+    const msg = ctx.message;
+    if (!msg) return false;
+    if (msg.entities) {
+      for (const entity of msg.entities) {
+        if (entity.type === 'mention' || entity.type === 'text_mention') {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   private isAllowed(userId: number, chatId?: number): boolean {
     const allowed = this.config.allowlist.includes(userId);
     if (!allowed) {
@@ -542,17 +559,24 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     content: string,
     media?: MediaAttachment,
     replyTo?: string,
-    options?: { isBot?: boolean; mentionsSelf?: boolean },
+    options?: { isBot?: boolean; mentionsSelf?: boolean; hasMentions?: boolean },
   ): void {
     if (this.bus === null) return;
 
     const isBot = options?.isBot ?? false;
     const mentionsSelf = options?.mentionsSelf ?? false;
+    const hasMentions = options?.hasMentions ?? false;
     const isGroup = this.isGroupChat(chatId);
 
-    // In group chats, bot messages are passive (context only, no inference)
-    // UNLESS the bot was @mentioned or replied to directly
-    const passive = isGroup && isBot && !mentionsSelf;
+    // In group chats:
+    // - Bot messages are passive UNLESS @mentioned/replied to
+    // - Human messages with @mentions that DON'T target this bot are also passive
+    //   (e.g. "@Helix do X" should not wake Spiral)
+    // - Human messages with no mentions wake all bots (normal group behavior)
+    const passive = isGroup && (
+      (isBot && !mentionsSelf) ||
+      (!isBot && hasMentions && !mentionsSelf)
+    );
 
     // Only show typing for active (non-passive) messages
     if (!passive) {
@@ -611,7 +635,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       ctx.message.text,
       undefined,
       replyTo,
-      { isBot, mentionsSelf },
+      { isBot, mentionsSelf, hasMentions: this.messageHasMentions(ctx) },
     );
   }
 
@@ -637,7 +661,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       ctx.message.caption ?? '',
       media,
       ctx.message.reply_to_message?.message_id?.toString(),
-      { isBot, mentionsSelf },
+      { isBot, mentionsSelf, hasMentions: this.messageHasMentions(ctx) },
     );
   }
 
@@ -669,7 +693,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       ctx.message.caption ?? '',
       media,
       ctx.message.reply_to_message?.message_id?.toString(),
-      { isBot, mentionsSelf },
+      { isBot, mentionsSelf, hasMentions: this.messageHasMentions(ctx) },
     );
   }
 
@@ -698,7 +722,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       ctx.message.caption ?? '',
       media,
       ctx.message.reply_to_message?.message_id?.toString(),
-      { isBot, mentionsSelf },
+      { isBot, mentionsSelf, hasMentions: this.messageHasMentions(ctx) },
     );
   }
 
