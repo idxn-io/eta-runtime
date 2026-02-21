@@ -22,7 +22,7 @@ import type { MemorySearchResult } from './types.js';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
-const DEFAULT_BASE_URL = 'http://127.0.0.1:9321';
+const DEFAULT_BASE_URL = process.env.MEMORY_SERVICE_URL ?? 'http://127.0.0.1:9321';
 const REQUEST_TIMEOUT_MS = 30_000; // 30s for search (model may need to load)
 const INDEX_TIMEOUT_MS = 60_000;   // 60s for indexing (batch can be slow)
 
