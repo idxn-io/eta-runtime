@@ -215,6 +215,8 @@ export class TelegramChannelPlugin implements ChannelPlugin {
    */
   private readonly activeToolProgress = new Map<string, ToolProgressState>();
 
+
+
   /**
    * Proactive actions interface — created in start() once the bot is ready.
    * Exposed via the `actions` getter for the message tool.
@@ -409,6 +411,54 @@ export class TelegramChannelPlugin implements ChannelPlugin {
 
   // ─── Inbound handlers ────────────────────────────────────────────────────
 
+  /** Telegram group/supergroup chat IDs are negative */
+  private isGroupChat(chatId: number): boolean {
+    return chatId < 0;
+  }
+
+  /** Bot's own user ID, populated on first inbound message */
+  private botUserId: number | null = null;
+
+  /**
+   * Check if a message @mentions or replies to this bot.
+   * Used to decide if a bot message in a group should trigger inference.
+   */
+  private messageTargetsSelf(ctx: { message?: { reply_to_message?: { from?: { id?: number } }; text?: string; caption?: string; entities?: Array<{ type: string; user?: { id?: number } }> }; from?: { id?: number } }): boolean {
+    const msg = ctx.message;
+    if (!msg) return false;
+
+    // Cache bot ID from the bot info (grammY populates ctx.me)
+    if (this.botUserId === null && this.bot !== null) {
+      try {
+        // grammY Bot has a `botInfo` property after init
+        const info = (this.bot as unknown as { botInfo?: { id: number } }).botInfo;
+        if (info?.id) this.botUserId = info.id;
+      } catch {
+        // Not available yet
+      }
+    }
+
+    // Check reply-to: is the replied message from this bot?
+    if (this.botUserId !== null && msg.reply_to_message?.from?.id === this.botUserId) {
+      return true;
+    }
+
+    // Check @mentions in entities
+    if (msg.entities) {
+      for (const entity of msg.entities) {
+        if (entity.type === 'mention' && this.botUserId !== null && entity.user?.id === this.botUserId) {
+          return true;
+        }
+        // text_mention is for users without usernames
+        if (entity.type === 'text_mention' && this.botUserId !== null && entity.user?.id === this.botUserId) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
   private isAllowed(userId: number, chatId?: number): boolean {
     const allowed = this.config.allowlist.includes(userId);
     if (!allowed) {
@@ -492,13 +542,28 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     content: string,
     media?: MediaAttachment,
     replyTo?: string,
+    options?: { isBot?: boolean; mentionsSelf?: boolean },
   ): void {
     if (this.bus === null) return;
 
-    // Start typing indicator — cleared when the response is sent
-    this.startTyping(chatId);
+    const isBot = options?.isBot ?? false;
+    const mentionsSelf = options?.mentionsSelf ?? false;
+    const isGroup = this.isGroupChat(chatId);
 
-    const sessionKey = this.buildSessionKey(userId);
+    // In group chats, bot messages are passive (context only, no inference)
+    // UNLESS the bot was @mentioned or replied to directly
+    const passive = isGroup && isBot && !mentionsSelf;
+
+    // Only show typing for active (non-passive) messages
+    if (!passive) {
+      this.startTyping(chatId);
+    }
+
+    // In group chats, session key is scoped to the chat, not the user
+    const sessionKey = isGroup
+      ? `telegram:${chatId}`
+      : this.buildSessionKey(userId);
+
     const event = new MessageReceivedEvent(
       'telegram',
       userId.toString(),
@@ -508,6 +573,14 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       'telegram-plugin',
       sessionKey,
     );
+    event.passive = passive;
+
+    if (passive) {
+      console.log(
+        `[telegram] passive message from bot ${userId} in group ${chatId} — context only, no inference`,
+      );
+    }
+
     // Store Telegram-specific metadata on the event object for downstream
     // consumers that understand the telegram channel.
     // This is an escape hatch; the core event type has no metadata field.
@@ -522,10 +595,14 @@ export class TelegramChannelPlugin implements ChannelPlugin {
   private async handleTextMessage(ctx: Filter<Context, 'message:text'>): Promise<void> {
     const userId = ctx.from?.id;
     const chatId = ctx.chat.id;
+    const isBot = ctx.from?.is_bot ?? false;
     if (userId === undefined || !this.isAllowed(userId, chatId)) return;
     this.rememberUser(userId, chatId);
 
     const replyTo = ctx.message.reply_to_message?.message_id?.toString();
+
+    // Check if this message @mentions or replies to this bot
+    const mentionsSelf = this.messageTargetsSelf(ctx);
 
     this.emitReceived(
       userId,
@@ -534,14 +611,17 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       ctx.message.text,
       undefined,
       replyTo,
+      { isBot, mentionsSelf },
     );
   }
 
   private async handleVoiceMessage(ctx: Filter<Context, 'message:voice'>): Promise<void> {
     const userId = ctx.from?.id;
     const chatId = ctx.chat.id;
+    const isBot = ctx.from?.is_bot ?? false;
     if (userId === undefined || !this.isAllowed(userId, chatId)) return;
     this.rememberUser(userId, chatId);
+    const mentionsSelf = this.messageTargetsSelf(ctx);
 
     let media: MediaAttachment | undefined;
     try {
@@ -557,14 +637,17 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       ctx.message.caption ?? '',
       media,
       ctx.message.reply_to_message?.message_id?.toString(),
+      { isBot, mentionsSelf },
     );
   }
 
   private async handlePhotoMessage(ctx: Filter<Context, 'message:photo'>): Promise<void> {
     const userId = ctx.from?.id;
     const chatId = ctx.chat.id;
+    const isBot = ctx.from?.is_bot ?? false;
     if (userId === undefined || !this.isAllowed(userId, chatId)) return;
     this.rememberUser(userId, chatId);
+    const mentionsSelf = this.messageTargetsSelf(ctx);
 
     // Use the largest available photo size
     const photos = ctx.message.photo;
@@ -586,14 +669,17 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       ctx.message.caption ?? '',
       media,
       ctx.message.reply_to_message?.message_id?.toString(),
+      { isBot, mentionsSelf },
     );
   }
 
   private async handleDocumentMessage(ctx: Filter<Context, 'message:document'>): Promise<void> {
     const userId = ctx.from?.id;
     const chatId = ctx.chat.id;
+    const isBot = ctx.from?.is_bot ?? false;
     if (userId === undefined || !this.isAllowed(userId, chatId)) return;
     this.rememberUser(userId, chatId);
+    const mentionsSelf = this.messageTargetsSelf(ctx);
 
     const doc = ctx.message.document;
     const mimeType = doc.mime_type ?? 'application/octet-stream';
@@ -612,6 +698,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       ctx.message.caption ?? '',
       media,
       ctx.message.reply_to_message?.message_id?.toString(),
+      { isBot, mentionsSelf },
     );
   }
 
@@ -679,11 +766,20 @@ export class TelegramChannelPlugin implements ChannelPlugin {
 
     const tgEvent = event as TelegramMessageSendEvent;
 
-    // Resolve chatId — explicit override wins, then map lookup, then parse userId
-    const chatId =
-      tgEvent.chatId ??
-      this.userChatMap.get(event.userId) ??
-      parseInt(event.userId, 10);
+    // Resolve chatId — explicit override wins, then session key (for groups),
+    // then map lookup, then parse userId
+    let chatId: number;
+    if (tgEvent.chatId !== undefined) {
+      chatId = tgEvent.chatId;
+    } else if (event.sessionKey) {
+      // Group sessions have chat ID in the session key: main:telegram:-100XXXXX
+      const resolved = this.resolveChatIdFromSession(
+        this.toLocalSessionKey(event.sessionKey),
+      );
+      chatId = resolved ?? this.userChatMap.get(event.userId) ?? parseInt(event.userId, 10);
+    } else {
+      chatId = this.userChatMap.get(event.userId) ?? parseInt(event.userId, 10);
+    }
 
     if (isNaN(chatId)) {
       console.error('[telegram] cannot resolve chatId for userId:', event.userId);

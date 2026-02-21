@@ -171,12 +171,24 @@ export class AgentRuntime {
    *   8. Emit MessageSendEvent with response
    */
   async handleMessage(event: MessageReceivedEvent): Promise<void> {
-    const sessionKey = this.resolveSessionKey(event.channel, event.userId);
+    // Use event's sessionKey if provided (group chats set chat-scoped keys),
+    // otherwise derive from channel + userId (DMs)
+    const sessionKey = event.sessionKey
+      ? (event.sessionKey.startsWith('main:') ? event.sessionKey : `main:${event.sessionKey}`)
+      : this.resolveSessionKey(event.channel, event.userId);
 
     // ── Slash command fast path — bypasses in-flight guard entirely ──────────
     if (this.commandRouter) {
       const handled = await this.commandRouter.handle(event, sessionKey);
       if (handled) return;
+    }
+
+    // ── Passive messages: context only, no inference ──────────────────────────
+    // Bot messages in group chats are added to session history so the model
+    // can see what was said, but don't trigger an inference turn.
+    if (event.passive) {
+      await this.appendPassiveMessage(event, sessionKey);
+      return;
     }
 
     // ── Concurrency guard with queuing ───────────────────────────────────────
@@ -416,7 +428,11 @@ export class AgentRuntime {
       }
 
       // ── 8. Emit response (skip if cancelled — /stop already sent confirmation) ──
-      if (!cancellationToken.cancelled) {
+      // SILENT / HEARTBEAT_OK: model chose not to respond. Don't emit a message.
+      const trimmed = response.trim();
+      const isSilent = trimmed === 'SILENT' || trimmed === 'HEARTBEAT_OK';
+
+      if (!cancellationToken.cancelled && !isSilent) {
         this.bus.emitSync(
           new MessageSendEvent(
             channel,
@@ -428,10 +444,43 @@ export class AgentRuntime {
             sessionKey,
           ),
         );
+      } else if (isSilent) {
+        console.log(`[${SOURCE}] model chose silence for ${sessionKey} — no response emitted`);
       }
     } finally {
       this.cancellationTokens.delete(sessionKey);
     }
+  }
+
+  /**
+   * Append a passive message to session history without triggering inference.
+   * Used for bot-to-bot messages in group chats — the content is visible in
+   * context for future turns but no response is generated.
+   */
+  private async appendPassiveMessage(
+    event: MessageReceivedEvent,
+    sessionKey: string,
+  ): Promise<void> {
+    // Ensure session exists
+    this.sessionManager.getOrCreate(sessionKey, this.config.id);
+
+    // Build content (handles voice transcription, images, etc.)
+    const content = await this.buildUserContent(event);
+
+    // Prefix with sender info so the model knows who said what
+    const label = `[passive, from bot ${event.userId}]`;
+    const labeledContent = typeof content === 'string'
+      ? `${label} ${content}`
+      : content; // ContentPart[] — can't easily prefix, leave as-is
+
+    this.sessionManager.addMessage(sessionKey, {
+      role: 'user',
+      content: labeledContent,
+    });
+
+    console.log(
+      `[${SOURCE}] passive message from ${event.userId} appended to ${sessionKey} — no inference`,
+    );
   }
 
   /**

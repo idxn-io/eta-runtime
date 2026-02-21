@@ -74,6 +74,13 @@ export interface MediaAttachment {
 export class MessageReceivedEvent extends BaseEvent {
   static readonly eventName = 'MessageReceived';
 
+  /**
+   * When true, the message is added to session history but does NOT trigger
+   * an inference turn. Used for bot-to-bot messages in group chats — the
+   * context is available if referenced later, but no automatic response.
+   */
+  passive: boolean = false;
+
   constructor(
     /** Channel identifier, e.g. "telegram", "shortwave" */
     readonly channel: string,
