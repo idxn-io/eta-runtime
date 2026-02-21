@@ -829,7 +829,7 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
   const wakePath = path.join(sessionsDir, '.wake');
   const mainSessionKey = config.scheduler?.mainSessionKey;
   if (fs.existsSync(wakePath) && mainSessionKey) {
-    let wakeMessage = 'You just restarted. Check HEARTBEAT.md and resume any pending work.';
+    let wakeMessage = 'You were restarted. Read today\'s memory file to orient yourself. Do NOT re-write information that already exists in memory files — only write genuinely new findings. If nothing needs attention, just announce you\'re back.';
     try {
       const custom = fs.readFileSync(wakePath, 'utf-8').trim();
       if (custom.length > 0) wakeMessage = custom;
