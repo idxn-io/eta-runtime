@@ -12,5 +12,8 @@ export { EmbeddingProvider } from './embeddings.js';
 export { VectorStore } from './vector-store.js';
 export { MemoryIndexer } from './indexer.js';
 
-// ─── Tool factory ─────────────────────────────────────────────────────────────
-export { createMemoryTools } from './tools.js';
+// ─── Service client (replaces in-process ONNX) ───────────────────────────────
+export { MemoryServiceClient } from './memory-service-client.js';
+
+// ─── Tool factories ──────────────────────────────────────────────────────────
+export { createMemoryTools, createMemoryToolsWithService } from './tools.js';

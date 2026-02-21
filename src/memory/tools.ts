@@ -4,21 +4,26 @@
  * Memory management tools for the Eta agent.
  *
  * Tools registered:
- *   memory_search — semantic search over indexed memory files
+ *   memory_search — semantic + full-text search over indexed memory files
  *   memory_read   — read a memory file (or slice of it)
- *   memory_write  — write/append to a memory file, then re-index
+ *   memory_write  — write/append to a memory file, then re-index via service
  *   memory_list   — list all memory files with metadata
  *
  * All paths are workspace-relative (e.g. "MEMORY.md", "memory/2026-02-18.md").
  * Absolute paths are rejected to prevent directory traversal.
  *
- * The indexer and store references are passed at registration time via closures,
- * so the tools don't need to import singletons.
+ * Search and indexing are delegated to the out-of-process memory service
+ * (memory-service.py on localhost:9321) via MemoryServiceClient.
+ * This eliminates the ONNX memory leak that caused OOM kills.
  */
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { ToolDefinition, ToolResult } from '../tools/types.js';
+import type { MemoryServiceClient } from './memory-service-client.js';
+
+// ─── Legacy imports for backward compatibility ────────────────────────────────
+// These are only needed if createMemoryTools is called with the old signature
 import type { EmbeddingProvider } from './embeddings.js';
 import type { VectorStore } from './vector-store.js';
 import type { MemoryIndexer } from './indexer.js';
@@ -43,11 +48,25 @@ function safePath(relPath: string, workspaceDir: string): string | null {
 // ─── Tool factories ───────────────────────────────────────────────────────────
 
 /**
- * Create all four memory tools with the given subsystem references.
+ * Create all four memory tools using the out-of-process memory service.
  *
- * Call once at boot time, passing in the live EmbeddingProvider, VectorStore,
- * and MemoryIndexer instances. Returns an array of ToolDefinition objects
- * ready to register with ToolRegistry.
+ * New signature: pass a MemoryServiceClient instance.
+ * The client handles search and re-indexing via HTTP to the memory service.
+ */
+export function createMemoryToolsWithService(
+  client: MemoryServiceClient,
+): ToolDefinition[] {
+  return [
+    makeMemorySearchToolService(client),
+    makeMemoryReadTool(),
+    makeMemoryWriteToolService(client),
+    makeMemoryListTool(),
+  ];
+}
+
+/**
+ * Legacy: Create memory tools with in-process ONNX embeddings.
+ * Kept for backward compatibility — boot.ts should use createMemoryToolsWithService.
  */
 export function createMemoryTools(
   embeddings: EmbeddingProvider,
@@ -55,18 +74,17 @@ export function createMemoryTools(
   indexer: MemoryIndexer,
 ): ToolDefinition[] {
   return [
-    makeMemorySearchTool(embeddings, store),
+    makeMemorySearchToolLegacy(embeddings, store),
     makeMemoryReadTool(),
-    makeMemoryWriteTool(indexer),
+    makeMemoryWriteToolLegacy(indexer),
     makeMemoryListTool(),
   ];
 }
 
-// ─── memory_search ────────────────────────────────────────────────────────────
+// ─── memory_search (service-backed) ───────────────────────────────────────────
 
-function makeMemorySearchTool(
-  embeddings: EmbeddingProvider,
-  store: VectorStore,
+function makeMemorySearchToolService(
+  client: MemoryServiceClient,
 ): ToolDefinition {
   return {
     name: 'memory_search',
@@ -102,22 +120,18 @@ function makeMemorySearchTool(
         return { status: 'error', error: 'query must not be empty' };
       }
 
-      let queryEmbedding: number[];
       try {
-        queryEmbedding = await embeddings.embed(query.trim());
+        const results = await client.search(query.trim(), { maxResults, minScore });
+        return {
+          status: 'success',
+          data: { results },
+        };
       } catch (err) {
         return {
           status: 'error',
-          error: `Failed to embed query: ${String(err)}`,
+          error: `Memory search failed: ${String(err)}`,
         };
       }
-
-      const results = store.search(queryEmbedding, { maxResults, minScore });
-
-      return {
-        status: 'success',
-        data: { results },
-      };
     },
   };
 }
@@ -187,9 +201,9 @@ function makeMemoryReadTool(): ToolDefinition {
   };
 }
 
-// ─── memory_write ─────────────────────────────────────────────────────────────
+// ─── memory_write (service-backed) ────────────────────────────────────────────
 
-function makeMemoryWriteTool(indexer: MemoryIndexer): ToolDefinition {
+function makeMemoryWriteToolService(client: MemoryServiceClient): ToolDefinition {
   return {
     name: 'memory_write',
     description:
@@ -246,13 +260,18 @@ function makeMemoryWriteTool(indexer: MemoryIndexer): ToolDefinition {
 
       const bytes = Buffer.byteLength(content, 'utf-8');
 
-      // DISABLED: ONNX embedding worker leaks ~680MB per reindex call (native memory
-      // outside V8 heap). Causes OOM kills within minutes of active use.
-      // Index is built from cache on boot and stays static until restart.
-      // TODO: Replace ONNX with SQLite FTS5 or out-of-process embedding service.
-      // indexer.reindex(relPath).catch((err) => {
-      //   console.warn(`[memory] reindex failed for '${relPath}':`, String(err));
-      // });
+      // Re-index via the out-of-process memory service.
+      // Read the full file content (after write) and send to the service.
+      // Fire-and-forget: indexing failure doesn't block the write response.
+      try {
+        const fullContent = fs.readFileSync(absPath, 'utf-8');
+        // Don't await — let it happen in the background
+        client.reindex(relPath, fullContent).catch((err) => {
+          console.warn(`[memory] reindex failed for '${relPath}':`, String(err));
+        });
+      } catch (err) {
+        console.warn(`[memory] failed to read file for reindex: ${String(err)}`);
+      }
 
       return {
         status: 'success',
@@ -294,26 +313,172 @@ function makeMemoryListTool(): ToolDefinition {
         });
       }
 
-      // Collect memory/ directory files
+      // Collect memory/ directory files (including subdirectories)
       const memoryDir = path.resolve(context.workspaceDir, 'memory');
       if (fs.existsSync(memoryDir) && fs.statSync(memoryDir).isDirectory()) {
-        const entries = fs.readdirSync(memoryDir, { withFileTypes: true });
-        for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-          if (entry.isFile()) {
-            const absEntry = path.resolve(memoryDir, entry.name);
-            const stat = fs.statSync(absEntry);
-            files.push({
-              path: `memory/${entry.name}`,
-              sizeBytes: stat.size,
-              modified: stat.mtime.toISOString(),
-            });
-          }
-        }
+        collectFiles(memoryDir, 'memory', files);
       }
 
       return {
         status: 'success',
         data: { files },
+      };
+    },
+  };
+}
+
+/**
+ * Recursively collect files from a directory.
+ */
+function collectFiles(
+  absDir: string,
+  relDir: string,
+  out: Array<{ path: string; sizeBytes: number; modified: string }>,
+): void {
+  const entries = fs.readdirSync(absDir, { withFileTypes: true });
+  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+    const absEntry = path.resolve(absDir, entry.name);
+    const relEntry = `${relDir}/${entry.name}`;
+    if (entry.isFile()) {
+      const stat = fs.statSync(absEntry);
+      out.push({
+        path: relEntry,
+        sizeBytes: stat.size,
+        modified: stat.mtime.toISOString(),
+      });
+    } else if (entry.isDirectory()) {
+      collectFiles(absEntry, relEntry, out);
+    }
+  }
+}
+
+// ─── Legacy tool factories (in-process ONNX — kept for backward compat) ──────
+
+function makeMemorySearchToolLegacy(
+  embeddings: EmbeddingProvider,
+  store: VectorStore,
+): ToolDefinition {
+  return {
+    name: 'memory_search',
+    description:
+      'Semantic search over indexed memory files (MEMORY.md and files in memory/). ' +
+      'Returns relevant chunks ranked by similarity to the query. ' +
+      'Use this to find past context, decisions, or notes related to a topic.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'The search query — describe what you are looking for',
+        },
+        maxResults: {
+          type: 'number',
+          description: 'Maximum number of results to return (default 10)',
+        },
+        minScore: {
+          type: 'number',
+          description: 'Minimum similarity score 0–1 (default 0.3)',
+        },
+      },
+      required: ['query'],
+    },
+
+    async handler(params, _context): Promise<ToolResult> {
+      const query = params['query'] as string;
+      const maxResults = (params['maxResults'] as number | undefined) ?? 10;
+      const minScore = (params['minScore'] as number | undefined) ?? 0.3;
+
+      if (!query || query.trim().length === 0) {
+        return { status: 'error', error: 'query must not be empty' };
+      }
+
+      let queryEmbedding: number[];
+      try {
+        queryEmbedding = await embeddings.embed(query.trim());
+      } catch (err) {
+        return {
+          status: 'error',
+          error: `Failed to embed query: ${String(err)}`,
+        };
+      }
+
+      const results = store.search(queryEmbedding, { maxResults, minScore });
+
+      return {
+        status: 'success',
+        data: { results },
+      };
+    },
+  };
+}
+
+function makeMemoryWriteToolLegacy(indexer: MemoryIndexer): ToolDefinition {
+  return {
+    name: 'memory_write',
+    description:
+      'Write or append to a memory file. Creates the file and parent directories ' +
+      'if they do not exist. Automatically re-indexes the file after writing so ' +
+      'memory_search reflects the updated content. ' +
+      'Default mode is "append" — always appends to the end of the file.',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: {
+          type: 'string',
+          description: 'Workspace-relative path (e.g. "memory/2026-02-18.md")',
+        },
+        content: {
+          type: 'string',
+          description: 'Content to write or append',
+        },
+        mode: {
+          type: 'string',
+          enum: ['overwrite', 'append'],
+          description: 'Write mode: "overwrite" replaces the file, "append" adds to it (default)',
+        },
+      },
+      required: ['path', 'content'],
+    },
+
+    async handler(params, context): Promise<ToolResult> {
+      const relPath = params['path'] as string;
+      const content = (params['content'] as string) ?? '';
+      const mode = (params['mode'] as 'overwrite' | 'append' | undefined) ?? 'append';
+
+      const absPath = safePath(relPath, context.workspaceDir);
+      if (absPath === null) {
+        return { status: 'error', error: `Invalid path: '${relPath}'` };
+      }
+
+      const dir = path.dirname(absPath);
+      fs.mkdirSync(dir, { recursive: true });
+
+      if (mode === 'overwrite') {
+        fs.writeFileSync(absPath, content, 'utf-8');
+      } else {
+        if (fs.existsSync(absPath)) {
+          const existing = fs.readFileSync(absPath, 'utf-8');
+          const separator = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
+          fs.appendFileSync(absPath, separator + content, 'utf-8');
+        } else {
+          fs.writeFileSync(absPath, content, 'utf-8');
+        }
+      }
+
+      const bytes = Buffer.byteLength(content, 'utf-8');
+
+      // DISABLED: ONNX embedding worker leaks ~680MB per reindex call
+      // indexer.reindex(relPath).catch((err) => {
+      //   console.warn(`[memory] reindex failed for '${relPath}':`, String(err));
+      // });
+
+      return {
+        status: 'success',
+        data: {
+          written: true,
+          path: relPath,
+          bytes,
+        },
       };
     },
   };

@@ -276,15 +276,18 @@ describe('memory tools', () => {
       expect(result.status).toBe('error');
     });
 
-    it('triggers reindex after writing (fire-and-forget)', async () => {
+    it('legacy path: reindex is disabled (ONNX leak mitigation)', async () => {
+      // The legacy createMemoryTools path has in-process ONNX reindex disabled
+      // to prevent the 680MB/call memory leak. Re-indexing is handled by the
+      // out-of-process memory service (createMemoryToolsWithService).
       const reindexSpy = vi.spyOn(indexer, 'reindex').mockResolvedValue(1);
       await tools['memory_write']!.handler(
         { path: 'memory/note.md', content: 'new content' },
         ctx,
       );
-      // Give the fire-and-forget a tick to fire
       await new Promise((resolve) => setTimeout(resolve, 10));
-      expect(reindexSpy).toHaveBeenCalledWith('memory/note.md');
+      // Legacy path should NOT call reindex (it's commented out)
+      expect(reindexSpy).not.toHaveBeenCalled();
       reindexSpy.mockRestore();
     });
 

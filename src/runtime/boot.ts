@@ -65,7 +65,7 @@ import { VoiceTranscriber } from '../voice/index.js';
 import { JobStore, Scheduler, createCronTools } from '../scheduler/index.js';
 import type { CronJobDefinition, SchedulerConfig } from '../scheduler/index.js';
 import { ModuleLoader, createModuleTools } from '../modules/index.js';
-import { EmbeddingProvider, VectorStore, MemoryIndexer, createMemoryTools } from '../memory/index.js';
+import { EmbeddingProvider, VectorStore, MemoryIndexer, createMemoryTools, MemoryServiceClient, createMemoryToolsWithService } from '../memory/index.js';
 import { SubAgentManager, createSubAgentTools } from '../subagents/index.js';
 import type { EtaConfig } from './config-types.js';
 
@@ -238,30 +238,43 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
   console.log(`[boot] registered ${subAgentTools.length} sub-agent tools`);
 
   // ── 7c. Memory subsystem ─────────────────────────────────────────────────
-  //   EmbeddingProvider loads lazily on first search — no model download at boot.
-  //   indexAll() is fire-and-forget: boot is NOT blocked by indexing.
-  const embeddingProvider = new EmbeddingProvider();
-  const vectorStore = new VectorStore();
-  const memoryIndexer = new MemoryIndexer(workspaceDir, embeddingProvider, vectorStore);
+  //   Uses the out-of-process memory service (eta-memory.service) for search
+  //   and indexing. No ONNX in-process — eliminates the 680MB/reindex leak.
+  //
+  //   Falls back to in-process ONNX if the service is unavailable (e.g. first
+  //   boot before the service is set up). The fallback path disposes the ONNX
+  //   worker after initial indexing to limit memory growth.
+  const memoryClient = new MemoryServiceClient();
+  const serviceAvailable = await memoryClient.isAvailable();
 
-  const memoryTools = createMemoryTools(embeddingProvider, vectorStore, memoryIndexer);
+  let memoryTools: ReturnType<typeof createMemoryToolsWithService>;
+
+  if (serviceAvailable) {
+    // Preferred path: out-of-process service handles all embedding + search
+    memoryTools = createMemoryToolsWithService(memoryClient);
+    console.log('[boot] memory service connected (out-of-process, no ONNX in runtime)');
+  } else {
+    // Fallback: in-process ONNX (legacy path — will be removed)
+    console.warn('[boot] memory service unavailable — falling back to in-process ONNX');
+    const embeddingProvider = new EmbeddingProvider();
+    const vectorStore = new VectorStore();
+    const memoryIndexer = new MemoryIndexer(workspaceDir, embeddingProvider, vectorStore);
+    memoryTools = createMemoryTools(embeddingProvider, vectorStore, memoryIndexer);
+
+    // Fire-and-forget: index all memory files in the background
+    memoryIndexer.indexAll().then(({ files, chunks }) => {
+      console.log(`[boot] memory indexed (in-process): ${files} files, ${chunks} chunks`);
+      embeddingProvider.dispose();
+      console.log('[boot] embedding worker disposed (ONNX memory reclaimed)');
+    }).catch((err) => {
+      console.warn('[boot] memory indexing failed (non-fatal):', String(err));
+    });
+  }
+
   for (const tool of memoryTools) {
     toolRegistry.register(tool);
   }
   console.log(`[boot] registered ${memoryTools.length} memory tools`);
-
-  // Fire-and-forget: index all memory files in the background.
-  // Any error is logged but does NOT crash boot or the agent.
-  memoryIndexer.indexAll().then(({ files, chunks }) => {
-    console.log(`[boot] memory indexed: ${files} files, ${chunks} chunks`);
-    // Kill the ONNX embedding worker after boot indexing to reclaim ~336MB of native memory.
-    // The worker leaks ~680MB per reindex call, and mid-session reindexing is disabled.
-    // Search still works (vectors are in the in-memory store), just no new embeddings until restart.
-    embeddingProvider.dispose();
-    console.log('[boot] embedding worker disposed (ONNX memory reclaimed)');
-  }).catch((err) => {
-    console.warn('[boot] memory indexing failed (non-fatal):', String(err));
-  });
 
   // ── 8. Scheduler (optional) ───────────────────────────────────────────────
   let scheduler: Scheduler | null = null;
