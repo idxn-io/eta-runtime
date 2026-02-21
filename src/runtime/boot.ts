@@ -254,6 +254,11 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
   // Any error is logged but does NOT crash boot or the agent.
   memoryIndexer.indexAll().then(({ files, chunks }) => {
     console.log(`[boot] memory indexed: ${files} files, ${chunks} chunks`);
+    // Kill the ONNX embedding worker after boot indexing to reclaim ~336MB of native memory.
+    // The worker leaks ~680MB per reindex call, and mid-session reindexing is disabled.
+    // Search still works (vectors are in the in-memory store), just no new embeddings until restart.
+    embeddingProvider.dispose();
+    console.log('[boot] embedding worker disposed (ONNX memory reclaimed)');
   }).catch((err) => {
     console.warn('[boot] memory indexing failed (non-fatal):', String(err));
   });

@@ -246,11 +246,13 @@ function makeMemoryWriteTool(indexer: MemoryIndexer): ToolDefinition {
 
       const bytes = Buffer.byteLength(content, 'utf-8');
 
-      // Re-index the modified file so memory_search stays current
-      // Non-fatal: if indexing fails, the write still succeeded
-      indexer.reindex(relPath).catch((err) => {
-        console.warn(`[memory] reindex failed for '${relPath}':`, String(err));
-      });
+      // DISABLED: ONNX embedding worker leaks ~680MB per reindex call (native memory
+      // outside V8 heap). Causes OOM kills within minutes of active use.
+      // Index is built from cache on boot and stays static until restart.
+      // TODO: Replace ONNX with SQLite FTS5 or out-of-process embedding service.
+      // indexer.reindex(relPath).catch((err) => {
+      //   console.warn(`[memory] reindex failed for '${relPath}':`, String(err));
+      // });
 
       return {
         status: 'success',
