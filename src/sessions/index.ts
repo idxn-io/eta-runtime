@@ -33,6 +33,18 @@ export { Compactor } from './compactor.js';
 // ─── Repair ───────────────────────────────────────────────────────────────────
 export { repairHistory } from './repair.js';
 
+// ─── Session State (ECS-style runtime state) ─────────────────────────────────
+export { SessionStateStore } from './session-state.js';
+export type {
+  SessionState,
+  InferenceComponent,
+  MessageQueueComponent,
+  GroupDelayComponent,
+  TelegramStreamComponent,
+  TelegramToolProgressComponent,
+  TelegramTypingComponent,
+} from './session-state.js';
+
 // ─── Session Events ───────────────────────────────────────────────────────────
 export {
   SessionCreatedEvent,

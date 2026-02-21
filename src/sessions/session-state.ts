@@ -1,0 +1,516 @@
+/**
+ * src/sessions/session-state.ts
+ *
+ * ECS-style session state — all runtime state for a session lives here.
+ *
+ * Previously, session runtime state was scattered across multiple Maps/Sets
+ * in AgentRuntime (inFlight, messageQueue, cancellationTokens, abortControllers,
+ * groupDelayTimers, waitingForSubstance) and TelegramPlugin (activeStreams,
+ * activeToolProgress, typingTimers). These parallel state stores, all keyed
+ * by session strings, could get out of sync — causing cross-session leaks,
+ * stale state, and debugging nightmares.
+ *
+ * Now: ONE SessionState per session key, with typed components. Any system
+ * (runtime, channel plugin, relay) reads/writes components on the same entity.
+ * No ambiguity about which session a piece of state belongs to.
+ *
+ * The SessionStateStore is a singleton shared across the runtime, passed to
+ * any system that needs session runtime state.
+ */
+
+import type { MessageReceivedEvent } from '../core/event-types.js';
+
+// ─── Component Types ──────────────────────────────────────────────────────────
+
+/** Inference is currently running for this session */
+export interface InferenceComponent {
+  /** Whether inference is in-flight */
+  active: boolean;
+  /** Cancellation token — checked by InferenceLoop between iterations */
+  cancellationToken: { cancelled: boolean };
+  /** AbortController for killing in-flight API streams (group chat restart) */
+  abortController?: AbortController;
+}
+
+/** Messages queued while inference is in-flight */
+export interface MessageQueueComponent {
+  events: MessageReceivedEvent[];
+}
+
+/** Group chat delay state — waiting for message burst to settle */
+export interface GroupDelayComponent {
+  /** The pending delay timer */
+  timer: ReturnType<typeof setTimeout>;
+  /** Whether we're waiting for the "real" message after a typing indicator */
+  waitingForSubstance: boolean;
+}
+
+/** Telegram streaming state — progressive message display */
+export interface TelegramStreamComponent {
+  /** Chat ID the placeholder was sent to */
+  chatId: number;
+  /** Message ID of the streaming placeholder (0 = not yet sent) */
+  messageId: number;
+  /** Accumulated text content from InferenceChunkEvents */
+  accumulated: string;
+  /** Debounce timer for edit batching */
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+/** Telegram tool progress indicator state */
+export interface TelegramToolProgressComponent {
+  /** Chat ID the progress message was sent to */
+  chatId: number;
+  /** Message ID of the progress message */
+  messageId: number;
+  /** Tool call lines accumulated */
+  lines: string[];
+  /** Timer for debouncing edits */
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+/** Telegram typing indicator state */
+export interface TelegramTypingComponent {
+  /** Chat ID where typing action is being sent */
+  chatId: number;
+  /** Interval timer for repeated sendChatAction calls */
+  timer: ReturnType<typeof setInterval>;
+}
+
+// ─── Session State Entity ─────────────────────────────────────────────────────
+
+/**
+ * All runtime state for a single session. Each field is an optional component.
+ * Missing component = that subsystem isn't active for this session.
+ */
+export interface SessionState {
+  /** Canonical session key (entity ID) */
+  readonly key: string;
+
+  /** Whether this is a group session (derived from config, cached at creation) */
+  readonly isGroup: boolean;
+
+  /** Chat ID for this session (Telegram-specific, cached from first message) */
+  chatId?: number;
+
+  /** Inference state */
+  inference?: InferenceComponent;
+
+  /** Queued messages */
+  queue?: MessageQueueComponent;
+
+  /** Group chat delay */
+  groupDelay?: GroupDelayComponent;
+
+  /** Telegram streaming */
+  telegramStream?: TelegramStreamComponent;
+
+  /** Telegram tool progress */
+  telegramToolProgress?: TelegramToolProgressComponent;
+
+  /** Telegram typing indicator */
+  telegramTyping?: TelegramTypingComponent;
+}
+
+// ─── Session State Store ──────────────────────────────────────────────────────
+
+/**
+ * Central store for all session runtime state.
+ * Singleton — created during boot, passed to all systems that need it.
+ *
+ * Thread-safe by construction: Node.js is single-threaded, and all access
+ * is synchronous reads/writes to a Map.
+ */
+export class SessionStateStore {
+  private readonly states = new Map<string, SessionState>();
+
+  /** Group session keys — derived from chatRelay config at construction time */
+  private readonly groupSessionKeys = new Set<string>();
+
+  constructor(groupSessionKeys?: string[]) {
+    if (groupSessionKeys) {
+      for (const key of groupSessionKeys) {
+        this.groupSessionKeys.add(key);
+        // Also add with main: prefix
+        this.groupSessionKeys.add(`main:${key}`);
+      }
+    }
+  }
+
+  /**
+   * Get or create session state for a key.
+   * Always returns a valid SessionState — creates on first access.
+   */
+  get(sessionKey: string): SessionState {
+    let state = this.states.get(sessionKey);
+    if (!state) {
+      const bareKey = sessionKey.replace(/^main:/, '');
+      state = {
+        key: sessionKey,
+        isGroup: this.groupSessionKeys.has(sessionKey) || this.groupSessionKeys.has(bareKey),
+      };
+      this.states.set(sessionKey, state);
+    }
+    return state;
+  }
+
+  /**
+   * Check if a session has active inference.
+   */
+  isInFlight(sessionKey: string): boolean {
+    return this.states.get(sessionKey)?.inference?.active === true;
+  }
+
+  /**
+   * Check if a session is a group session.
+   */
+  isGroup(sessionKey: string): boolean {
+    return this.get(sessionKey).isGroup;
+  }
+
+  /**
+   * Start inference for a session. Returns the cancellation token.
+   */
+  startInference(sessionKey: string): InferenceComponent {
+    const state = this.get(sessionKey);
+    state.inference = {
+      active: true,
+      cancellationToken: { cancelled: false },
+    };
+    return state.inference;
+  }
+
+  /**
+   * Start inference with an AbortController (for group sessions).
+   */
+  startInferenceWithAbort(sessionKey: string): InferenceComponent {
+    const state = this.get(sessionKey);
+    const controller = new AbortController();
+    state.inference = {
+      active: true,
+      cancellationToken: { cancelled: false },
+      abortController: controller,
+    };
+    return state.inference;
+  }
+
+  /**
+   * End inference for a session. Clears inference component.
+   */
+  endInference(sessionKey: string): void {
+    const state = this.states.get(sessionKey);
+    if (state) {
+      state.inference = undefined;
+    }
+  }
+
+  /**
+   * Cancel inference — sets cancellation flag and aborts controller.
+   * Returns true if there was active inference to cancel.
+   */
+  cancelInference(sessionKey: string): boolean {
+    const state = this.states.get(sessionKey);
+    if (!state?.inference?.active) return false;
+
+    state.inference.cancellationToken.cancelled = true;
+    state.inference.abortController?.abort();
+    return true;
+  }
+
+  /**
+   * Abort inference (for group chat restart) — aborts the API stream
+   * but doesn't mark as cancelled (the runtime will restart, not stop).
+   */
+  abortForRestart(sessionKey: string): boolean {
+    const state = this.states.get(sessionKey);
+    if (!state?.inference?.active) return false;
+
+    state.inference.cancellationToken.cancelled = true;
+    state.inference.abortController?.abort();
+    state.inference.active = false;
+    return true;
+  }
+
+  // ─── Message Queue ──────────────────────────────────────────────────────────
+
+  /**
+   * Queue a message for later processing.
+   */
+  enqueue(sessionKey: string, event: MessageReceivedEvent): number {
+    const state = this.get(sessionKey);
+    if (!state.queue) {
+      state.queue = { events: [] };
+    }
+    state.queue.events.push(event);
+    return state.queue.events.length;
+  }
+
+  /**
+   * Dequeue the next message. Returns undefined if queue is empty.
+   */
+  dequeue(sessionKey: string): MessageReceivedEvent | undefined {
+    const state = this.states.get(sessionKey);
+    if (!state?.queue || state.queue.events.length === 0) return undefined;
+    const event = state.queue.events.shift();
+    if (state.queue.events.length === 0) {
+      state.queue = undefined;
+    }
+    return event;
+  }
+
+  /**
+   * Drain all queued messages.
+   */
+  drainQueue(sessionKey: string): MessageReceivedEvent[] {
+    const state = this.states.get(sessionKey);
+    if (!state?.queue) return [];
+    const events = state.queue.events;
+    state.queue = undefined;
+    return events;
+  }
+
+  /**
+   * Check if there are queued messages.
+   */
+  hasQueuedMessages(sessionKey: string): boolean {
+    const state = this.states.get(sessionKey);
+    return (state?.queue?.events.length ?? 0) > 0;
+  }
+
+  // ─── Group Delay ────────────────────────────────────────────────────────────
+
+  /**
+   * Set or reset the group delay timer.
+   * Clears any existing timer before setting the new one.
+   * Returns the delay in ms.
+   */
+  setGroupDelay(
+    sessionKey: string,
+    callback: () => void,
+    delayMs?: number,
+  ): number {
+    const state = this.get(sessionKey);
+    const delay = delayMs ?? 2000 + Math.random() * 3000;
+
+    // Clear existing timer
+    if (state.groupDelay) {
+      clearTimeout(state.groupDelay.timer);
+    }
+
+    state.groupDelay = {
+      timer: setTimeout(() => {
+        // Clean up the component when timer fires
+        const s = this.states.get(sessionKey);
+        if (s) s.groupDelay = undefined;
+        callback();
+      }, delay),
+      waitingForSubstance: state.groupDelay?.waitingForSubstance ?? false,
+    };
+
+    return Math.round(delay);
+  }
+
+  /**
+   * Clear the group delay timer.
+   */
+  clearGroupDelay(sessionKey: string): void {
+    const state = this.states.get(sessionKey);
+    if (state?.groupDelay) {
+      clearTimeout(state.groupDelay.timer);
+      state.groupDelay = undefined;
+    }
+  }
+
+  /**
+   * Set/get the "waiting for substance" flag (typing indicator received).
+   */
+  setWaitingForSubstance(sessionKey: string, waiting: boolean): void {
+    const state = this.get(sessionKey);
+    if (state.groupDelay) {
+      state.groupDelay.waitingForSubstance = waiting;
+    } else if (waiting) {
+      // Create a placeholder groupDelay component just for the flag
+      // Timer will never fire — we'll clear it when substance arrives
+      state.groupDelay = {
+        timer: setTimeout(() => {}, 0),
+        waitingForSubstance: true,
+      };
+    }
+  }
+
+  isWaitingForSubstance(sessionKey: string): boolean {
+    return this.states.get(sessionKey)?.groupDelay?.waitingForSubstance === true;
+  }
+
+  // ─── Telegram Stream ────────────────────────────────────────────────────────
+
+  /**
+   * Create a streaming placeholder state.
+   */
+  startStream(sessionKey: string, chatId: number, initialDelta: string): TelegramStreamComponent {
+    const state = this.get(sessionKey);
+    state.telegramStream = {
+      chatId,
+      messageId: 0,
+      accumulated: initialDelta,
+      timer: null,
+    };
+    return state.telegramStream;
+  }
+
+  /**
+   * Get the active stream state, if any.
+   */
+  getStream(sessionKey: string): TelegramStreamComponent | undefined {
+    return this.states.get(sessionKey)?.telegramStream;
+  }
+
+  /**
+   * Clear the stream state.
+   */
+  clearStream(sessionKey: string): void {
+    const state = this.states.get(sessionKey);
+    if (state?.telegramStream) {
+      if (state.telegramStream.timer !== null) {
+        clearTimeout(state.telegramStream.timer);
+      }
+      state.telegramStream = undefined;
+    }
+  }
+
+  // ─── Telegram Tool Progress ─────────────────────────────────────────────────
+
+  /**
+   * Create or get tool progress state.
+   */
+  getOrCreateToolProgress(
+    sessionKey: string,
+    chatId: number,
+  ): TelegramToolProgressComponent {
+    const state = this.get(sessionKey);
+    if (!state.telegramToolProgress) {
+      state.telegramToolProgress = {
+        chatId,
+        messageId: 0,
+        lines: [],
+        timer: null,
+      };
+    }
+    return state.telegramToolProgress;
+  }
+
+  getToolProgress(sessionKey: string): TelegramToolProgressComponent | undefined {
+    return this.states.get(sessionKey)?.telegramToolProgress;
+  }
+
+  clearToolProgress(sessionKey: string): void {
+    const state = this.states.get(sessionKey);
+    if (state?.telegramToolProgress) {
+      if (state.telegramToolProgress.timer !== null) {
+        clearTimeout(state.telegramToolProgress.timer);
+      }
+      state.telegramToolProgress = undefined;
+    }
+  }
+
+  hasToolProgress(sessionKey: string): boolean {
+    return this.states.get(sessionKey)?.telegramToolProgress !== undefined;
+  }
+
+  // ─── Telegram Typing ────────────────────────────────────────────────────────
+
+  /**
+   * Start a typing indicator. Stores the interval timer.
+   */
+  startTyping(sessionKey: string, chatId: number, timer: ReturnType<typeof setInterval>): void {
+    const state = this.get(sessionKey);
+    // Clear existing typing for this session
+    if (state.telegramTyping) {
+      clearInterval(state.telegramTyping.timer);
+    }
+    state.telegramTyping = { chatId, timer };
+  }
+
+  stopTyping(sessionKey: string): void {
+    const state = this.states.get(sessionKey);
+    if (state?.telegramTyping) {
+      clearInterval(state.telegramTyping.timer);
+      state.telegramTyping = undefined;
+    }
+  }
+
+  // ─── Chat ID ────────────────────────────────────────────────────────────────
+
+  /**
+   * Set the chat ID for a session (Telegram-specific).
+   */
+  setChatId(sessionKey: string, chatId: number): void {
+    this.get(sessionKey).chatId = chatId;
+  }
+
+  /**
+   * Get the chat ID for a session.
+   */
+  getChatId(sessionKey: string): number | undefined {
+    return this.states.get(sessionKey)?.chatId;
+  }
+
+  // ─── Cleanup ────────────────────────────────────────────────────────────────
+
+  /**
+   * Clean up ALL runtime state for a session.
+   * Called on error recovery or session disposal.
+   */
+  cleanup(sessionKey: string): void {
+    const state = this.states.get(sessionKey);
+    if (!state) return;
+
+    // Cancel inference
+    if (state.inference) {
+      state.inference.cancellationToken.cancelled = true;
+      state.inference.abortController?.abort();
+    }
+
+    // Clear timers
+    if (state.groupDelay) {
+      clearTimeout(state.groupDelay.timer);
+    }
+    if (state.telegramStream?.timer) {
+      clearTimeout(state.telegramStream.timer);
+    }
+    if (state.telegramToolProgress?.timer) {
+      clearTimeout(state.telegramToolProgress.timer);
+    }
+    if (state.telegramTyping) {
+      clearInterval(state.telegramTyping.timer);
+    }
+
+    this.states.delete(sessionKey);
+  }
+
+  /**
+   * List all active session keys (for debugging).
+   */
+  keys(): string[] {
+    return Array.from(this.states.keys());
+  }
+
+  /**
+   * Debug dump of all session states.
+   */
+  dump(): Record<string, Partial<SessionState>> {
+    const result: Record<string, Partial<SessionState>> = {};
+    for (const [key, state] of this.states) {
+      result[key] = {
+        isGroup: state.isGroup,
+        chatId: state.chatId,
+        inference: state.inference ? {
+          active: state.inference.active,
+          cancellationToken: state.inference.cancellationToken,
+        } : undefined,
+        queue: state.queue ? { events: state.queue.events } : undefined,
+      };
+    }
+    return result;
+  }
+}

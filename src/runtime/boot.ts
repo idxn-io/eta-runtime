@@ -344,7 +344,20 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
 
   // ── 10b. Command router (slash commands bypass inference) ──────────────────
   const commandRouter = new CommandRouter(config, bus, sessionManager, toolRegistry);
-  commandRouter.setCancellationMap(runtime.cancellationTokens);
+  // Command router needs a Map-like interface for cancellation checks.
+  // Create a proxy that delegates to SessionStateStore.
+  const cancellationProxy = new Proxy(new Map<string, { cancelled: boolean }>(), {
+    get(target, prop) {
+      if (prop === 'get') {
+        return (key: string) => runtime.sessionState.get(key).inference?.cancellationToken;
+      }
+      if (prop === 'has') {
+        return (key: string) => runtime.sessionState.isInFlight(key);
+      }
+      return Reflect.get(target, prop);
+    },
+  });
+  commandRouter.setCancellationMap(cancellationProxy);
   commandRouter.setCancelInference((key) => runtime.cancelInference(key));
   runtime.setCommandRouter(commandRouter);
   console.log('[boot] agent runtime + command router ready');
