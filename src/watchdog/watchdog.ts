@@ -72,6 +72,39 @@ export function isHeartbeatStale(sessionsDir: string): boolean {
   } catch { return false; } // file not yet written — not stale
 }
 
+/** Health snapshot written by the runtime every 5 minutes. */
+export interface HealthSnapshot {
+  timestamp: number;
+  pid: number;
+  uptimeMinutes: number;
+  memory: {
+    rssMB: number;
+    heapUsedMB: number;
+    heapTotalMB: number;
+    externalMB: number;
+    arrayBuffersMB: number;
+  };
+}
+
+const RSS_LIMIT_MB = 2048; // Kill if RSS exceeds 2GB
+
+/** Read the health snapshot file. Returns null if absent or unparseable. */
+export function readHealthSnapshot(sessionsDir: string): HealthSnapshot | null {
+  try {
+    const raw = fs.readFileSync(path.join(sessionsDir, '.health.json'), 'utf-8');
+    return JSON.parse(raw) as HealthSnapshot;
+  } catch { return null; }
+}
+
+/** True if the runtime's RSS exceeds the safety limit. */
+export function isMemoryExcessive(sessionsDir: string): boolean {
+  const snapshot = readHealthSnapshot(sessionsDir);
+  if (!snapshot) return false;
+  // Only act on recent snapshots (< 10 min old) to avoid stale reads
+  if (Date.now() - snapshot.timestamp > 600_000) return false;
+  return snapshot.memory.rssMB > RSS_LIMIT_MB;
+}
+
 function fmtExit(code: number | null, signal: string | null): string {
   return `code=${code ?? 'null'} signal=${signal ?? 'none'}`;
 }
@@ -150,11 +183,26 @@ export async function run(opts: WatchdogOptions): Promise<void> {
     console.log(`[watchdog] runtime pid=${child.pid}`);
 
     // Heartbeat monitor — kill child if it stops writing the heartbeat file
+    // Also checks memory usage via .health.json — kills if RSS exceeds limit
+    let oomKilled = false;
     const hbTimer = setInterval(() => {
       if (isHeartbeatStale(sessionsDir)) {
         console.error('[watchdog] heartbeat stale — killing hung runtime');
         hangKilled = true;
         handleCrash(sessionsDir, manifestDir, null, 'SIGKILL', 'hang', restarts);
+        child.kill('SIGKILL');
+        return;
+      }
+      if (isMemoryExcessive(sessionsDir)) {
+        const snapshot = readHealthSnapshot(sessionsDir);
+        console.error(
+          `[watchdog] RSS ${snapshot?.memory.rssMB ?? '?'}MB exceeds ${RSS_LIMIT_MB}MB limit — ` +
+          `killing for OOM (heap=${snapshot?.memory.heapUsedMB ?? '?'}MB ` +
+          `external=${snapshot?.memory.externalMB ?? '?'}MB ` +
+          `arrayBuffers=${snapshot?.memory.arrayBuffersMB ?? '?'}MB)`,
+        );
+        oomKilled = true;
+        handleCrash(sessionsDir, manifestDir, null, 'SIGKILL', 'oom', restarts);
         child.kill('SIGKILL');
       }
     }, HEARTBEAT_CHECK_MS);
@@ -165,7 +213,7 @@ export async function run(opts: WatchdogOptions): Promise<void> {
 
     if (code === 0) { console.log('[watchdog] runtime exited cleanly — shutting down'); process.exit(0); }
 
-    if (!hangKilled) {
+    if (!hangKilled && !oomKilled) {
       console.error(`[watchdog] runtime crashed (${fmtExit(code, signal)})`);
       handleCrash(sessionsDir, manifestDir, code, signal, 'crash', restarts);
     }

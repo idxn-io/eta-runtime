@@ -514,22 +514,53 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
     console.log('[boot] shutdown complete');
   };
 
-  // ── 15. Health heartbeat — periodic log to prove the process is alive ────
+  // ── 15. Health heartbeat — periodic log + health file for watchdog ────────
   const bootTime = Date.now();
-  const healthTimer = setInterval(() => {
+  const healthFilePath = path.join(sessionsDir, '.health.json');
+  const watchdogHeartbeatPath = path.join(sessionsDir, '.watchdog-heartbeat');
+
+  /** Write full health snapshot to disk + console log. */
+  function writeHealthSnapshot(): void {
+    const mem = process.memoryUsage();
     const uptimeMin = Math.floor((Date.now() - bootTime) / 60_000);
-    const memMB = Math.round(process.memoryUsage().heapUsed / 1_048_576);
-    console.log(`[health] uptime=${uptimeMin}m heap=${memMB}MB pid=${process.pid}`);
-  }, 300_000); // every 5 minutes
-  // Don't let the health timer keep the process alive during shutdown
+    const toMB = (bytes: number) => Math.round(bytes / 1_048_576);
+    const snapshot = {
+      timestamp: Date.now(),
+      pid: process.pid,
+      uptimeMinutes: uptimeMin,
+      memory: {
+        rssMB: toMB(mem.rss),
+        heapUsedMB: toMB(mem.heapUsed),
+        heapTotalMB: toMB(mem.heapTotal),
+        externalMB: toMB(mem.external),
+        arrayBuffersMB: toMB(mem.arrayBuffers ?? 0),
+      },
+    };
+
+    console.log(
+      `[health] uptime=${uptimeMin}m pid=${process.pid} ` +
+      `rss=${snapshot.memory.rssMB}MB heap=${snapshot.memory.heapUsedMB}MB ` +
+      `external=${snapshot.memory.externalMB}MB arrayBuffers=${snapshot.memory.arrayBuffersMB}MB`,
+    );
+
+    try {
+      fs.writeFileSync(healthFilePath, JSON.stringify(snapshot));
+    } catch { /* non-fatal */ }
+
+    // Also update the simple watchdog heartbeat timestamp
+    try {
+      fs.writeFileSync(watchdogHeartbeatPath, Date.now().toString());
+    } catch { /* non-fatal */ }
+  }
+
+  // Write immediately at boot so watchdog has fresh data
+  writeHealthSnapshot();
+
+  // Full health snapshot every 5 minutes (console log + file)
+  const healthTimer = setInterval(writeHealthSnapshot, 300_000);
   healthTimer.unref();
 
-  // ── 16. Watchdog heartbeat — write timestamp every 60s so the watchdog ──
-  //        can detect a hung process (stale > 180s = hung)
-  const watchdogHeartbeatPath = path.join(sessionsDir, '.watchdog-heartbeat');
-  // Write immediately so the watchdog doesn't see a stale file from the
-  // previous run while we're still booting. The interval handles the rest.
-  try { fs.writeFileSync(watchdogHeartbeatPath, Date.now().toString()); } catch { /* non-fatal */ }
+  // Watchdog heartbeat more frequently (every 60s) — just timestamp
   const wdHeartbeatTimer = setInterval(() => {
     try { fs.writeFileSync(watchdogHeartbeatPath, Date.now().toString()); } catch { /* non-fatal */ }
   }, 60_000);
