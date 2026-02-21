@@ -660,14 +660,11 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
         ? payload.sessionKey
         : `main:${payload.sessionKey}`;
 
-      // If we're currently inferring for this session, abort and wait
-      if (sessionState.isInFlight(fullSessionKey)) {
-        console.log(
-          `[chat-relay] typing signal from ${payload.botName ?? event.fromPeer} — aborting inference for ${fullSessionKey}`,
-        );
-        sessionState.setWaitingForSubstance(fullSessionKey, true);
-        sessionState.abortForRestart(fullSessionKey);
-      } else if (sessionState.get(fullSessionKey).groupDelay) {
+      // If we're in the delay phase (haven't started inference yet), defer.
+      // Do NOT abort in-flight inference — if we're already generating a
+      // response, let it finish. Aborting mid-inference causes responses to
+      // silently disappear, making it look like we're ignoring messages.
+      if (sessionState.get(fullSessionKey).groupDelay) {
         // We're in the delay phase — just mark waiting for substance
         // so we wait for their message before starting
         console.log(
