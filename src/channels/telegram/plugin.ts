@@ -831,7 +831,12 @@ export class TelegramChannelPlugin implements ChannelPlugin {
 
     // If there's an active stream for this session, finalize it instead of
     // sending a fresh message — edit the placeholder with the complete text.
-    const sessionKey = this.buildSessionKey(parseInt(event.userId, 10) || 0);
+    // Use the event's session key (normalized) — NOT buildSessionKey(userId),
+    // because in group chats the session key is the group ID (telegram:-100XXX)
+    // while userId is the human who triggered inference.
+    const sessionKey = event.sessionKey
+      ? this.toLocalSessionKey(event.sessionKey)
+      : this.buildSessionKey(parseInt(event.userId, 10) || 0);
     const stream = this.activeStreams.get(sessionKey);
 
     // Slash command responses (from command-router) should always send fresh —
