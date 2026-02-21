@@ -941,6 +941,7 @@ function etaConfigToAgentConfig(eta: EtaConfig): AgentConfig {
       contextFiles: eta.persona.contextFiles,
       memoryFiles: eta.persona.memoryFiles,
       longTermMemory: eta.persona.longTermMemory,
+      relatedSessions: eta.persona.relatedSessions,
     } : undefined,
     providers: eta.providers.map((p) => ({
       ...p,
@@ -1069,6 +1070,7 @@ function applyPersonaDefaults(persona: Partial<AgentConfig['persona']>): AgentCo
     contextFiles: persona.contextFiles ?? ['AGENTS.md', 'TOOLS.md'],
     memoryFiles: persona.memoryFiles ?? 'auto',
     longTermMemory: persona.longTermMemory ?? true,
+    relatedSessions: persona.relatedSessions,
   };
 }
 

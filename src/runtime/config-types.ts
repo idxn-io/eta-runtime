@@ -106,6 +106,24 @@ export interface PersonaConfig {
   memoryFiles?: 'auto' | 'today' | string[];
   /** Enable MEMORY.md long-term memory injection */
   longTermMemory?: boolean;
+  /**
+   * Related sessions whose recent messages should be injected into this session's
+   * volatile system prompt context. Lets the agent see what happened in other
+   * conversations (e.g. group chat context while in a DM).
+   *
+   * Only user and assistant text messages are included — tool calls/results are
+   * skipped to keep the context window lean.
+   */
+  relatedSessions?: RelatedSessionConfig[];
+}
+
+export interface RelatedSessionConfig {
+  /** Session key to pull messages from (e.g. "main:telegram:-1001234567890") */
+  sessionKey: string;
+  /** Human-readable label shown in the context block (e.g. "Trio group chat") */
+  label: string;
+  /** Number of recent text messages to include (default: 10) */
+  lastN?: number;
 }
 
 // ─── Scheduler Config ─────────────────────────────────────────────────────────

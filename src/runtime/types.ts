@@ -77,6 +77,21 @@ export interface PersonaConfig {
    * Should only be true for main sessions (not sub-agents).
    */
   longTermMemory: boolean;
+
+  /**
+   * Related sessions whose recent messages are injected into the volatile
+   * system prompt tier. Only user/assistant text is included (no tool calls).
+   */
+  relatedSessions?: RelatedSessionConfig[];
+}
+
+export interface RelatedSessionConfig {
+  /** Session key to pull messages from (e.g. "main:telegram:-1001234567890") */
+  sessionKey: string;
+  /** Human-readable label (e.g. "Trio group chat") */
+  label: string;
+  /** Number of recent text messages to include (default: 10) */
+  lastN?: number;
 }
 
 // ─── Channel Config ───────────────────────────────────────────────────────────

@@ -28,8 +28,9 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { AgentConfig } from './types.js';
+import type { AgentConfig, RelatedSessionConfig } from './types.js';
 import type { SessionManager } from '../sessions/index.js';
+import type { SessionMessage } from '../sessions/types.js';
 import type { SystemPromptTier } from '../providers/types.js';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
@@ -126,6 +127,17 @@ export class ContextBuilder {
       if (memorySection) {
         sections.push(memorySection);
         usedChars += memorySection.length;
+      }
+    }
+
+    // ── 3b. Related session context ────────────────────────────────────────
+    if (usedChars < budgetChars && this.config.persona.relatedSessions?.length) {
+      const relatedSection = this.buildRelatedSessionContext(
+        sessionKey, sessionManager, budgetChars - usedChars,
+      );
+      if (relatedSection) {
+        sections.push(relatedSection);
+        usedChars += relatedSection.length;
       }
     }
 
@@ -247,6 +259,17 @@ export class ContextBuilder {
       }
     }
 
+    // Related session context
+    if (usedChars < budgetChars && this.config.persona.relatedSessions?.length) {
+      const relatedSection = this.buildRelatedSessionContext(
+        sessionKey, sessionManager, budgetChars - usedChars,
+      );
+      if (relatedSection) {
+        volatileParts.push(relatedSection);
+        usedChars += relatedSection.length;
+      }
+    }
+
     // Runtime context (always included)
     const runtimeBlock = this.buildRuntimeContext(sessionKey, channel, sessionManager);
     volatileParts.push(runtimeBlock);
@@ -323,6 +346,102 @@ export class ContextBuilder {
     // underestimation. Better to overestimate overhead (preserve fewer messages)
     // than underestimate (and trigger re-compaction loops).
     return Math.ceil((totalChars / CHARS_PER_TOKEN) * 1.4);
+  }
+
+  // ─── Related Sessions ───────────────────────────────────────────────────────
+
+  /**
+   * Build a context block from related sessions' recent messages.
+   *
+   * Only includes user and assistant messages that have text content.
+   * Tool calls, tool results, and system messages are skipped — the agent
+   * already has its own tool history, and related session tool spam would
+   * bloat the context without adding value.
+   *
+   * @param currentSessionKey  The session we're building context for (excluded from related)
+   * @param sessionManager     Session manager to read histories from
+   * @param availableChars     Remaining character budget
+   */
+  private buildRelatedSessionContext(
+    currentSessionKey: string,
+    sessionManager: SessionManager,
+    availableChars: number,
+  ): string | null {
+    const related = this.config.persona.relatedSessions;
+    if (!related?.length) return null;
+
+    const blocks: string[] = [];
+    let remaining = availableChars;
+
+    for (const rel of related) {
+      // Don't inject a session into itself
+      if (rel.sessionKey === currentSessionKey) continue;
+
+      const lastN = rel.lastN ?? 10;
+      // Get more messages than needed since we'll filter out tool/system messages
+      const rawHistory = sessionManager.getHistory(rel.sessionKey, lastN * 3);
+      if (rawHistory.length === 0) continue;
+
+      // Filter to user/assistant messages with text content
+      const textMessages = rawHistory.filter((msg: SessionMessage) => {
+        if (msg.role !== 'user' && msg.role !== 'assistant') return false;
+        // Skip assistant messages that are only tool calls (no text)
+        if (msg.role === 'assistant' && msg.toolCalls?.length && !this.messageText(msg)) return false;
+        return !!this.messageText(msg);
+      });
+
+      // Take the last N after filtering
+      const selected = textMessages.slice(-lastN);
+      if (selected.length === 0) continue;
+
+      // Format as a readable digest
+      const lines: string[] = [`## Related: ${rel.label} (${rel.sessionKey})`];
+      lines.push(`*Last ${selected.length} messages:*\n`);
+
+      for (const msg of selected) {
+        const text = this.messageText(msg);
+        if (!text) continue;
+        const time = new Date(msg.timestamp).toLocaleTimeString('en-US', {
+          timeZone: 'America/New_York',
+          hour: '2-digit',
+          minute: '2-digit',
+        });
+        const role = msg.role === 'user' ? '👤' : '🤖';
+        // Truncate very long individual messages to keep the digest lean
+        const truncated = text.length > 500 ? text.slice(0, 497) + '...' : text;
+        lines.push(`${role} [${time}] ${truncated}`);
+      }
+
+      const block = lines.join('\n');
+      if (block.length <= remaining) {
+        blocks.push(block);
+        remaining -= block.length;
+      } else if (remaining > 200) {
+        // Partial fit — truncate
+        blocks.push(block.slice(0, remaining));
+        remaining = 0;
+        break;
+      }
+    }
+
+    if (blocks.length === 0) return null;
+    return blocks.join('\n\n');
+  }
+
+  /**
+   * Extract the text content from a SessionMessage, handling both
+   * string content and ContentPart[] (multi-modal) content.
+   */
+  private messageText(msg: SessionMessage): string {
+    if (typeof msg.content === 'string') return msg.content;
+    if (Array.isArray(msg.content)) {
+      // ContentPart[] — extract text parts
+      return msg.content
+        .filter((p: { type: string }) => p.type === 'text')
+        .map((p: { text?: string }) => p.text ?? '')
+        .join('');
+    }
+    return '';
   }
 
   // ─── Private Helpers ────────────────────────────────────────────────────────
