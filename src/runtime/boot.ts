@@ -42,7 +42,7 @@ import { MessageReceivedEvent, MessageSendEvent } from '../core/event-types.js';
 import { MeshMessageEvent } from '../channels/mesh/events.js';
 import type { RecoveryInfo } from '../watchdog/types.js';
 import { ModelRouter, AnthropicProvider, OpenAICompatProvider } from '../providers/index.js';
-import { SessionStore, SessionManager, TokenEstimator } from '../sessions/index.js';
+import { SessionStore, SessionManager, TokenEstimator, SessionStateStore } from '../sessions/index.js';
 import { ToolRegistry, registerCoreTools, createMessageTool, createImageTool } from '../tools/index.js';
 import {
   BrowserChannelPlugin,
@@ -330,6 +330,10 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
     }
   }
 
+  // ── 9b. Session state store (shared across runtime + channel plugins) ───────
+  const groupKeys = config.chatRelay?.map(r => r.sessionKey) ?? [];
+  const sessionState = new SessionStateStore(groupKeys);
+
   // ── 10. Agent runtime ──────────────────────────────────────────────────────
   const runtime = new AgentRuntime(
     { ...config, workspaceDir },
@@ -339,6 +343,7 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
     toolRegistry,
     contextBuilder,
     voiceTranscriber,
+    sessionState,
   );
   runtime.subscribe();
 
@@ -367,10 +372,13 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
 
   // ── 10–11. Channel manager — create, start, and manage channel lifecycles ──
   const channelActionsMap = new Map<string, ChannelActions>();
+  // Wrap the factory to inject sessionState into Telegram plugins
+  const pluginFactory = (channelConfig: ChannelConfig) =>
+    createChannelPlugin(channelConfig, sessionState);
   const channelManager = new ChannelManager(
     bus,
     channelActionsMap,
-    createChannelPlugin as (config: { type: string; enabled?: boolean; [key: string]: unknown }) => ChannelPlugin | null,
+    pluginFactory as (config: { type: string; enabled?: boolean; [key: string]: unknown }) => ChannelPlugin | null,
     ['telegram'], // primary channels — failure is fatal
   );
 
@@ -1027,7 +1035,10 @@ function resolveSummaryModel(
  * Create a channel plugin from a ChannelConfig.
  * Returns null and logs a warning for unknown channel types.
  */
-function createChannelPlugin(channelConfig: ChannelConfig): ChannelPlugin | null {
+function createChannelPlugin(
+  channelConfig: ChannelConfig,
+  sessionState?: SessionStateStore,
+): ChannelPlugin | null {
   switch (channelConfig.type) {
     case 'telegram': {
       const token = channelConfig['token'] as string | undefined;
@@ -1037,7 +1048,11 @@ function createChannelPlugin(channelConfig: ChannelConfig): ChannelPlugin | null
       }
       const allowlist = (channelConfig['allowlist'] as number[] | undefined) ?? [];
       const streamDebounceMs = channelConfig['streamDebounceMs'] as number | undefined;
-      return new TelegramChannelPlugin({ token, allowlist, streamDebounceMs });
+      return new TelegramChannelPlugin(
+        { token, allowlist, streamDebounceMs },
+        undefined, // botFactory
+        sessionState,
+      );
     }
 
     case 'browser': {

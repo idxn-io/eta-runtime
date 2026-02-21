@@ -39,6 +39,7 @@ import type { MediaAttachment } from '../../core/event-types.js';
 import type { ChannelActions, ChannelCapabilities, ChannelPlugin } from '../types.js';
 import { TelegramActions } from './actions.js';
 import { markdownToTelegramHtml, splitMessage } from './formatter.js';
+import { SessionStateStore } from '../../sessions/session-state.js';
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 
@@ -200,12 +201,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
    * lives here instead of in private Maps.
    * Optional for backward compat (tests that don't inject one get a local instance).
    */
-  private readonly sessionState!: import('../../sessions/session-state.js').SessionStateStore;
-
-  /**
-   * @deprecated — use sessionState. Kept as fallback for tests without sessionState.
-   */
-  private readonly userChatMap = new Map<string, number>();
+  private readonly sessionState: SessionStateStore;
 
   /**
    * Active streaming sessions: sessionKey → StreamState.
@@ -232,14 +228,19 @@ export class TelegramChannelPlugin implements ChannelPlugin {
    * @param config   Plugin configuration
    * @param botFactory  Optional factory — pass a mock in tests instead of a
    *                    real grammY Bot. When omitted, `new Bot(token)` is used.
+   * @param sessionState  Optional shared session state store. When provided,
+   *                      the plugin uses it for all per-session state instead of
+   *                      private Maps. Pass the same instance as AgentRuntime.
    */
   constructor(
     config: TelegramChannelConfig,
     botFactory?: (token: string) => BotLike,
+    sessionState?: SessionStateStore,
   ) {
     this.config = config;
     this.debounceMs = config.streamDebounceMs ?? 500;
     this.botFactory = botFactory;
+    this.sessionState = sessionState ?? new SessionStateStore();
   }
 
   // ─── Lifecycle ───────────────────────────────────────────────────────────
@@ -510,10 +511,18 @@ export class TelegramChannelPlugin implements ChannelPlugin {
 
   private rememberUser(userId: number, chatId: number): void {
     // In group chats (negative chatId), don't overwrite the user's DM chatId.
-    // The userChatMap is for routing DM responses to users. If we store the
-    // group chatId here, DM responses will leak into the group.
-    if (chatId < 0) return;
-    this.userChatMap.set(userId.toString(), chatId);
+    // The sessionState stores chatId per session key. For DMs, session key is
+    // telegram:{userId}. For groups, session key is telegram:{chatId}.
+    // We always set the chatId on the correct session key.
+    if (chatId < 0) {
+      // Group chat — store on the group session
+      const groupKey = this.buildSessionKey(chatId);
+      this.sessionState.setChatId(groupKey, chatId);
+    } else {
+      // DM — store on the user's DM session
+      const dmKey = this.buildSessionKey(userId);
+      this.sessionState.setChatId(dmKey, chatId);
+    }
   }
 
   private buildSessionKey(userId: number): string {
@@ -800,7 +809,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
    * Deliver an outbound message to a Telegram user.
    *
    * Checks event.channel === 'telegram' (or empty string for broadcast).
-   * Looks up chatId from the userChatMap, or uses event.chatId override.
+   * Resolves chatId from sessionState, or uses event.chatId override.
    * Formats content as HTML, splits at 4096 chars, sends via Bot API.
    */
   async handleSend(event: MessageSendEvent): Promise<void> {
@@ -815,8 +824,8 @@ export class TelegramChannelPlugin implements ChannelPlugin {
 
     const tgEvent = event as TelegramMessageSendEvent;
 
-    // Resolve chatId — explicit override wins, then session key (for groups),
-    // then map lookup, then parse userId
+    // Resolve chatId — explicit override wins, then session key lookup,
+    // then parse userId as fallback
     let chatId: number;
     if (tgEvent.chatId !== undefined) {
       chatId = tgEvent.chatId;
@@ -825,9 +834,11 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       const resolved = this.resolveChatIdFromSession(
         this.toLocalSessionKey(event.sessionKey),
       );
-      chatId = resolved ?? this.userChatMap.get(event.userId) ?? parseInt(event.userId, 10);
+      chatId = resolved ?? parseInt(event.userId, 10);
     } else {
-      chatId = this.userChatMap.get(event.userId) ?? parseInt(event.userId, 10);
+      // No session key — resolve from user's DM session or parse directly
+      const dmKey = this.buildSessionKey(parseInt(event.userId, 10) || 0);
+      chatId = this.sessionState.getChatId(dmKey) ?? parseInt(event.userId, 10);
     }
 
     if (isNaN(chatId)) {
@@ -1059,18 +1070,20 @@ export class TelegramChannelPlugin implements ChannelPlugin {
   /**
    * Resolve a chatId from a session key.
    * Handles both "telegram:<userId>" and "main:telegram:<userId>" formats.
-   * Falls back to the userChatMap. Returns null if the chatId cannot be determined.
+   * Checks sessionState first, then parses the key directly. Returns null if undetermined.
    */
   private resolveChatIdFromSession(sessionKey: string): number | null {
     // Normalize to local key format (strip "main:" prefix if present)
     const localKey = this.toLocalSessionKey(sessionKey);
+
+    // First: check sessionState (single source of truth)
+    const stored = this.sessionState.getChatId(localKey);
+    if (stored !== undefined) return stored;
+
+    // Fallback: parse the ID directly from the session key
     const prefix = 'telegram:';
     if (localKey.startsWith(prefix)) {
-      const userId = localKey.slice(prefix.length);
-      const mapped = this.userChatMap.get(userId);
-      if (mapped !== undefined) return mapped;
-
-      const parsed = parseInt(userId, 10);
+      const parsed = parseInt(localKey.slice(prefix.length), 10);
       if (!isNaN(parsed)) return parsed;
     }
     return null;
