@@ -85,7 +85,19 @@ export class TelegramActions implements ChannelActions {
     try {
       result = await this.bot.api.sendMessage(chatId, content, other);
     } catch (err) {
-      throw new Error(`Telegram sendMessage failed: ${String(err)}`);
+      // If HTML parsing failed, retry without formatting
+      if (other['parse_mode'] && this.isHtmlParseError(err)) {
+        console.warn('[telegram-actions] HTML parse failed, retrying as plaintext');
+        const plainOther = { ...other };
+        delete plainOther['parse_mode'];
+        try {
+          result = await this.bot.api.sendMessage(chatId, content, plainOther);
+        } catch (retryErr) {
+          throw new Error(`Telegram sendMessage failed (plaintext fallback): ${String(retryErr)}`);
+        }
+      } else {
+        throw new Error(`Telegram sendMessage failed: ${String(err)}`);
+      }
     }
 
     return {
@@ -93,6 +105,17 @@ export class TelegramActions implements ChannelActions {
       chatId: target,
       timestamp: Date.now(),
     };
+  }
+
+  /**
+   * Check if a Telegram API error is an HTML parse failure.
+   */
+  private isHtmlParseError(err: unknown): boolean {
+    const msg = String(err).toLowerCase();
+    return msg.includes("can't parse entities") ||
+           msg.includes('bad request: can\'t parse') ||
+           msg.includes('unsupported start tag') ||
+           msg.includes('unmatched end tag');
   }
 
   /**

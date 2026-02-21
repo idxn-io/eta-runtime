@@ -721,9 +721,19 @@ export class TelegramChannelPlugin implements ChannelPlugin {
           parse_mode: 'HTML',
         });
       } catch (err) {
-        // Message may have been deleted or too old — fall through to send new
-        console.error('[telegram] editMessageText failed (finalizing stream):', err);
-        await this.sendNewMessage(chatId, event.content, tgEvent);
+        if (this.isHtmlParseError(err)) {
+          // Fallback: edit with raw text
+          console.warn('[telegram] HTML parse failed (finalizing stream), retrying as plaintext');
+          try {
+            await this.bot.api.editMessageText(chatId, stream.messageId, event.content);
+          } catch {
+            await this.sendNewMessage(chatId, event.content, tgEvent);
+          }
+        } else {
+          // Message may have been deleted or too old — fall through to send new
+          console.error('[telegram] editMessageText failed (finalizing stream):', err);
+          await this.sendNewMessage(chatId, event.content, tgEvent);
+        }
       }
       return;
     }
@@ -786,7 +796,21 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       try {
         await this.bot.api.sendMessage(chatId, chunks[i] ?? '', other);
       } catch (err) {
-        console.error(`[telegram] sendMessage failed (chunk ${i + 1}/${chunks.length}):`, err);
+        // If HTML parsing failed, retry without formatting (plaintext fallback)
+        if (this.isHtmlParseError(err)) {
+          console.warn(`[telegram] HTML parse failed (chunk ${i + 1}/${chunks.length}), retrying as plaintext`);
+          const plainOther = { ...other };
+          delete plainOther['parse_mode'];
+          try {
+            // Send the original markdown content for this chunk instead of broken HTML
+            const plainChunks = splitMessage(content);
+            await this.bot.api.sendMessage(chatId, plainChunks[i] ?? chunks[i] ?? '', plainOther);
+          } catch (retryErr) {
+            console.error(`[telegram] plaintext fallback also failed (chunk ${i + 1}/${chunks.length}):`, retryErr);
+          }
+        } else {
+          console.error(`[telegram] sendMessage failed (chunk ${i + 1}/${chunks.length}):`, err);
+        }
       }
     }
   }
@@ -866,8 +890,17 @@ export class TelegramChannelPlugin implements ChannelPlugin {
         parse_mode: 'HTML',
       });
     } catch (err) {
-      // Throttling or deleted message — log and continue accumulating
-      console.error('[telegram] editMessageText during stream failed:', err);
+      if (this.isHtmlParseError(err)) {
+        // Fallback: edit with raw text, no formatting
+        try {
+          await this.bot.api.editMessageText(state.chatId, state.messageId, state.accumulated);
+        } catch {
+          // Give up — will try again on next chunk
+        }
+      } else {
+        // Throttling or deleted message — log and continue accumulating
+        console.error('[telegram] editMessageText during stream failed:', err);
+      }
     }
   }
 
@@ -1042,6 +1075,18 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;');
+  }
+
+  /**
+   * Check if a Telegram API error is an HTML parse failure.
+   * Telegram returns 400 with "can't parse entities" when HTML is malformed.
+   */
+  private isHtmlParseError(err: unknown): boolean {
+    const msg = String(err).toLowerCase();
+    return msg.includes("can't parse entities") ||
+           msg.includes('bad request: can\'t parse') ||
+           msg.includes('unsupported start tag') ||
+           msg.includes('unmatched end tag');
   }
 
   // ─── Inference Cancelled ─────────────────────────────────────────────────
