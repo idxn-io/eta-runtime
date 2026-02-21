@@ -184,8 +184,21 @@ export async function run(opts: WatchdogOptions): Promise<void> {
 
     // Heartbeat monitor — kill child if it stops writing the heartbeat file
     // Also checks memory usage via .health.json — kills if RSS exceeds limit
+    // Also checks for restart request sentinel file
     let oomKilled = false;
+    let restartRequested = false;
+    const restartSentinelPath = path.join(sessionsDir, '.restart-requested');
     const hbTimer = setInterval(() => {
+      // Graceful restart request — runtime writes sentinel, watchdog sends SIGTERM
+      if (fs.existsSync(restartSentinelPath)) {
+        console.log('[watchdog] restart requested by runtime — sending SIGTERM');
+        restartRequested = true;
+        try { fs.unlinkSync(restartSentinelPath); } catch { /* non-fatal */ }
+        child.kill('SIGTERM');
+        // Give it 10s to shut down gracefully, then force-kill
+        setTimeout(() => { child.kill('SIGKILL'); }, 10_000).unref();
+        return;
+      }
       if (isHeartbeatStale(sessionsDir)) {
         console.error('[watchdog] heartbeat stale — killing hung runtime');
         hangKilled = true;
@@ -211,13 +224,21 @@ export async function run(opts: WatchdogOptions): Promise<void> {
     clearInterval(hbTimer);
     current = null;
 
-    if (code === 0) { console.log('[watchdog] runtime exited cleanly — shutting down'); process.exit(0); }
+    if (code === 0 && !restartRequested) {
+      console.log('[watchdog] runtime exited cleanly — shutting down');
+      process.exit(0);
+    }
 
-    if (!hangKilled && !oomKilled) {
+    if (restartRequested) {
+      // Requested restart — don't count against restart limit, don't write crash recovery
+      console.log('[watchdog] runtime exited after requested restart — restarting immediately');
+    } else if (!hangKilled && !oomKilled) {
       console.error(`[watchdog] runtime crashed (${fmtExit(code, signal)})`);
       handleCrash(sessionsDir, manifestDir, code, signal, 'crash', restarts);
+      restarts++;
+    } else {
+      restarts++;
     }
-    restarts++;
     await new Promise((r) => setTimeout(r, 2_000)); // brief cooldown before restart
   }
 }

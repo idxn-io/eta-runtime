@@ -301,13 +301,24 @@ export class CommandRouter {
       return `⚠️ Failed to backup config: ${err instanceof Error ? err.message : String(err)}`;
     }
 
-    // Schedule SIGTERM after a brief delay so the response can be sent
-    setTimeout(() => {
-      console.log(`[${SOURCE}] /restart confirmed — sending SIGTERM to self (pid ${process.pid})`);
-      process.kill(process.pid, 'SIGTERM');
-    }, 500);
+    // Write restart sentinel for the watchdog. If the watchdog is running,
+    // it will see the file within 30s and send SIGTERM gracefully.
+    // As a fallback (no watchdog), self-SIGTERM after a brief delay.
+    const sentinelPath = path.join(this.config.sessionsDir, '.restart-requested');
+    try {
+      fs.writeFileSync(sentinelPath, Date.now().toString());
+      console.log(`[${SOURCE}] /restart confirmed — wrote sentinel for watchdog`);
+    } catch (err) {
+      console.warn(`[${SOURCE}] failed to write restart sentinel: ${err}`);
+    }
 
-    return '🔄 Config backed up. Restarting in 500ms...';
+    // Fallback: if watchdog doesn't pick it up within 5s, self-SIGTERM
+    setTimeout(() => {
+      console.log(`[${SOURCE}] watchdog didn't restart us — sending SIGTERM to self (pid ${process.pid})`);
+      process.kill(process.pid, 'SIGTERM');
+    }, 5000);
+
+    return '🔄 Config backed up. Restart requested — watchdog will restart the process shortly.';
   }
 
   // ─── Config path resolution ─────────────────────────────────────────────────
