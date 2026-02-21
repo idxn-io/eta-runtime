@@ -418,21 +418,24 @@ export class TelegramChannelPlugin implements ChannelPlugin {
 
   /** Bot's own user ID, populated on first inbound message */
   private botUserId: number | null = null;
+  /** Bot's own username (without @), populated on first inbound message */
+  private botUsername: string | null = null;
 
   /**
    * Check if a message @mentions or replies to this bot.
    * Used to decide if a bot message in a group should trigger inference.
    */
-  private messageTargetsSelf(ctx: { message?: { reply_to_message?: { from?: { id?: number } }; text?: string; caption?: string; entities?: Array<{ type: string; user?: { id?: number } }> }; from?: { id?: number } }): boolean {
+  private messageTargetsSelf(ctx: { message?: { reply_to_message?: { from?: { id?: number } }; text?: string; caption?: string; entities?: Array<{ type: string; offset?: number; length?: number; user?: { id?: number } }> }; from?: { id?: number } }): boolean {
     const msg = ctx.message;
     if (!msg) return false;
 
-    // Cache bot ID from the bot info (grammY populates ctx.me)
-    if (this.botUserId === null && this.bot !== null) {
+    // Cache bot ID and username from the bot info (grammY populates ctx.me)
+    if ((this.botUserId === null || this.botUsername === null) && this.bot !== null) {
       try {
         // grammY Bot has a `botInfo` property after init
-        const info = (this.bot as unknown as { botInfo?: { id: number } }).botInfo;
+        const info = (this.bot as unknown as { botInfo?: { id: number; username?: string } }).botInfo;
         if (info?.id) this.botUserId = info.id;
+        if (info?.username) this.botUsername = info.username.toLowerCase();
       } catch {
         // Not available yet
       }
@@ -445,11 +448,24 @@ export class TelegramChannelPlugin implements ChannelPlugin {
 
     // Check @mentions in entities
     if (msg.entities) {
+      const text = msg.text ?? msg.caption ?? '';
       for (const entity of msg.entities) {
-        if (entity.type === 'mention' && this.botUserId !== null && entity.user?.id === this.botUserId) {
-          return true;
+        if (entity.type === 'mention') {
+          // For @username mentions, entity.user is NOT populated.
+          // Extract the username from the message text instead.
+          if (typeof entity.offset === 'number' && typeof entity.length === 'number') {
+            const mentionText = text.slice(entity.offset, entity.offset + entity.length).toLowerCase();
+            // mentionText includes the '@', e.g. '@microorch_spiralbot'
+            if (this.botUsername && mentionText === `@${this.botUsername}`) {
+              return true;
+            }
+          }
+          // Fallback: check entity.user.id if populated (shouldn't be for 'mention' type, but just in case)
+          if (this.botUserId !== null && entity.user?.id === this.botUserId) {
+            return true;
+          }
         }
-        // text_mention is for users without usernames
+        // text_mention is for users without usernames — these DO have entity.user
         if (entity.type === 'text_mention' && this.botUserId !== null && entity.user?.id === this.botUserId) {
           return true;
         }
