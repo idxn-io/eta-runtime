@@ -146,8 +146,82 @@ export function waitForExit(child: ChildProcess): Promise<{ code: number | null;
 
 // ─── Main Loop ────────────────────────────────────────────────────────────────
 
+// ─── Pre-flight Checks ─────────────────────────────────────────────────────
+
+/**
+ * Verify the watchdog can operate before entering the main loop.
+ * Checks: entry script exists + readable, sessions dir exists + writable,
+ * modules dir creatable. Throws with a clear message on failure.
+ */
+export function preflight(opts: WatchdogOptions): void {
+  const { entryPath, sessionsDir } = opts;
+
+  // Entry script must exist and be readable
+  try {
+    fs.accessSync(entryPath, fs.constants.R_OK);
+  } catch {
+    throw new Error(
+      `[watchdog] entry script not found or not readable: ${entryPath}\n` +
+      `  Check --entry path and file permissions.`,
+    );
+  }
+
+  // Sessions dir must exist (or be creatable) and be writable
+  try {
+    fs.mkdirSync(sessionsDir, { recursive: true });
+  } catch (err) {
+    throw new Error(
+      `[watchdog] cannot create sessions directory: ${sessionsDir}\n` +
+      `  ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  try {
+    fs.accessSync(sessionsDir, fs.constants.R_OK | fs.constants.W_OK);
+  } catch {
+    throw new Error(
+      `[watchdog] sessions directory not readable/writable: ${sessionsDir}\n` +
+      `  Check directory permissions. Watchdog needs to read heartbeat/health\n` +
+      `  files and write recovery.json, module journal, and restart sentinels.`,
+    );
+  }
+
+  // Test that we can actually write a file in the sessions dir
+  const testFile = path.join(sessionsDir, '.watchdog-preflight');
+  try {
+    fs.writeFileSync(testFile, 'ok');
+    fs.unlinkSync(testFile);
+  } catch (err) {
+    throw new Error(
+      `[watchdog] cannot write to sessions directory: ${sessionsDir}\n` +
+      `  ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  // Modules dir
+  const manifestDir = path.join(sessionsDir, 'modules');
+  try {
+    fs.mkdirSync(manifestDir, { recursive: true });
+    fs.accessSync(manifestDir, fs.constants.R_OK | fs.constants.W_OK);
+  } catch (err) {
+    throw new Error(
+      `[watchdog] cannot create/access modules directory: ${manifestDir}\n` +
+      `  ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  console.log(`[watchdog] preflight OK`);
+  console.log(`  entry:    ${entryPath}`);
+  console.log(`  sessions: ${sessionsDir}`);
+  console.log(`  modules:  ${manifestDir}`);
+}
+
 export async function run(opts: WatchdogOptions): Promise<void> {
   const { sessionsDir, entryPath } = opts;
+
+  // Verify everything is accessible before entering the loop
+  preflight(opts);
+
   const manifestDir = path.join(sessionsDir, 'modules');
   fs.mkdirSync(manifestDir, { recursive: true });
 
