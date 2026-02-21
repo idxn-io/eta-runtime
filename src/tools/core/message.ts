@@ -24,6 +24,7 @@
 
 import type { ToolDefinition, ToolResult } from '../types.js';
 import type { ChannelActions } from '../../channels/types.js';
+import { MessageSendEvent } from '../../core/event-types.js';
 
 // ─── Factory ──────────────────────────────────────────────────────────────────
 
@@ -140,7 +141,7 @@ export function createMessageTool(
       required: ['action'],
     },
 
-    async handler(params, _context): Promise<ToolResult> {
+    async handler(params, context): Promise<ToolResult> {
       const action = params['action'] as string;
       const channel = (params['channel'] as string | undefined) ?? 'telegram';
 
@@ -177,6 +178,15 @@ export function createMessageTool(
               replyTo,
               buttons,
             });
+
+            // Emit MessageSendEvent so relay and other bus subscribers see this message.
+            // Without this, messages sent via the tool (e.g. from cron jobs) bypass the
+            // event bus and never trigger the chat relay to other mesh peers.
+            const sessionKey = `${channel}:${target}`;
+            context.bus.emit(
+              new MessageSendEvent(channel, target, message, undefined, undefined, 'message-tool', sessionKey),
+            );
+
             return {
               status: 'success',
               data: result,
