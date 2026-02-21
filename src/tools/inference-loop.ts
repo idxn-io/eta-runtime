@@ -105,6 +105,12 @@ export class InferenceLoop {
    *                       customizable prompt (rules for good remembering) and
    *                       allowed tools (typically memory tools) so findings can
    *                       be persisted before compaction.
+   * @param hasPendingMessage  Optional callback that returns true when the user has
+   *                       sent a new message while this tool chain is running.
+   *                       When detected between iterations, the loop exits early
+   *                       so the runtime can inject the user's message and let the
+   *                       model decide whether to continue or pivot. Only checked
+   *                       after iteration 0 (first response always completes).
    * @returns              Final text content from the model
    */
   async run(
@@ -120,6 +126,7 @@ export class InferenceLoop {
     systemPromptTiers?: import('../providers/types.js').SystemPromptTier[],
     onProgress?: (toolName: string, args: any) => boolean,
     contextCeiling?: ContextCeilingOptions,
+    hasPendingMessage?: () => boolean,
   ): Promise<string> {
     const bus = context.bus;
     let iteration = 0;
@@ -128,6 +135,20 @@ export class InferenceLoop {
     while (iteration < iterationBudget) {
       // ── 0. Cancellation check (between tool-call iterations) ───────────────
       if (isCancelled?.()) {
+        return '';
+      }
+
+      // ── 0b. Interrupt check — user sent a message while we're mid-chain ───
+      // Skip on iteration 0 (let the first response complete) so we don't
+      // interrupt before the model has done anything. After that, if a message
+      // is queued, break out so the runtime can inject it.
+      if (iteration > 0 && hasPendingMessage?.()) {
+        console.log(
+          `[${SOURCE}] pending message detected at iteration ${iteration} — ` +
+          `interrupting tool chain for session ${sessionKey}`,
+        );
+        // Return empty string — agent-runtime will repair orphaned tool_use
+        // and process the queued message as the next turn.
         return '';
       }
 

@@ -961,3 +961,136 @@ describe('InferenceLoop streaming', () => {
     expect(chunkEvents[0]!.delta).toBe('first');
   });
 });
+
+// ─── Interrupt (hasPendingMessage) ──────────────────────────────────────────
+
+describe('hasPendingMessage interrupt', () => {
+  let loop: InferenceLoop;
+  let bus: EventBus;
+
+  beforeEach(() => {
+    loop = new InferenceLoop();
+    bus = new EventBus();
+  });
+
+  it('interrupts tool chain when pending message detected after iteration 0', async () => {
+    const tool = makeSimpleToolDef('test_tool');
+    const registry = new ToolRegistry();
+    registry.register(tool);
+
+    // Router returns tool calls on first two responses, then final text
+    const router = makeMockRouter([
+      makeInferenceResult({
+        content: '',
+        toolCalls: [{ id: 'tc1', name: 'test_tool', arguments: {} }],
+        stopReason: 'tool_use',
+      }),
+      makeInferenceResult({
+        content: '',
+        toolCalls: [{ id: 'tc2', name: 'test_tool', arguments: {} }],
+        stopReason: 'tool_use',
+      }),
+      makeInferenceResult({ content: 'Final answer' }),
+    ]);
+
+    const sm = makeMockSessionManager([
+      { id: '1', role: 'user', content: 'Hello', timestamp: Date.now(), tokenEstimate: 5 },
+    ]);
+
+    // Always signal pending — interrupt will happen at iteration 1
+    // (iteration 0 is skipped by the `iteration > 0` guard)
+    const result = await loop.run(
+      'test-session',
+      'test-model',
+      sm as unknown as SessionManager,
+      router as unknown as ModelRouter,
+      registry,
+      makeContext(bus),
+      25,
+      false,
+      undefined, // isCancelled
+      undefined, // systemPromptTiers
+      undefined, // onProgress
+      undefined, // contextCeiling
+      () => true, // always has pending message
+    );
+
+    // Should return empty string (interrupted at iteration 1)
+    expect(result).toBe('');
+    // Router called once (iteration 0 completes), interrupt fires before iteration 1's inference
+    expect(router.route).toHaveBeenCalledTimes(1);
+    // Tool executed once (from iteration 0's tool call)
+    expect(tool.handler).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not interrupt on iteration 0', async () => {
+    const registry = new ToolRegistry();
+    const router = makeMockRouter([
+      makeInferenceResult({ content: 'Quick response' }),
+    ]);
+
+    const sm = makeMockSessionManager([
+      { id: '1', role: 'user', content: 'Hello', timestamp: Date.now(), tokenEstimate: 5 },
+    ]);
+
+    // Always says there's a pending message — but iteration 0 should complete
+    const result = await loop.run(
+      'test-session',
+      'test-model',
+      sm as unknown as SessionManager,
+      router as unknown as ModelRouter,
+      registry,
+      makeContext(bus),
+      25,
+      false,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      () => true, // always pending
+    );
+
+    // Should get the response, not interrupted
+    expect(result).toBe('Quick response');
+    expect(router.route).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not interrupt when no pending message', async () => {
+    const tool = makeSimpleToolDef('test_tool');
+    const registry = new ToolRegistry();
+    registry.register(tool);
+
+    const router = makeMockRouter([
+      makeInferenceResult({
+        content: '',
+        toolCalls: [{ id: 'tc1', name: 'test_tool', arguments: {} }],
+        stopReason: 'tool_use',
+      }),
+      makeInferenceResult({ content: 'Done' }),
+    ]);
+
+    const sm = makeMockSessionManager([
+      { id: '1', role: 'user', content: 'Hello', timestamp: Date.now(), tokenEstimate: 5 },
+    ]);
+
+    const result = await loop.run(
+      'test-session',
+      'test-model',
+      sm as unknown as SessionManager,
+      router as unknown as ModelRouter,
+      registry,
+      makeContext(bus),
+      25,
+      false,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      () => false, // never pending
+    );
+
+    expect(result).toBe('Done');
+    expect(router.route).toHaveBeenCalledTimes(2);
+    expect(tool.handler).toHaveBeenCalledTimes(1);
+  });
+});

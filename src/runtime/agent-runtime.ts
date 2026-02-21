@@ -393,7 +393,23 @@ export class AgentRuntime {
         systemPromptTiers,
         undefined, // onProgress — not used in main agent
         contextCeilingOptions,
+        // hasPendingMessage — check if user sent a message while we're mid-tool-chain
+        () => {
+          const queue = this.messageQueue.get(sessionKey);
+          return queue !== undefined && queue.length > 0;
+        },
       );
+
+      // ── 7b. Handle interrupted tool chain ─────────────────────────────────
+      // If the loop was interrupted by a pending message (returned empty string
+      // while not cancelled), repair orphaned tool_use blocks before the queued
+      // message gets processed in the while loop in handleMessage().
+      if (response === '' && !cancellationToken.cancelled) {
+        console.log(`[${SOURCE}] inference loop interrupted by pending message — repairing session`);
+        this.repairSession(sessionKey);
+        // Don't emit a response — the queued message will trigger the next turn
+        return;
+      }
 
       // ── 8. Emit response (skip if cancelled — /stop already sent confirmation) ──
       if (!cancellationToken.cancelled) {
