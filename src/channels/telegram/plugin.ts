@@ -409,8 +409,15 @@ export class TelegramChannelPlugin implements ChannelPlugin {
 
   // ─── Inbound handlers ────────────────────────────────────────────────────
 
-  private isAllowed(userId: number): boolean {
-    return this.config.allowlist.includes(userId);
+  private isAllowed(userId: number, chatId?: number): boolean {
+    const allowed = this.config.allowlist.includes(userId);
+    if (!allowed) {
+      console.log(
+        `[telegram] dropped message from non-allowlisted user=${userId}` +
+        (chatId !== undefined ? ` chat=${chatId}` : ''),
+      );
+    }
+    return allowed;
   }
 
   private rememberUser(userId: number, chatId: number): void {
@@ -514,9 +521,8 @@ export class TelegramChannelPlugin implements ChannelPlugin {
 
   private async handleTextMessage(ctx: Filter<Context, 'message:text'>): Promise<void> {
     const userId = ctx.from?.id;
-    if (userId === undefined || !this.isAllowed(userId)) return;
-
     const chatId = ctx.chat.id;
+    if (userId === undefined || !this.isAllowed(userId, chatId)) return;
     this.rememberUser(userId, chatId);
 
     const replyTo = ctx.message.reply_to_message?.message_id?.toString();
@@ -533,9 +539,8 @@ export class TelegramChannelPlugin implements ChannelPlugin {
 
   private async handleVoiceMessage(ctx: Filter<Context, 'message:voice'>): Promise<void> {
     const userId = ctx.from?.id;
-    if (userId === undefined || !this.isAllowed(userId)) return;
-
     const chatId = ctx.chat.id;
+    if (userId === undefined || !this.isAllowed(userId, chatId)) return;
     this.rememberUser(userId, chatId);
 
     let media: MediaAttachment | undefined;
@@ -557,9 +562,8 @@ export class TelegramChannelPlugin implements ChannelPlugin {
 
   private async handlePhotoMessage(ctx: Filter<Context, 'message:photo'>): Promise<void> {
     const userId = ctx.from?.id;
-    if (userId === undefined || !this.isAllowed(userId)) return;
-
     const chatId = ctx.chat.id;
+    if (userId === undefined || !this.isAllowed(userId, chatId)) return;
     this.rememberUser(userId, chatId);
 
     // Use the largest available photo size
@@ -587,9 +591,8 @@ export class TelegramChannelPlugin implements ChannelPlugin {
 
   private async handleDocumentMessage(ctx: Filter<Context, 'message:document'>): Promise<void> {
     const userId = ctx.from?.id;
-    if (userId === undefined || !this.isAllowed(userId)) return;
-
     const chatId = ctx.chat.id;
+    if (userId === undefined || !this.isAllowed(userId, chatId)) return;
     this.rememberUser(userId, chatId);
 
     const doc = ctx.message.document;
@@ -616,9 +619,8 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     ctx: Filter<Context, 'callback_query:data'>,
   ): Promise<void> {
     const userId = ctx.from?.id;
-    if (userId === undefined || !this.isAllowed(userId)) return;
-
     const chatId = ctx.callbackQuery.message?.chat.id;
+    if (userId === undefined || !this.isAllowed(userId, chatId)) return;
     if (chatId === undefined) return;
 
     this.rememberUser(userId, chatId);
