@@ -277,6 +277,28 @@ export class InferenceLoop {
       const toolResults: ProviderToolResult[] = [];
 
       for (const toolCall of result.toolCalls) {
+        // ── 6a. Mid-batch interrupt check ──────────────────────────────────
+        // The model may return multiple tool calls in one response. Check for
+        // pending messages between each tool execution, not just between
+        // inference iterations. This lets the user interrupt mid-batch.
+        if (toolResults.length > 0 && hasPendingMessage?.()) {
+          console.log(
+            `[${SOURCE}] pending message detected mid-tool-batch at iteration ${iteration} ` +
+            `(${toolResults.length}/${result.toolCalls.length} tools done) — interrupting`,
+          );
+          // Persist partial tool results before interrupting
+          const partialResults = toolResults.map((tr) => ({
+            toolCallId: tr.toolCallId,
+            content: tr.content,
+          }));
+          sessionManager.addMessage(sessionKey, {
+            role: 'tool',
+            content: JSON.stringify(partialResults),
+            toolResults: partialResults,
+          });
+          return '';
+        }
+
         // Emit observability event before execution
         bus.emitSync(
           new ToolCallEvent(sessionKey, toolCall.name, toolCall.arguments, SOURCE),
