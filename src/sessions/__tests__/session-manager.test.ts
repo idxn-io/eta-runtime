@@ -694,3 +694,102 @@ describe('SessionManager — stripProcessedImages', () => {
     }
   });
 });
+
+// ─── popMessages ──────────────────────────────────────────────────────────────
+
+describe('popMessages', () => {
+  let tmpDir: string;
+
+  beforeEach(() => { tmpDir = makeTmpDir(); });
+  afterEach(() => { removeTmpDir(tmpDir); });
+
+  it('removes the last N messages from a session', () => {
+    const { manager } = makeManager(tmpDir);
+    manager.getOrCreate('pop:basic', 'test-agent');
+    manager.addMessage('pop:basic', { role: 'user', content: 'Hello' });
+    manager.addMessage('pop:basic', { role: 'assistant', content: 'Hi there!' });
+    manager.addMessage('pop:basic', { role: 'user', content: 'How are you?' });
+
+    const removed = manager.popMessages('pop:basic', 2);
+    expect(removed).toHaveLength(2);
+    expect(removed[0].role).toBe('assistant');
+    expect(removed[1].role).toBe('user');
+
+    const history = manager.getHistory('pop:basic');
+    expect(history).toHaveLength(1);
+    expect(history[0].role).toBe('user');
+    expect(history[0].content).toBe('Hello');
+  });
+
+  it('returns empty array when count is 0', () => {
+    const { manager } = makeManager(tmpDir);
+    manager.getOrCreate('pop:zero', 'test-agent');
+    manager.addMessage('pop:zero', { role: 'user', content: 'Hello' });
+
+    const removed = manager.popMessages('pop:zero', 0);
+    expect(removed).toHaveLength(0);
+    expect(manager.getHistory('pop:zero')).toHaveLength(1);
+  });
+
+  it('clamps to available messages when count exceeds history length', () => {
+    const { manager } = makeManager(tmpDir);
+    manager.getOrCreate('pop:clamp', 'test-agent');
+    manager.addMessage('pop:clamp', { role: 'user', content: 'Hello' });
+
+    const removed = manager.popMessages('pop:clamp', 100);
+    expect(removed).toHaveLength(1);
+    expect(manager.getHistory('pop:clamp')).toHaveLength(0);
+  });
+
+  it('updates metadata correctly after popping', () => {
+    const { manager } = makeManager(tmpDir);
+    manager.getOrCreate('pop:meta', 'test-agent');
+    manager.addMessage('pop:meta', { role: 'user', content: 'Hello' });
+    manager.addMessage('pop:meta', { role: 'assistant', content: 'Hi there!' });
+    manager.addMessage('pop:meta', { role: 'user', content: 'How are you?' });
+
+    const budgetBefore = manager.getTokenBudget('pop:meta');
+    manager.popMessages('pop:meta', 2);
+    const budgetAfter = manager.getTokenBudget('pop:meta');
+
+    expect(budgetAfter.used).toBeLessThan(budgetBefore.used);
+    expect(budgetAfter.remaining).toBeGreaterThan(budgetBefore.remaining);
+  });
+
+  it('persists the popped state to disk', () => {
+    const { manager, store } = makeManager(tmpDir);
+    manager.getOrCreate('pop:persist', 'test-agent');
+    manager.addMessage('pop:persist', { role: 'user', content: 'Hello' });
+    manager.addMessage('pop:persist', { role: 'assistant', content: 'Hi!' });
+    manager.addMessage('pop:persist', { role: 'user', content: 'Bye' });
+
+    manager.popMessages('pop:persist', 2);
+
+    // Reload from disk to verify persistence
+    const reloaded = store.load('pop:persist');
+    expect(reloaded).not.toBeNull();
+    expect(reloaded!.messages).toHaveLength(1);
+    expect(reloaded!.messages[0].content).toBe('Hello');
+  });
+
+  it('throws for unknown session', () => {
+    const { manager } = makeManager(tmpDir);
+    expect(() => manager.popMessages('pop:unknown', 1)).toThrow('not found');
+  });
+
+  it('resets lastKnownInputTokens', () => {
+    const { manager } = makeManager(tmpDir);
+    manager.getOrCreate('pop:tokens', 'test-agent');
+    manager.addMessage('pop:tokens', { role: 'user', content: 'Hello' });
+    manager.addMessage('pop:tokens', { role: 'assistant', content: 'Hi!' });
+
+    // Simulate a provider token update
+    manager.updateTokenUsage('pop:tokens', 5000);
+
+    manager.popMessages('pop:tokens', 1);
+
+    // After pop, budget should use heuristic estimate, not the stale provider count
+    const budget = manager.getTokenBudget('pop:tokens');
+    expect(budget.used).toBeLessThan(5000);
+  });
+});

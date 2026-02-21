@@ -163,7 +163,7 @@ export interface AgentConfig {
    * Keys are short names ("opus", "kimi"), values are full model IDs.
    * Provider is inferred from the model ID prefix or explicit providerAliases.
    */
-  aliases: Record<string, string>;
+  aliases: Record<string, string | { model: string; maxTokens?: number }>;
 
   /**
    * Maps alias → provider ID for aliases whose model IDs don't follow

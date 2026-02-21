@@ -30,6 +30,7 @@
 import type { SessionManager } from '../sessions/index.js';
 import type { SessionMessage } from '../sessions/index.js';
 import type { ModelRouter, InferenceResult, InferenceChunk } from '../providers/index.js';
+import { ContextOverflowError } from '../providers/index.js';
 import type { Message, ToolResult as ProviderToolResult } from '../providers/index.js';
 import type { EventBus, ToolCall } from '../core/index.js';
 import { ToolCallEvent, ToolResultEvent, InferenceChunkEvent, messageToText } from '../core/index.js';
@@ -150,10 +151,62 @@ export class InferenceLoop {
 
       let result: InferenceResult;
 
-      if (streaming && iteration === 0) {
-        result = await this.routeStreaming(sessionKey, request, router, bus);
-      } else {
-        result = await router.route(request);
+      try {
+        if (streaming && iteration === 0) {
+          result = await this.routeStreaming(sessionKey, request, router, bus);
+        } else {
+          result = await router.route(request);
+        }
+      } catch (err) {
+        // ── Context overflow recovery ───────────────────────────────────────
+        // If the prompt exceeds the model's context window, try emergency
+        // compaction and retry once. If it still fails, re-throw so
+        // agent-runtime can roll back the triggering message.
+        if (err instanceof ContextOverflowError) {
+          console.warn(
+            `[${SOURCE}] context overflow in ${sessionKey} at iteration ${iteration} — ` +
+            `attempting emergency compaction`,
+          );
+
+          // Force compaction regardless of threshold
+          try {
+            await sessionManager.compact(sessionKey, router);
+            console.log(`[${SOURCE}] emergency compaction complete — retrying inference`);
+          } catch (compactErr) {
+            console.error(`[${SOURCE}] emergency compaction failed:`, compactErr);
+            throw err; // Re-throw original overflow error
+          }
+
+          // Retry once with compacted history
+          try {
+            const compactedHistory = sessionManager.getHistory(sessionKey);
+            const compactedMessages = compactedHistory.map(sessionMessageToMessage);
+            const retryRequest = {
+              messages: compactedMessages,
+              tools: request.tools,
+              model,
+              systemPromptTiers,
+            };
+
+            if (streaming && iteration === 0) {
+              result = await this.routeStreaming(sessionKey, retryRequest, router, bus);
+            } else {
+              result = await router.route(retryRequest);
+            }
+
+            console.log(`[${SOURCE}] inference succeeded after emergency compaction`);
+          } catch (retryErr) {
+            // Still failing — session needs manual intervention
+            console.error(
+              `[${SOURCE}] inference still failing after emergency compaction — ` +
+              `session ${sessionKey} needs message rollback`,
+            );
+            // Re-throw as ContextOverflowError so agent-runtime can handle
+            throw retryErr instanceof ContextOverflowError ? retryErr : err;
+          }
+        } else {
+          throw err;
+        }
       }
 
       // ── 3b. Feed real token usage back to session manager ─────────────────

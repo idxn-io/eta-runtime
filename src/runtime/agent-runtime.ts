@@ -28,6 +28,7 @@ import type { EventBus } from '../core/event-bus.js';
 import { MessageReceivedEvent, MessageSendEvent, ErrorEvent, InferenceCancelledEvent } from '../core/event-types.js';
 import type { ContentPart } from '../core/event-types.js';
 import { repairHistory } from '../sessions/repair.js';
+import { ContextOverflowError } from '../providers/index.js';
 import type { ModelRouter } from '../providers/index.js';
 import type { SessionManager } from '../sessions/index.js';
 import type { ToolRegistry } from '../tools/index.js';
@@ -205,23 +206,74 @@ export class AgentRuntime {
       }
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));
-      console.error(`[${SOURCE}] unhandled error in session ${sessionKey}:`, error);
-      this.bus.emitSync(
-        new ErrorEvent(SOURCE, error, 'error', SOURCE, sessionKey),
-      );
 
-      // Best-effort: tell the user something went wrong
-      this.bus.emitSync(
-        new MessageSendEvent(
-          event.channel,
-          event.userId,
-          `⚠️ Error: ${error.message.slice(0, 200)}`,
-          undefined,
-          undefined,
-          SOURCE,
-          sessionKey,
-        ),
-      );
+      // ── Context overflow recovery ───────────────────────────────────────
+      // If the inference loop couldn't recover via emergency compaction,
+      // the session is in an unrecoverable state. Roll back recent messages
+      // to bring it back under the context window and notify the user.
+      if (err instanceof ContextOverflowError) {
+        console.error(
+          `[${SOURCE}] context overflow in ${sessionKey} — rolling back to recover`,
+        );
+
+        // Find and remove messages that pushed us over. Start from the end:
+        // pop tool results, assistant tool_use messages, and the last user message
+        // until we're back to a clean conversational state.
+        const history = this.sessionManager.getHistory(sessionKey);
+        let rollbackCount = 0;
+        for (let i = history.length - 1; i >= 0; i--) {
+          const msg = history[i];
+          rollbackCount++;
+          // Stop after rolling back through the user message that triggered this turn
+          if (msg.role === 'user') break;
+        }
+
+        if (rollbackCount > 0) {
+          const removed = this.sessionManager.popMessages(sessionKey, rollbackCount);
+          console.warn(
+            `[${SOURCE}] rolled back ${removed.length} messages from ${sessionKey}`,
+          );
+        }
+
+        // Repair any orphaned tool_use blocks left by the rollback
+        this.repairSession(sessionKey);
+
+        this.bus.emitSync(
+          new ErrorEvent(SOURCE, error, 'error', SOURCE, sessionKey),
+        );
+
+        this.bus.emitSync(
+          new MessageSendEvent(
+            event.channel,
+            event.userId,
+            `⚠️ Context overflow — your message plus the conversation history exceeded the model's context window. ` +
+            `I've rolled back the last turn and compacted the session. Please try again (your message was not lost, ` +
+            `but you'll need to re-send it).`,
+            undefined,
+            undefined,
+            SOURCE,
+            sessionKey,
+          ),
+        );
+      } else {
+        console.error(`[${SOURCE}] unhandled error in session ${sessionKey}:`, error);
+        this.bus.emitSync(
+          new ErrorEvent(SOURCE, error, 'error', SOURCE, sessionKey),
+        );
+
+        // Best-effort: tell the user something went wrong
+        this.bus.emitSync(
+          new MessageSendEvent(
+            event.channel,
+            event.userId,
+            `⚠️ Error: ${error.message.slice(0, 200)}`,
+            undefined,
+            undefined,
+            SOURCE,
+            sessionKey,
+          ),
+        );
+      }
     } finally {
       this.inFlight.delete(sessionKey);
       this.messageQueue.delete(sessionKey); // Clear queue on error too

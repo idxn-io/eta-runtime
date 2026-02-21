@@ -23,6 +23,9 @@ export { AnthropicProvider } from './anthropic.js';
 export { OpenAICompatProvider } from './openai-compat.js';
 export type { OpenAICompatConfig } from './openai-compat.js';
 
+// ─── Errors ───────────────────────────────────────────────────────────────────
+export { ContextOverflowError } from './errors.js';
+
 // ─── Router ───────────────────────────────────────────────────────────────────
 export { ModelRouter } from './model-router.js';
 

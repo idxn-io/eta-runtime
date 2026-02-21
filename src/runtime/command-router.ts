@@ -215,9 +215,11 @@ export class CommandRouter {
       if (aliasEntries.length > 0) {
         lines.push('');
         lines.push('Aliases:');
-        for (const [alias, modelId] of aliasEntries) {
+        for (const [alias, value] of aliasEntries) {
+          const modelId = typeof value === 'string' ? value : value.model;
+          const extras = typeof value === 'object' && value.maxTokens ? ` (maxTokens: ${value.maxTokens})` : '';
           const marker = alias === this.config.model ? ' ← active' : '';
-          lines.push(`  ${alias} → ${modelId}${marker}`);
+          lines.push(`  ${alias} → ${modelId}${extras}${marker}`);
         }
       } else {
         lines.push('No aliases configured.');
@@ -228,8 +230,9 @@ export class CommandRouter {
 
     // With arg: resolve what the alias points to
     const aliases = this.config.aliases ?? {};
-    const resolved = aliases[args];
-    if (resolved) {
+    const value = aliases[args];
+    if (value) {
+      const resolved = typeof value === 'string' ? value : `${value.model} (maxTokens: ${value.maxTokens ?? 'default'})`;
       return `🧠 ${args} → ${resolved}`;
     }
 
@@ -341,16 +344,20 @@ function diffConfigs(current: AgentConfig, next: Record<string, unknown>): strin
   }
 
   // Aliases
-  const nextAliases = (next['aliases'] ?? {}) as Record<string, string>;
+  const nextAliases = (next['aliases'] ?? {}) as Record<string, string | { model: string; maxTokens?: number }>;
   const currAliases = current.aliases ?? {};
-  for (const [alias, modelId] of Object.entries(nextAliases)) {
-    if (currAliases[alias] !== modelId) {
-      changes.push(`  ${alias}: ${currAliases[alias] ?? '(new)'} → ${modelId}`);
+  const aliasStr = (v: string | { model: string; maxTokens?: number } | undefined): string => {
+    if (!v) return '(new)';
+    return typeof v === 'string' ? v : `${v.model}${v.maxTokens ? ` (maxTokens: ${v.maxTokens})` : ''}`;
+  };
+  for (const [alias, value] of Object.entries(nextAliases)) {
+    if (JSON.stringify(currAliases[alias]) !== JSON.stringify(value)) {
+      changes.push(`  ${alias}: ${aliasStr(currAliases[alias])} → ${aliasStr(value)}`);
     }
   }
   for (const alias of Object.keys(currAliases)) {
     if (!(alias in nextAliases)) {
-      changes.push(`  ${alias}: ${currAliases[alias]} → (removed)`);
+      changes.push(`  ${alias}: ${aliasStr(currAliases[alias])} → (removed)`);
     }
   }
 

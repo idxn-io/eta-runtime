@@ -131,8 +131,8 @@ export interface EtaConfig {
   /** Fallback model aliases (tried in order) */
   fallbacks?: string[];
 
-  /** Model alias → actual model ID mappings */
-  aliases?: Record<string, string>;
+  /** Model alias → actual model ID (string) or config object with per-model settings */
+  aliases?: Record<string, string | { model: string; maxTokens?: number }>;
 
   /** Context window size for the primary model */
   contextWindow?: number;

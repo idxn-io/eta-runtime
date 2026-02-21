@@ -16,6 +16,7 @@
  */
 
 import Anthropic from '@anthropic-ai/sdk';
+import { ContextOverflowError } from './errors.js';
 import type {
   LLMProvider,
   InferenceRequest,
@@ -298,7 +299,7 @@ export class AnthropicProvider implements LLMProvider {
       try {
         const response = await this.client.messages.create({
           model: request.model,
-          max_tokens: request.maxTokens ?? 4096,
+          max_tokens: request.maxTokens ?? 16384,
           temperature: request.temperature,
           system: systemParam,
           messages,
@@ -321,6 +322,17 @@ export class AnthropicProvider implements LLMProvider {
         };
       } catch (err) {
         lastError = err instanceof Error ? err : new Error(String(err));
+
+        // Context overflow — prompt exceeds model's context window.
+        // Convert to ContextOverflowError so callers can handle specifically
+        // (emergency compaction, message rollback, etc.). Non-retriable at this level.
+        if (err instanceof Anthropic.BadRequestError) {
+          const msg = lastError.message.toLowerCase();
+          if (msg.includes('prompt is too long') || msg.includes('too many tokens') || msg.includes('maximum context length')) {
+            throw new ContextOverflowError(lastError.message, request.model);
+          }
+          // Other 400 errors fall through to generic handling
+        }
 
         // Auth / permission errors are non-retriable — fail fast
         if (err instanceof Anthropic.AuthenticationError || err instanceof Anthropic.PermissionDeniedError) {
@@ -380,7 +392,7 @@ export class AnthropicProvider implements LLMProvider {
 
     const stream = await this.client.messages.create({
       model: request.model,
-      max_tokens: request.maxTokens ?? 4096,
+      max_tokens: request.maxTokens ?? 16384,
       temperature: request.temperature,
       system: systemParam,
       messages,

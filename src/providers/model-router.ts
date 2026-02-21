@@ -26,11 +26,13 @@ import type {
 interface ResolvedModel {
   provider: LLMProvider;
   modelId: string;
+  maxTokens?: number;
 }
 
 interface AliasEntry {
   providerId: string;
   modelId: string;
+  maxTokens?: number;
 }
 
 export class ModelRouter {
@@ -58,9 +60,9 @@ export class ModelRouter {
    * @param providerId   Which provider owns this model. Optional — inferred
    *                     from the modelId if omitted (claude-* → anthropic).
    */
-  registerAlias(alias: string, modelId: string, providerId?: string): void {
+  registerAlias(alias: string, modelId: string, providerId?: string, maxTokens?: number): void {
     const resolvedProviderId = providerId ?? this.inferProviderId(modelId);
-    this.aliases.set(alias, { providerId: resolvedProviderId, modelId });
+    this.aliases.set(alias, { providerId: resolvedProviderId, modelId, maxTokens });
   }
 
   /**
@@ -90,7 +92,7 @@ export class ModelRouter {
           `ModelRouter: provider '${aliasEntry.providerId}' not registered (needed for alias '${aliasOrId}')`,
         );
       }
-      return { provider, modelId: aliasEntry.modelId };
+      return { provider, modelId: aliasEntry.modelId, maxTokens: aliasEntry.maxTokens };
     }
 
     // Not an alias — treat as a direct model ID and infer provider
@@ -114,8 +116,13 @@ export class ModelRouter {
    * Tries fallback chain on failure.
    */
   async route(request: InferenceRequest): Promise<InferenceResult> {
-    const { provider, modelId } = this.resolveModel(request.model);
-    const resolvedRequest = { ...request, model: modelId };
+    const { provider, modelId, maxTokens } = this.resolveModel(request.model);
+    const resolvedRequest = {
+      ...request,
+      model: modelId,
+      // Per-alias maxTokens as default; request-level overrides
+      ...(maxTokens && !request.maxTokens ? { maxTokens } : {}),
+    };
 
     try {
       const result = await provider.sendMessage(resolvedRequest);
@@ -127,7 +134,11 @@ export class ModelRouter {
       for (const fallbackAlias of fallbacks) {
         try {
           const fallbackResolved = this.resolveModel(fallbackAlias);
-          const fallbackRequest = { ...request, model: fallbackResolved.modelId };
+          const fallbackRequest = {
+            ...request,
+            model: fallbackResolved.modelId,
+            ...(fallbackResolved.maxTokens && !request.maxTokens ? { maxTokens: fallbackResolved.maxTokens } : {}),
+          };
           const result = await fallbackResolved.provider.sendMessage(fallbackRequest);
           this.recordUsage(fallbackResolved.provider.id, result);
           return result;
@@ -147,8 +158,12 @@ export class ModelRouter {
    * Falls back to non-streaming alternatives on connection failure.
    */
   async *routeStream(request: InferenceRequest): AsyncIterable<InferenceChunk> {
-    const { provider, modelId } = this.resolveModel(request.model);
-    const resolvedRequest = { ...request, model: modelId };
+    const { provider, modelId, maxTokens } = this.resolveModel(request.model);
+    const resolvedRequest = {
+      ...request,
+      model: modelId,
+      ...(maxTokens && !request.maxTokens ? { maxTokens } : {}),
+    };
 
     try {
       yield* provider.streamMessage(resolvedRequest);
@@ -158,7 +173,11 @@ export class ModelRouter {
       for (const fallbackAlias of fallbacks) {
         try {
           const fallbackResolved = this.resolveModel(fallbackAlias);
-          const fallbackRequest = { ...request, model: fallbackResolved.modelId };
+          const fallbackRequest = {
+            ...request,
+            model: fallbackResolved.modelId,
+            ...(fallbackResolved.maxTokens && !request.maxTokens ? { maxTokens: fallbackResolved.maxTokens } : {}),
+          };
           yield* fallbackResolved.provider.streamMessage(fallbackRequest);
           return;
         } catch {

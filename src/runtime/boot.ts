@@ -135,9 +135,14 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
   }
 
   // ── 4. Register aliases ───────────────────────────────────────────────────
-  for (const [alias, modelId] of Object.entries(config.aliases ?? {})) {
+  for (const [alias, value] of Object.entries(config.aliases ?? {})) {
     const providerId = config.providerAliases?.[alias];
-    modelRouter.registerAlias(alias, modelId, providerId);
+    if (typeof value === 'string') {
+      modelRouter.registerAlias(alias, value, providerId);
+    } else {
+      // Extended format: { model: string, maxTokens?: number }
+      modelRouter.registerAlias(alias, value.model, providerId, value.maxTokens);
+    }
   }
 
   // Register summary-default → first configured provider's default model
@@ -763,7 +768,7 @@ function loadConfig(absPath: string): AgentConfig {
     persona: applyPersonaDefaults((obj['persona'] as Partial<AgentConfig['persona']> | undefined) ?? {}),
     channels: obj['channels'] as ChannelConfig[],
     providers: obj['providers'] as AgentConfig['providers'],
-    aliases: (obj['aliases'] as Record<string, string> | undefined) ?? {},
+    aliases: (obj['aliases'] as Record<string, string | { model: string; maxTokens?: number }> | undefined) ?? {},
     providerAliases: (obj['providerAliases'] as Record<string, string> | undefined) ?? {},
     scheduler: applySchedulerDefaults(obj['scheduler'] as Partial<SchedulerConfig> | undefined),
     compactionInstructions: (obj['compactionInstructions'] as string | undefined),
@@ -820,8 +825,8 @@ function resolveSummaryModel(
   if (!firstProvider) return null;
 
   // If model is an alias, look it up
-  const aliasedModel = config.aliases[config.model];
-  const modelId = aliasedModel ?? config.model;
+  const aliasValue = config.aliases[config.model];
+  const modelId = typeof aliasValue === 'string' ? aliasValue : aliasValue?.model ?? config.model;
 
   return { modelId, providerId: firstProvider.id };
 }

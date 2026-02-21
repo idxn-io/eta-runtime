@@ -150,6 +150,41 @@ export class SessionManager {
     return fullMessage;
   }
 
+  // ─── Pop Messages ──────────────────────────────────────────────────────────
+
+  /**
+   * Remove the last N messages from a session. Used for rollback when
+   * context overflow is detected (prompt too long) — the offending messages
+   * need to be removed so the session can recover.
+   *
+   * Mutates in-memory state and does a full JSONL rewrite (same as compaction).
+   * Returns the removed messages for logging/diagnostics.
+   */
+  popMessages(key: string, count: number): SessionMessage[] {
+    const session = this.cache.get(key);
+    if (session === undefined) {
+      throw new Error(
+        `SessionManager: session '${key}' not found — cannot pop messages`,
+      );
+    }
+
+    if (count <= 0 || session.messages.length === 0) return [];
+
+    const actualCount = Math.min(count, session.messages.length);
+    const removed = session.messages.splice(session.messages.length - actualCount, actualCount);
+
+    // Recalculate metadata
+    const tokenReduction = removed.reduce((sum, m) => sum + (m.tokenEstimate ?? 0), 0);
+    session.metadata.totalTokens = Math.max(0, session.metadata.totalTokens - tokenReduction);
+    session.metadata.messageCount = session.messages.length;
+    session.metadata.lastKnownInputTokens = undefined; // Reset — will be recalibrated
+
+    // Full rewrite — same as compaction
+    this.store.save(key, session);
+
+    return removed;
+  }
+
   // ─── Get History ────────────────────────────────────────────────────────────
 
   /**
