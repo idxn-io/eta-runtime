@@ -69,6 +69,7 @@ import { ModuleLoader, createModuleTools } from '../modules/index.js';
 import { EmbeddingProvider, VectorStore, MemoryIndexer, createMemoryTools, MemoryServiceClient, createMemoryToolsWithService } from '../memory/index.js';
 import { SubAgentManager, createSubAgentTools } from '../subagents/index.js';
 import type { EtaConfig } from './config-types.js';
+import { killAllForSession } from '../tools/core/exec.js';
 
 // ─── Boot Result ──────────────────────────────────────────────────────────────
 
@@ -364,6 +365,7 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
   });
   commandRouter.setCancellationMap(cancellationProxy);
   commandRouter.setCancelInference((key) => runtime.cancelInference(key));
+  commandRouter.setKillExecProcesses(killAllForSession);
   runtime.setCommandRouter(commandRouter);
   console.log('[boot] agent runtime + command router ready');
 

@@ -1,66 +1,117 @@
 /**
  * src/tools/core/exec.ts
  *
- * Shell execution tools: `exec` and `process`.
+ * Shell execution tools — always-async, session-scoped, interruptible.
  *
- * `exec`:  Run a shell command synchronously (with timeout) or in the background.
- *          Background mode returns a session ID immediately; output accumulates.
+ * All exec calls are non-blocking:
+ *   exec(command, name?) → spawns process, returns taskId immediately
+ *   exec_read(taskId, offset?, limit?) → reads buffered output from offset
+ *   exec_kill(taskId) → kills the process
+ *   exec_list() → shows all tasks for the current session
  *
- * `process`: Inspect/interact with background exec sessions.
- *            Actions: list, poll (wait for output), log (dump buffered output), kill.
+ * Output is logged to disk under exec_logs/{session}/{timestamp}-{name}.log
+ * so it survives process death, compaction, and restarts.
+ *
+ * The ExecProcessComponent on SessionStateStore is the single source of truth
+ * for active/recent processes in a session.
  *
  * Security note: No shell injection protection — single trusted user.
- * The agent runtime is trusted code invoking trusted commands.
- *
- * Background sessions map: sessionId → BackgroundSession
- * Managed as module-level state so both tool registrations share the same map.
  */
 
-import { spawn } from 'child_process';
-import { randomUUID } from 'crypto';
-import type { ToolDefinition, ToolResult } from '../types.js';
+import { spawn, type ChildProcess } from 'child_process';
+import * as fs from 'fs';
+import * as path from 'path';
+import type { ToolDefinition, ToolResult, ToolContext } from '../types.js';
 
-// ─── Background Session State ─────────────────────────────────────────────────
+// ─── Types ────────────────────────────────────────────────────────────────────
 
-interface BackgroundSession {
+export interface ExecProcess {
+  taskId: string;
+  name: string;
   pid: number | undefined;
   command: string;
-  stdout: string;
-  stderr: string;
+  status: 'running' | 'exited' | 'killed' | 'timeout';
   exitCode: number | null;
-  done: boolean;
+  logPath: string;
   startedAt: number;
-  /** Resolvers waiting for new output (poll action) */
-  waiters: Array<(output: string) => void>;
+  endedAt: number | null;
+  /** In-memory output buffer (append-only) */
+  buffer: string;
+  /** Reference to the child process (null after exit) */
+  child: ChildProcess | null;
+  /** Timeout timer handle */
+  timeoutTimer: ReturnType<typeof setTimeout> | null;
 }
 
-/** Module-level map — shared across all exec tool invocations in this process */
-export const backgroundSessions = new Map<string, BackgroundSession>();
+export interface ExecProcessComponent {
+  processes: Map<string, ExecProcess>;
+}
 
-// ─── Helpers ──────────────────────────────────────────────────────────────────
+// ─── Process Registry ─────────────────────────────────────────────────────────
 
-function spawnProcess(
-  command: string,
-  workdir: string,
-): ReturnType<typeof spawn> {
-  // detached: true creates a new process group so we can kill the entire group
-  // (shell + all its children) with kill(-pid, signal).
-  // Without this, killing the shell leaves subprocesses holding the pipe open,
-  // which prevents the 'close' event from ever firing.
-  return spawn(command, { shell: true, cwd: workdir, detached: true });
+/**
+ * Module-level registry of all active exec processes across all sessions.
+ * Keyed by taskId for fast lookup from exec_read/exec_kill.
+ * The ExecProcessComponent on SessionStateStore maps session → taskIds.
+ */
+const allProcesses = new Map<string, ExecProcess>();
+
+/** Session → ExecProcessComponent mapping (module-level, shared) */
+const sessionComponents = new Map<string, ExecProcessComponent>();
+
+/**
+ * Get or create the ExecProcessComponent for a session.
+ */
+function getComponent(sessionKey: string): ExecProcessComponent {
+  let comp = sessionComponents.get(sessionKey);
+  if (!comp) {
+    comp = { processes: new Map() };
+    sessionComponents.set(sessionKey, comp);
+  }
+  return comp;
 }
 
 /**
- * Kill a spawned process and its entire process group.
- * Falls back to killing just the process if the group kill fails.
+ * Get an ExecProcessComponent for external consumers (e.g., dashboard, /stop handler).
  */
-function killProcessGroup(child: ReturnType<typeof spawn>, signal: NodeJS.Signals = 'SIGKILL'): void {
+export function getExecComponent(sessionKey: string): ExecProcessComponent | undefined {
+  return sessionComponents.get(sessionKey);
+}
+
+/**
+ * Kill all running processes for a session (called by /stop, cleanup, etc.)
+ */
+export function killAllForSession(sessionKey: string): number {
+  const comp = sessionComponents.get(sessionKey);
+  if (!comp) return 0;
+  let killed = 0;
+  for (const proc of comp.processes.values()) {
+    if (proc.status === 'running' && proc.child) {
+      killProcessGroup(proc.child);
+      proc.status = 'killed';
+      proc.endedAt = Date.now();
+      proc.child = null;
+      if (proc.timeoutTimer) {
+        clearTimeout(proc.timeoutTimer);
+        proc.timeoutTimer = null;
+      }
+      killed++;
+    }
+  }
+  return killed;
+}
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+function spawnProcess(command: string, workdir: string): ChildProcess {
+  return spawn(command, { shell: true, cwd: workdir, detached: true });
+}
+
+function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals = 'SIGKILL'): void {
   if (child.pid === undefined) return;
   try {
-    // Negative PID → kill entire process group
     process.kill(-child.pid, signal);
   } catch {
-    // Process may have already exited; try direct kill as fallback
     try {
       child.kill(signal);
     } catch {
@@ -69,19 +120,57 @@ function killProcessGroup(child: ReturnType<typeof spawn>, signal: NodeJS.Signal
   }
 }
 
+/**
+ * Sanitize a session key for use as a directory name.
+ * telegram:123456789 → telegram-123456789
+ * main:telegram:-1001234567890 → main-telegram--1001234567890
+ */
+function sanitizeSessionDir(sessionKey: string): string {
+  return sessionKey.replace(/:/g, '-');
+}
+
+/**
+ * Generate a timestamp prefix for log files: YYYYMMDD-HHmmss
+ */
+function timestampPrefix(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const mo = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  const h = String(now.getHours()).padStart(2, '0');
+  const mi = String(now.getMinutes()).padStart(2, '0');
+  const s = String(now.getSeconds()).padStart(2, '0');
+  return `${y}${mo}${d}-${h}${mi}${s}`;
+}
+
+/**
+ * Auto-generate a short name from a command if none provided.
+ */
+function autoName(command: string): string {
+  // Take the first word/binary name, strip paths
+  const firstWord = command.trim().split(/\s+/)[0];
+  const base = path.basename(firstWord);
+  // Sanitize for filename
+  return base.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 30) || 'cmd';
+}
+
 // ─── exec tool ───────────────────────────────────────────────────────────────
 
 export const execTool: ToolDefinition = {
   name: 'exec',
   description:
-    'Run a shell command. Returns { stdout, stderr, exitCode } when done, or ' +
-    '{ sessionId } immediately when background=true.',
+    'Run a shell command asynchronously. Returns { taskId, status } immediately. ' +
+    'Use exec_read to get output, exec_kill to terminate, exec_list to see all tasks.',
   parameters: {
     type: 'object',
     properties: {
       command: {
         type: 'string',
         description: 'Shell command to execute',
+      },
+      name: {
+        type: 'string',
+        description: 'Human-readable name for this task (e.g. "npm-build"). Auto-generated if omitted.',
       },
       workdir: {
         type: 'string',
@@ -91,10 +180,6 @@ export const execTool: ToolDefinition = {
         type: 'number',
         description: 'Seconds before the process is killed (default 30)',
       },
-      background: {
-        type: 'boolean',
-        description: 'If true, start the process in background and return sessionId immediately',
-      },
     },
     required: ['command'],
   },
@@ -103,249 +188,267 @@ export const execTool: ToolDefinition = {
     const command = params['command'] as string;
     const workdir = (params['workdir'] as string | undefined) ?? context.workspaceDir;
     const timeoutSec = (params['timeout'] as number | undefined) ?? 30;
-    const background = (params['background'] as boolean | undefined) ?? false;
+    const name = (params['name'] as string | undefined) ?? autoName(command);
 
-    if (background) {
-      // Start and return immediately
-      const sessionId = randomUUID();
-      const session: BackgroundSession = {
-        pid: undefined,
-        command,
-        stdout: '',
-        stderr: '',
-        exitCode: null,
-        done: false,
-        startedAt: Date.now(),
-        waiters: [],
-      };
-      backgroundSessions.set(sessionId, session);
+    const sessionKey = context.sessionKey;
+    const comp = getComponent(sessionKey);
 
-      const child = spawnProcess(command, workdir);
-      session.pid = child.pid;
+    // Build log path: exec_logs/{session}/{timestamp}-{name}.log
+    const sessionDir = sanitizeSessionDir(sessionKey);
+    const logDir = path.join(context.workspaceDir, 'exec_logs', sessionDir);
+    fs.mkdirSync(logDir, { recursive: true });
+    const logFile = path.join(logDir, `${timestampPrefix()}-${name}.log`);
 
-      child.stdout?.on('data', (data: Buffer) => {
-        session.stdout += data.toString();
-        const snapshot = session.stdout + session.stderr;
-        // Notify any waiting poll callers
-        for (const waiter of session.waiters.splice(0)) {
-          waiter(snapshot);
-        }
-      });
-
-      child.stderr?.on('data', (data: Buffer) => {
-        session.stderr += data.toString();
-        const snapshot = session.stdout + session.stderr;
-        for (const waiter of session.waiters.splice(0)) {
-          waiter(snapshot);
-        }
-      });
-
-      child.on('close', (code) => {
-        session.exitCode = code;
-        session.done = true;
-        const snapshot = session.stdout + session.stderr;
-        for (const waiter of session.waiters.splice(0)) {
-          waiter(snapshot);
-        }
-      });
-
-      return { status: 'success', data: { sessionId } };
+    // Create the task ID — use name, but disambiguate if already active
+    let taskId = name;
+    if (allProcesses.has(taskId) && allProcesses.get(taskId)!.status === 'running') {
+      taskId = `${name}-${Date.now().toString(36).slice(-4)}`;
     }
 
-    // Foreground execution with timeout
-    return new Promise<ToolResult>((resolve) => {
-      const child = spawnProcess(command, workdir);
-      let stdout = '';
-      let stderr = '';
-      let timedOut = false;
+    const proc: ExecProcess = {
+      taskId,
+      name,
+      pid: undefined,
+      command,
+      status: 'running',
+      exitCode: null,
+      logPath: logFile,
+      startedAt: Date.now(),
+      endedAt: null,
+      buffer: '',
+      child: null,
+      timeoutTimer: null,
+    };
 
-      const timer = setTimeout(() => {
-        timedOut = true;
-        killProcessGroup(child);
-      }, timeoutSec * 1000);
+    // Register before spawning
+    allProcesses.set(taskId, proc);
+    comp.processes.set(taskId, proc);
 
-      child.stdout?.on('data', (data: Buffer) => {
-        stdout += data.toString();
-      });
-      child.stderr?.on('data', (data: Buffer) => {
-        stderr += data.toString();
-      });
+    // Spawn
+    const child = spawnProcess(command, workdir);
+    proc.child = child;
+    proc.pid = child.pid;
 
-      child.on('close', (code) => {
-        clearTimeout(timer);
-        if (timedOut) {
-          resolve({
-            status: 'error',
-            error: `Command timed out after ${timeoutSec}s`,
-            data: { stdout, stderr },
-          });
-        } else {
-          resolve({
-            status: 'success',
-            data: { stdout, stderr, exitCode: code },
-          });
-        }
-      });
+    // Write header to log file
+    const header = `# Task: ${taskId}\n# Command: ${command}\n# Started: ${new Date().toISOString()}\n# PID: ${child.pid}\n---\n`;
+    fs.writeFileSync(logFile, header);
 
-      child.on('error', (err) => {
-        clearTimeout(timer);
-        resolve({
-          status: 'error',
-          error: `Spawn error: ${err.message}`,
-          data: { stdout, stderr },
-        });
-      });
+    // Stream output to buffer and log file
+    const logFd = fs.openSync(logFile, 'a');
+
+    child.stdout?.on('data', (data: Buffer) => {
+      const text = data.toString();
+      proc.buffer += text;
+      fs.writeSync(logFd, text);
     });
+
+    child.stderr?.on('data', (data: Buffer) => {
+      const text = data.toString();
+      proc.buffer += text;
+      fs.writeSync(logFd, text);
+    });
+
+    child.on('close', (code) => {
+      proc.exitCode = code;
+      if (proc.status === 'running') {
+        proc.status = 'exited';
+      }
+      proc.endedAt = Date.now();
+      proc.child = null;
+      if (proc.timeoutTimer) {
+        clearTimeout(proc.timeoutTimer);
+        proc.timeoutTimer = null;
+      }
+
+      // Write footer to log
+      const footer = `\n---\n# Exited: ${new Date().toISOString()}\n# Exit code: ${code}\n# Status: ${proc.status}\n`;
+      fs.writeSync(logFd, footer);
+      fs.closeSync(logFd);
+    });
+
+    child.on('error', (err) => {
+      proc.buffer += `\n[spawn error: ${err.message}]\n`;
+      proc.status = 'exited';
+      proc.exitCode = -1;
+      proc.endedAt = Date.now();
+      proc.child = null;
+      if (proc.timeoutTimer) {
+        clearTimeout(proc.timeoutTimer);
+        proc.timeoutTimer = null;
+      }
+      try {
+        fs.writeSync(logFd, `\n[spawn error: ${err.message}]\n`);
+        fs.closeSync(logFd);
+      } catch {
+        // Best effort
+      }
+    });
+
+    // Set timeout
+    proc.timeoutTimer = setTimeout(() => {
+      if (proc.status === 'running' && proc.child) {
+        killProcessGroup(proc.child);
+        proc.status = 'timeout';
+        proc.endedAt = Date.now();
+        proc.child = null;
+        proc.buffer += `\n[killed: timeout after ${timeoutSec}s]\n`;
+      }
+    }, timeoutSec * 1000);
+
+    return {
+      status: 'success',
+      data: {
+        taskId,
+        pid: child.pid,
+        status: 'running',
+        logPath: logFile,
+      },
+    };
   },
 };
 
-// ─── process tool ─────────────────────────────────────────────────────────────
+// ─── exec_read tool ──────────────────────────────────────────────────────────
 
-export const processTool: ToolDefinition = {
-  name: 'process',
+export const execReadTool: ToolDefinition = {
+  name: 'exec_read',
   description:
-    'Manage background exec sessions. Actions: ' +
-    'list (show running sessions), ' +
-    'poll (wait up to timeout ms for new output), ' +
-    'log (get all accumulated output), ' +
-    'kill (terminate the process).',
+    'Read output from a running or completed exec task. Returns stdout/stderr from ' +
+    'the given offset, plus the new offset for subsequent reads. If the process has ' +
+    'exited, also returns exitCode.',
   parameters: {
     type: 'object',
     properties: {
-      action: {
+      taskId: {
         type: 'string',
-        enum: ['list', 'poll', 'log', 'kill'],
-        description: 'What to do with background sessions',
+        description: 'Task ID returned by exec',
       },
-      sessionId: {
-        type: 'string',
-        description: 'Background session ID (required for poll/log/kill)',
-      },
-      timeout: {
+      offset: {
         type: 'number',
-        description: 'Milliseconds to wait for new output in poll action (default 5000)',
+        description: 'Character offset to read from (default 0)',
+      },
+      limit: {
+        type: 'number',
+        description: 'Maximum characters to return (default 4096)',
       },
     },
-    required: ['action'],
+    required: ['taskId'],
   },
 
   async handler(params): Promise<ToolResult> {
-    const action = params['action'] as string;
+    const taskId = params['taskId'] as string;
+    const offset = (params['offset'] as number | undefined) ?? 0;
+    const limit = (params['limit'] as number | undefined) ?? 4096;
 
-    switch (action) {
-      case 'list': {
-        const sessions = [...backgroundSessions.entries()].map(([id, s]) => ({
-          sessionId: id,
-          command: s.command,
-          pid: s.pid,
-          done: s.done,
-          exitCode: s.exitCode,
-          startedAt: s.startedAt,
-          outputLength: s.stdout.length + s.stderr.length,
-        }));
-        return { status: 'success', data: { sessions } };
-      }
-
-      case 'poll': {
-        const sessionId = params['sessionId'] as string | undefined;
-        if (!sessionId) {
-          return { status: 'error', error: 'sessionId required for poll action' };
-        }
-        const session = backgroundSessions.get(sessionId);
-        if (!session) {
-          return { status: 'error', error: `No background session '${sessionId}'` };
-        }
-
-        if (session.done) {
-          return {
-            status: 'success',
-            data: {
-              stdout: session.stdout,
-              stderr: session.stderr,
-              exitCode: session.exitCode,
-              done: true,
-            },
-          };
-        }
-
-        const timeoutMs = (params['timeout'] as number | undefined) ?? 5000;
-
-        const output = await new Promise<string>((resolve) => {
-          const timer = setTimeout(() => {
-            // Remove this waiter on timeout
-            const idx = session.waiters.indexOf(resolve);
-            if (idx >= 0) session.waiters.splice(idx, 1);
-            resolve(session.stdout + session.stderr);
-          }, timeoutMs);
-
-          session.waiters.push((out) => {
-            clearTimeout(timer);
-            resolve(out);
-          });
-        });
-
-        return {
-          status: 'success',
-          data: {
-            output,
-            stdout: session.stdout,
-            stderr: session.stderr,
-            exitCode: session.exitCode,
-            done: session.done,
-          },
-        };
-      }
-
-      case 'log': {
-        const sessionId = params['sessionId'] as string | undefined;
-        if (!sessionId) {
-          return { status: 'error', error: 'sessionId required for log action' };
-        }
-        const session = backgroundSessions.get(sessionId);
-        if (!session) {
-          return { status: 'error', error: `No background session '${sessionId}'` };
-        }
-        return {
-          status: 'success',
-          data: {
-            stdout: session.stdout,
-            stderr: session.stderr,
-            exitCode: session.exitCode,
-            done: session.done,
-          },
-        };
-      }
-
-      case 'kill': {
-        const sessionId = params['sessionId'] as string | undefined;
-        if (!sessionId) {
-          return { status: 'error', error: 'sessionId required for kill action' };
-        }
-        const session = backgroundSessions.get(sessionId);
-        if (!session) {
-          return { status: 'error', error: `No background session '${sessionId}'` };
-        }
-        if (!session.done && session.pid !== undefined) {
-          try {
-            // Kill entire process group (shell + children)
-            process.kill(-session.pid, 'SIGKILL');
-          } catch {
-            try {
-              process.kill(session.pid, 'SIGKILL');
-            } catch {
-              // Process may have already exited
-            }
-          }
-        }
-        backgroundSessions.delete(sessionId);
-        return { status: 'success', data: { killed: true, sessionId } };
-      }
-
-      default:
-        return {
-          status: 'error',
-          error: `Unknown action '${action}'. Valid: list, poll, log, kill`,
-        };
+    const proc = allProcesses.get(taskId);
+    if (!proc) {
+      return { status: 'error', error: `No task '${taskId}'. Use exec_list to see available tasks.` };
     }
+
+    const output = proc.buffer.slice(offset, offset + limit);
+    const newOffset = offset + output.length;
+    const hasMore = newOffset < proc.buffer.length;
+
+    const data: Record<string, unknown> = {
+      taskId,
+      output,
+      offset: newOffset,
+      hasMore,
+      totalLength: proc.buffer.length,
+      status: proc.status,
+      runtime: `${Math.round(((proc.endedAt ?? Date.now()) - proc.startedAt) / 1000)}s`,
+    };
+
+    if (proc.status !== 'running') {
+      data.exitCode = proc.exitCode;
+    }
+
+    return { status: 'success', data };
   },
 };
+
+// ─── exec_kill tool ──────────────────────────────────────────────────────────
+
+export const execKillTool: ToolDefinition = {
+  name: 'exec_kill',
+  description: 'Kill a running exec task.',
+  parameters: {
+    type: 'object',
+    properties: {
+      taskId: {
+        type: 'string',
+        description: 'Task ID to kill',
+      },
+    },
+    required: ['taskId'],
+  },
+
+  async handler(params): Promise<ToolResult> {
+    const taskId = params['taskId'] as string;
+    const proc = allProcesses.get(taskId);
+    if (!proc) {
+      return { status: 'error', error: `No task '${taskId}'` };
+    }
+
+    if (proc.status === 'running' && proc.child) {
+      killProcessGroup(proc.child);
+      proc.status = 'killed';
+      proc.endedAt = Date.now();
+      proc.child = null;
+      if (proc.timeoutTimer) {
+        clearTimeout(proc.timeoutTimer);
+        proc.timeoutTimer = null;
+      }
+      proc.buffer += `\n[killed by user]\n`;
+    }
+
+    return {
+      status: 'success',
+      data: {
+        taskId,
+        status: proc.status,
+        exitCode: proc.exitCode,
+        runtime: `${Math.round(((proc.endedAt ?? Date.now()) - proc.startedAt) / 1000)}s`,
+      },
+    };
+  },
+};
+
+// ─── exec_list tool ──────────────────────────────────────────────────────────
+
+export const execListTool: ToolDefinition = {
+  name: 'exec_list',
+  description: 'List all exec tasks for the current session (running and recent).',
+  parameters: {
+    type: 'object',
+    properties: {},
+    required: [],
+  },
+
+  async handler(_params, context): Promise<ToolResult> {
+    const comp = sessionComponents.get(context.sessionKey);
+    if (!comp || comp.processes.size === 0) {
+      return { status: 'success', data: { tasks: [] } };
+    }
+
+    const tasks = [...comp.processes.values()].map((p) => ({
+      taskId: p.taskId,
+      name: p.name,
+      command: p.command.length > 80 ? p.command.slice(0, 80) + '...' : p.command,
+      pid: p.pid,
+      status: p.status,
+      exitCode: p.exitCode,
+      runtime: `${Math.round(((p.endedAt ?? Date.now()) - p.startedAt) / 1000)}s`,
+      logPath: p.logPath,
+    }));
+
+    return { status: 'success', data: { tasks } };
+  },
+};
+
+// ─── Legacy compatibility ─────────────────────────────────────────────────────
+
+/**
+ * For backward compat — the old `process` tool's `backgroundSessions` map.
+ * New code should use the component model instead.
+ */
+export const backgroundSessions = allProcesses;

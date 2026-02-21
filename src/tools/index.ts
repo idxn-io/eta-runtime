@@ -21,7 +21,8 @@ export { InferenceLoop } from './inference-loop.js';
 export type { ContextCeilingOptions } from './inference-loop.js';
 
 // ─── Core Tools (individual exports for selective registration) ───────────────
-export { execTool, processTool, backgroundSessions } from './core/exec.js';
+export { execTool, execReadTool, execKillTool, execListTool, backgroundSessions, killAllForSession, getExecComponent } from './core/exec.js';
+export type { ExecProcess, ExecProcessComponent } from './core/exec.js';
 export { readTool, writeTool, editTool } from './core/files.js';
 export { webSearchTool, webFetchTool } from './core/web.js';
 export { sessionStatusTool } from './core/session-status.js';
@@ -32,7 +33,7 @@ export { createPtyTools } from './core/pty.js';
 // ─── registerCoreTools ────────────────────────────────────────────────────────
 
 import type { ToolRegistry } from './registry.js';
-import { execTool, processTool } from './core/exec.js';
+import { execTool, execReadTool, execKillTool, execListTool } from './core/exec.js';
 import { readTool, writeTool, editTool } from './core/files.js';
 import { webSearchTool, webFetchTool } from './core/web.js';
 import { sessionStatusTool } from './core/session-status.js';
@@ -47,7 +48,9 @@ import { createPtyTools } from './core/pty.js';
  */
 export function registerCoreTools(registry: ToolRegistry): void {
   registry.register(execTool);
-  registry.register(processTool);
+  registry.register(execReadTool);
+  registry.register(execKillTool);
+  registry.register(execListTool);
   registry.register(readTool);
   registry.register(writeTool);
   registry.register(editTool);

@@ -152,27 +152,53 @@ export class CommandRouter {
     ].join('\n');
   }
 
+  private killExecProcessesFn: ((sessionKey: string) => number) | null = null;
+
+  /**
+   * Provide a callback to kill all exec processes for a session.
+   */
+  setKillExecProcesses(fn: (sessionKey: string) => number): void {
+    this.killExecProcessesFn = fn;
+  }
+
   private handleStop(sessionKey: string): string {
+    const parts: string[] = [];
+
+    // Kill any running exec processes for this session
+    if (this.killExecProcessesFn) {
+      const killed = this.killExecProcessesFn(sessionKey);
+      if (killed > 0) {
+        parts.push(`🔪 Killed ${killed} exec process${killed > 1 ? 'es' : ''}.`);
+      }
+    }
+
     if (this.cancelInferenceFn) {
       const cancelled = this.cancelInferenceFn(sessionKey);
       if (cancelled) {
-        return '🛑 Inference cancelled.';
+        parts.push('🛑 Inference cancelled.');
+        return parts.join(' ');
       }
-      return '💤 Nothing running to stop.';
+      if (parts.length === 0) {
+        return '💤 Nothing running to stop.';
+      }
+      return parts.join(' ');
     }
 
     // Fallback: use cancellation map directly
     if (!this.cancellationMap) {
+      if (parts.length > 0) return parts.join(' ');
       return '⚠️ Cancellation not configured.';
     }
 
     const token = this.cancellationMap.get(sessionKey);
     if (!token) {
+      if (parts.length > 0) return parts.join(' ');
       return '💤 Nothing running to stop.';
     }
 
     token.cancelled = true;
-    return '🛑 Inference cancelled.';
+    parts.push('🛑 Inference cancelled.');
+    return parts.join(' ');
   }
 
   private async handleReset(sessionKey: string): Promise<string> {

@@ -1,242 +1,232 @@
 /**
  * src/tools/__tests__/exec.test.ts
  *
- * Tests for the exec and process tools.
+ * Tests for the async exec tool system.
  *
  * Tests cover:
- * - Simple command run and stdout capture
+ * - exec spawns and returns taskId immediately
+ * - exec_read returns output from offset
+ * - exec_read returns exitCode when process completes
+ * - exec_kill terminates a running process
+ * - exec_list shows session's tasks
  * - Timeout kills long-running command
- * - Background mode returns sessionId immediately
- * - process(action=log) retrieves background session output
- * - process(action=list) shows running sessions
- * - process(action=kill) terminates and removes session
+ * - Named vs auto-named tasks
+ * - Log files are created on disk
  */
 
-import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { execTool, processTool, backgroundSessions } from '../core/exec.js';
+import { describe, it, expect, beforeEach } from 'vitest';
+import { execTool, execReadTool, execKillTool, execListTool, backgroundSessions } from '../core/exec.js';
 import { EventBus } from '../../core/index.js';
 import type { ToolContext } from '../types.js';
+import * as fs from 'fs';
+import * as path from 'path';
+import * as os from 'os';
 
-function makeContext(): ToolContext {
+let testDir: string;
+
+function makeContext(sessionKey = 'test-session'): ToolContext {
   return {
-    sessionKey: 'test',
-    workspaceDir: '/tmp',
+    sessionKey,
+    workspaceDir: testDir,
     bus: new EventBus(),
   };
 }
 
-// Clear background sessions between tests
 beforeEach(() => {
   backgroundSessions.clear();
+  testDir = fs.mkdtempSync(path.join(os.tmpdir(), 'eta-exec-test-'));
 });
 
-// ─── exec — basic execution ────────────────────────────────────────────────────
+// ─── exec — always async ──────────────────────────────────────────────────────
 
-describe('exec tool — basic execution', () => {
-  it('runs a simple command and captures stdout', async () => {
+describe('exec tool — async spawning', () => {
+  it('returns taskId immediately without blocking', async () => {
     const result = await execTool.handler({ command: 'echo hello' }, makeContext());
     expect(result.status).toBe('success');
-    const data = result.data as { stdout: string; stderr: string; exitCode: number };
-    expect(data.stdout.trim()).toBe('hello');
+    const data = result.data as { taskId: string; pid: number; status: string };
+    expect(typeof data.taskId).toBe('string');
+    expect(data.status).toBe('running');
+    expect(typeof data.pid).toBe('number');
+  });
+
+  it('uses provided name as taskId', async () => {
+    const result = await execTool.handler(
+      { command: 'echo named', name: 'my-task' },
+      makeContext(),
+    );
+    const data = result.data as { taskId: string };
+    expect(data.taskId).toBe('my-task');
+  });
+
+  it('auto-generates name from command when not provided', async () => {
+    const result = await execTool.handler({ command: 'ls -la /tmp' }, makeContext());
+    const data = result.data as { taskId: string };
+    expect(data.taskId).toBe('ls');
+  });
+
+  it('disambiguates taskId when name already active', async () => {
+    await execTool.handler({ command: 'sleep 10', name: 'dupe', timeout: 10 }, makeContext());
+    const result = await execTool.handler({ command: 'sleep 10', name: 'dupe', timeout: 10 }, makeContext());
+    const data = result.data as { taskId: string };
+    expect(data.taskId).not.toBe('dupe');
+    expect(data.taskId).toMatch(/^dupe-/);
+  });
+
+  it('creates log file on disk', async () => {
+    const result = await execTool.handler(
+      { command: 'echo logged', name: 'log-test' },
+      makeContext(),
+    );
+    const data = result.data as { logPath: string };
+    expect(fs.existsSync(data.logPath)).toBe(true);
+    const content = fs.readFileSync(data.logPath, 'utf-8');
+    expect(content).toContain('# Task: log-test');
+    expect(content).toContain('# Command: echo logged');
+  });
+});
+
+// ─── exec_read — offset-based reading ─────────────────────────────────────────
+
+describe('exec_read tool', () => {
+  it('reads output from a completed process', async () => {
+    const spawn = await execTool.handler(
+      { command: 'echo hello-read', name: 'read-test' },
+      makeContext(),
+    );
+    const { taskId } = spawn.data as { taskId: string };
+
+    // Wait for process to finish
+    await new Promise((resolve) => setTimeout(resolve, 500));
+
+    const read = await execReadTool.handler({ taskId }, makeContext());
+    expect(read.status).toBe('success');
+    const data = read.data as { output: string; offset: number; status: string; exitCode: number };
+    expect(data.output).toContain('hello-read');
+    expect(data.status).toBe('exited');
     expect(data.exitCode).toBe(0);
+    expect(data.offset).toBeGreaterThan(0);
   });
 
-  it('captures stderr separately', async () => {
-    const result = await execTool.handler(
-      { command: 'echo errout >&2' },
+  it('supports offset-based sequential reads', async () => {
+    const spawn = await execTool.handler(
+      { command: 'echo -n AAABBBCCC', name: 'offset-test' },
       makeContext(),
     );
-    expect(result.status).toBe('success');
-    const data = result.data as { stdout: string; stderr: string };
-    expect(data.stderr.trim()).toBe('errout');
+    const { taskId } = spawn.data as { taskId: string };
+
+    await new Promise((resolve) => setTimeout(resolve, 500));
+
+    // Read first 3 chars
+    const read1 = await execReadTool.handler({ taskId, offset: 0, limit: 3 }, makeContext());
+    const data1 = read1.data as { output: string; offset: number; hasMore: boolean };
+    expect(data1.output).toBe('AAA');
+    expect(data1.offset).toBe(3);
+    expect(data1.hasMore).toBe(true);
+
+    // Read next 3 chars from where we left off
+    const read2 = await execReadTool.handler({ taskId, offset: data1.offset, limit: 3 }, makeContext());
+    const data2 = read2.data as { output: string; offset: number };
+    expect(data2.output).toBe('BBB');
+    expect(data2.offset).toBe(6);
   });
 
-  it('returns non-zero exit code on failure', async () => {
-    const result = await execTool.handler({ command: 'exit 42' }, makeContext());
-    expect(result.status).toBe('success');
-    const data = result.data as { exitCode: number };
-    expect(data.exitCode).toBe(42);
+  it('returns error for unknown taskId', async () => {
+    const result = await execReadTool.handler({ taskId: 'ghost' }, makeContext());
+    expect(result.status).toBe('error');
   });
+});
 
-  it('uses workdir param to set cwd', async () => {
-    const result = await execTool.handler(
-      { command: 'pwd', workdir: '/tmp' },
+// ─── exec_kill — process termination ──────────────────────────────────────────
+
+describe('exec_kill tool', () => {
+  it('kills a running process', async () => {
+    const spawn = await execTool.handler(
+      { command: 'sleep 60', name: 'kill-me', timeout: 60 },
       makeContext(),
     );
+    const { taskId } = spawn.data as { taskId: string };
+
+    const kill = await execKillTool.handler({ taskId }, makeContext());
+    expect(kill.status).toBe('success');
+    const data = kill.data as { status: string };
+    expect(data.status).toBe('killed');
+  });
+
+  it('returns error for unknown taskId', async () => {
+    const result = await execKillTool.handler({ taskId: 'nope' }, makeContext());
+    expect(result.status).toBe('error');
+  });
+});
+
+// ─── exec_list — session-scoped listing ───────────────────────────────────────
+
+describe('exec_list tool', () => {
+  it('lists tasks for the current session', async () => {
+    const ctx = makeContext('list-session');
+    await execTool.handler({ command: 'echo a', name: 'task-a' }, ctx);
+    await execTool.handler({ command: 'echo b', name: 'task-b' }, ctx);
+
+    const result = await execListTool.handler({}, ctx);
     expect(result.status).toBe('success');
-    const data = result.data as { stdout: string };
-    expect(data.stdout.trim()).toBe('/tmp');
+    const { tasks } = result.data as { tasks: Array<{ taskId: string }> };
+    expect(tasks).toHaveLength(2);
+    expect(tasks.map((t) => t.taskId)).toContain('task-a');
+    expect(tasks.map((t) => t.taskId)).toContain('task-b');
+  });
+
+  it('returns empty list for session with no tasks', async () => {
+    const result = await execListTool.handler({}, makeContext('empty-session'));
+    const { tasks } = result.data as { tasks: unknown[] };
+    expect(tasks).toEqual([]);
+  });
+
+  it('does not leak tasks across sessions', async () => {
+    await execTool.handler({ command: 'echo x', name: 'session1-task' }, makeContext('session-1'));
+    await execTool.handler({ command: 'echo y', name: 'session2-task' }, makeContext('session-2'));
+
+    const list1 = await execListTool.handler({}, makeContext('session-1'));
+    const tasks1 = (list1.data as { tasks: Array<{ taskId: string }> }).tasks;
+    expect(tasks1).toHaveLength(1);
+    expect(tasks1[0].taskId).toBe('session1-task');
+
+    const list2 = await execListTool.handler({}, makeContext('session-2'));
+    const tasks2 = (list2.data as { tasks: Array<{ taskId: string }> }).tasks;
+    expect(tasks2).toHaveLength(1);
+    expect(tasks2[0].taskId).toBe('session2-task');
   });
 });
 
 // ─── exec — timeout ────────────────────────────────────────────────────────────
 
 describe('exec tool — timeout', () => {
-  it('kills process after timeout seconds', async () => {
-    // timeout=1 means 1 second; we give the vitest test 5s to be safe on WSL
-    const result = await execTool.handler(
-      { command: 'sleep 60', timeout: 1 },
+  it('kills process after timeout and sets status to timeout', async () => {
+    const spawn = await execTool.handler(
+      { command: 'sleep 60', name: 'timeout-test', timeout: 1 },
       makeContext(),
     );
-    // Timeout results in error status
-    expect(result.status).toBe('error');
-    expect(result.error).toMatch(/timed out/i);
+    const { taskId } = spawn.data as { taskId: string };
+
+    // Wait for timeout to fire
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+
+    const read = await execReadTool.handler({ taskId }, makeContext());
+    const data = read.data as { status: string };
+    expect(data.status).toBe('timeout');
   }, 5000);
 });
 
-// ─── exec — background ─────────────────────────────────────────────────────────
+// ─── Log directory structure ──────────────────────────────────────────────────
 
-describe('exec tool — background mode', () => {
-  it('returns sessionId immediately in background mode', async () => {
-    const result = await execTool.handler(
-      { command: 'echo bg-out', background: true },
-      makeContext(),
-    );
-    expect(result.status).toBe('success');
-    const data = result.data as { sessionId: string };
-    expect(typeof data.sessionId).toBe('string');
-    expect(data.sessionId.length).toBeGreaterThan(0);
-  });
+describe('exec — log directory structure', () => {
+  it('creates session-scoped log directory', async () => {
+    const ctx = makeContext('telegram-123456789');
+    await execTool.handler({ command: 'echo dir-test', name: 'dir-check' }, ctx);
 
-  it('stores session in backgroundSessions map', async () => {
-    const result = await execTool.handler(
-      { command: 'echo stored', background: true },
-      makeContext(),
-    );
-    const { sessionId } = result.data as { sessionId: string };
-    expect(backgroundSessions.has(sessionId)).toBe(true);
-  });
+    const logDir = path.join(testDir, 'exec_logs', 'telegram-123456789');
+    expect(fs.existsSync(logDir)).toBe(true);
 
-  it('accumulates output in session after process completes', async () => {
-    const result = await execTool.handler(
-      { command: 'echo accumulated', background: true },
-      makeContext(),
-    );
-    const { sessionId } = result.data as { sessionId: string };
-
-    // Wait for process to finish
-    await new Promise((resolve) => setTimeout(resolve, 500));
-
-    const session = backgroundSessions.get(sessionId)!;
-    expect(session.stdout).toContain('accumulated');
-  });
-});
-
-// ─── process tool — list ──────────────────────────────────────────────────────
-
-describe('process tool — list', () => {
-  it('lists all background sessions', async () => {
-    // Start two background sessions
-    await execTool.handler({ command: 'echo a', background: true }, makeContext());
-    await execTool.handler({ command: 'echo b', background: true }, makeContext());
-
-    const result = await processTool.handler({ action: 'list' }, makeContext());
-    expect(result.status).toBe('success');
-    const { sessions } = result.data as { sessions: unknown[] };
-    expect(sessions).toHaveLength(2);
-  });
-
-  it('returns empty sessions list when none running', async () => {
-    const result = await processTool.handler({ action: 'list' }, makeContext());
-    const { sessions } = result.data as { sessions: unknown[] };
-    expect(sessions).toEqual([]);
-  });
-});
-
-// ─── process tool — log ───────────────────────────────────────────────────────
-
-describe('process tool — log', () => {
-  it('returns accumulated output for a background session', async () => {
-    const start = await execTool.handler(
-      { command: 'echo logme', background: true },
-      makeContext(),
-    );
-    const { sessionId } = start.data as { sessionId: string };
-
-    // Wait for output
-    await new Promise((resolve) => setTimeout(resolve, 500));
-
-    const logResult = await processTool.handler(
-      { action: 'log', sessionId },
-      makeContext(),
-    );
-    expect(logResult.status).toBe('success');
-    const data = logResult.data as { stdout: string };
-    expect(data.stdout).toContain('logme');
-  });
-
-  it('returns error for unknown sessionId', async () => {
-    const result = await processTool.handler(
-      { action: 'log', sessionId: 'does-not-exist' },
-      makeContext(),
-    );
-    expect(result.status).toBe('error');
-  });
-
-  it('returns error when sessionId is missing', async () => {
-    const result = await processTool.handler({ action: 'log' }, makeContext());
-    expect(result.status).toBe('error');
-  });
-});
-
-// ─── process tool — poll ──────────────────────────────────────────────────────
-
-describe('process tool — poll', () => {
-  it('returns output when process is already done', async () => {
-    const start = await execTool.handler(
-      { command: 'echo polled', background: true },
-      makeContext(),
-    );
-    const { sessionId } = start.data as { sessionId: string };
-
-    // Wait for process to finish
-    await new Promise((resolve) => setTimeout(resolve, 500));
-
-    const poll = await processTool.handler(
-      { action: 'poll', sessionId, timeout: 100 },
-      makeContext(),
-    );
-    expect(poll.status).toBe('success');
-    const data = poll.data as { stdout: string; done: boolean };
-    expect(data.done).toBe(true);
-    expect(data.stdout).toContain('polled');
-  });
-});
-
-// ─── process tool — kill ──────────────────────────────────────────────────────
-
-describe('process tool — kill', () => {
-  it('kills a background session and removes it from the map', async () => {
-    const start = await execTool.handler(
-      { command: 'sleep 60', background: true },
-      makeContext(),
-    );
-    const { sessionId } = start.data as { sessionId: string };
-    expect(backgroundSessions.has(sessionId)).toBe(true);
-
-    const killResult = await processTool.handler(
-      { action: 'kill', sessionId },
-      makeContext(),
-    );
-    expect(killResult.status).toBe('success');
-    expect(backgroundSessions.has(sessionId)).toBe(false);
-  });
-
-  it('returns error for unknown sessionId on kill', async () => {
-    const result = await processTool.handler(
-      { action: 'kill', sessionId: 'ghost' },
-      makeContext(),
-    );
-    expect(result.status).toBe('error');
-  });
-});
-
-// ─── process tool — unknown action ────────────────────────────────────────────
-
-describe('process tool — unknown action', () => {
-  it('returns error for unrecognized action', async () => {
-    const result = await processTool.handler({ action: 'explode' }, makeContext());
-    expect(result.status).toBe('error');
-    expect(result.error).toMatch(/unknown action/i);
+    const files = fs.readdirSync(logDir);
+    expect(files.length).toBe(1);
+    expect(files[0]).toMatch(/^\d{8}-\d{6}-dir-check\.log$/);
   });
 });
