@@ -130,6 +130,37 @@ describe('exec_read tool', () => {
     expect(data2.offset).toBe(6);
   });
 
+  it('supports negative offset (read from end)', async () => {
+    const spawn = await execTool.handler(
+      { command: 'echo -n AAABBBCCC', name: 'neg-offset-test' },
+      makeContext(),
+    );
+    const { taskId } = spawn.data as { taskId: string };
+
+    await new Promise((resolve) => setTimeout(resolve, 500));
+
+    // Read last 3 chars
+    const read = await execReadTool.handler({ taskId, offset: -3 }, makeContext());
+    const data = read.data as { output: string; offset: number; hasMore: boolean };
+    expect(data.output).toBe('CCC');
+    expect(data.hasMore).toBe(false);
+  });
+
+  it('clamps negative offset that exceeds buffer length', async () => {
+    const spawn = await execTool.handler(
+      { command: 'echo -n ABC', name: 'neg-clamp-test' },
+      makeContext(),
+    );
+    const { taskId } = spawn.data as { taskId: string };
+
+    await new Promise((resolve) => setTimeout(resolve, 500));
+
+    // Request more from the end than exists — should clamp to 0
+    const read = await execReadTool.handler({ taskId, offset: -9999 }, makeContext());
+    const data = read.data as { output: string; offset: number };
+    expect(data.output).toBe('ABC');
+  });
+
   it('returns error for unknown taskId', async () => {
     const result = await execReadTool.handler({ taskId: 'ghost' }, makeContext());
     expect(result.status).toBe('error');

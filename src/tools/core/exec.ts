@@ -324,7 +324,7 @@ export const execReadTool: ToolDefinition = {
       },
       offset: {
         type: 'number',
-        description: 'Character offset to read from (default 0)',
+        description: 'Character offset to read from (default 0). Negative values read from the end (e.g. -1000 = last 1000 chars).',
       },
       limit: {
         type: 'number',
@@ -336,13 +336,18 @@ export const execReadTool: ToolDefinition = {
 
   async handler(params): Promise<ToolResult> {
     const taskId = params['taskId'] as string;
-    const offset = (params['offset'] as number | undefined) ?? 0;
+    const rawOffset = (params['offset'] as number | undefined) ?? 0;
     const limit = (params['limit'] as number | undefined) ?? 4096;
 
     const proc = allProcesses.get(taskId);
     if (!proc) {
       return { status: 'error', error: `No task '${taskId}'. Use exec_list to see available tasks.` };
     }
+
+    // Negative offset = N characters from end (like tail)
+    const offset = rawOffset < 0
+      ? Math.max(0, proc.buffer.length + rawOffset)
+      : rawOffset;
 
     const output = proc.buffer.slice(offset, offset + limit);
     const newOffset = offset + output.length;
