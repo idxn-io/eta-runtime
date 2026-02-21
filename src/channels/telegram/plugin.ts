@@ -195,10 +195,15 @@ export class TelegramChannelPlugin implements ChannelPlugin {
   private unsubs: Unsubscribe[] = [];
 
   /**
-   * Map userId (string) → chatId (number).
-   * Populated whenever a user sends a message; used to route outbound messages.
-   * In Telegram DMs, chatId === userId, but we track it explicitly in case
-   * the bot is later extended to support group chats.
+   * ECS-style session state store — shared with AgentRuntime.
+   * All per-session state (streams, tool progress, typing, chatId mapping)
+   * lives here instead of in private Maps.
+   * Optional for backward compat (tests that don't inject one get a local instance).
+   */
+  private readonly sessionState!: import('../../sessions/session-state.js').SessionStateStore;
+
+  /**
+   * @deprecated — use sessionState. Kept as fallback for tests without sessionState.
    */
   private readonly userChatMap = new Map<string, number>();
 

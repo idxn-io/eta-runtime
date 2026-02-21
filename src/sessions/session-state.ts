@@ -57,14 +57,22 @@ export interface TelegramStreamComponent {
   timer: ReturnType<typeof setTimeout> | null;
 }
 
+/** Individual tool call progress entry */
+export interface ToolProgressEntry {
+  name: string;
+  status: 'running' | 'done' | 'error';
+  /** Brief result summary (truncated) */
+  summary?: string;
+}
+
 /** Telegram tool progress indicator state */
 export interface TelegramToolProgressComponent {
   /** Chat ID the progress message was sent to */
   chatId: number;
   /** Message ID of the progress message */
   messageId: number;
-  /** Tool call lines accumulated */
-  lines: string[];
+  /** Ordered list of tool calls in this inference turn */
+  tools: ToolProgressEntry[];
   /** Timer for debouncing edits */
   timer: ReturnType<typeof setTimeout> | null;
 }
@@ -392,7 +400,7 @@ export class SessionStateStore {
       state.telegramToolProgress = {
         chatId,
         messageId: 0,
-        lines: [],
+        tools: [],
         timer: null,
       };
     }
