@@ -502,6 +502,8 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
       const mesh = getMeshActions();
       if (!mesh) return;
 
+      console.log(`[chat-relay] OUTBOUND → [${matchedRelay.peers.join(', ')}] (${event.content.length} chars)`);
+
       // Relay to each configured peer
       for (const peerId of matchedRelay.peers) {
         void mesh.send({
