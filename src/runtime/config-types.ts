@@ -173,4 +173,26 @@ export interface EtaConfig {
    * state, not emotional context. Use memory_write to save critical findings."
    */
   compactionInstructions?: string;
+
+  /**
+   * Chat relay configuration — bridges bot-to-bot messages over the mesh network.
+   *
+   * Telegram's Bot API prevents bots from seeing each other's messages in groups.
+   * This relay works around that: when this bot sends a message to a configured
+   * group chat, it also relays the content over the mesh to the specified peer(s).
+   * The receiving bot injects the relayed message as a passive context message.
+   *
+   * Each entry maps a group chat session key to the mesh peer IDs that should
+   * receive relayed copies of messages sent to that chat.
+   */
+  chatRelay?: ChatRelayConfig[];
+}
+
+export interface ChatRelayConfig {
+  /** Session key pattern to relay (e.g. "telegram:-1001234567890") */
+  sessionKey: string;
+  /** Mesh peer IDs to relay messages to */
+  peers: string[];
+  /** This bot's display name in relayed messages */
+  botName?: string;
 }

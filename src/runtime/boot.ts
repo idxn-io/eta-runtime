@@ -38,7 +38,8 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { EventBus } from '../core/event-bus.js';
-import { MessageReceivedEvent } from '../core/event-types.js';
+import { MessageReceivedEvent, MessageSendEvent } from '../core/event-types.js';
+import { MeshMessageEvent } from '../channels/mesh/events.js';
 import type { RecoveryInfo } from '../watchdog/types.js';
 import { ModelRouter, AnthropicProvider, OpenAICompatProvider } from '../providers/index.js';
 import { SessionStore, SessionManager, TokenEstimator } from '../sessions/index.js';
@@ -60,7 +61,7 @@ import { AgentRuntime } from './agent-runtime.js';
 import { CommandRouter } from './command-router.js';
 import { ContextBuilder } from './context-builder.js';
 import type { AgentConfig, ChannelConfig } from './types.js';
-import type { MeshSpokeChannelConfig } from './config-types.js';
+import type { MeshSpokeChannelConfig, ChatRelayConfig } from './config-types.js';
 import { VoiceTranscriber, WhisperServiceClient } from '../voice/index.js';
 import { JobStore, Scheduler, createCronTools } from '../scheduler/index.js';
 import type { CronJobDefinition, SchedulerConfig } from '../scheduler/index.js';
@@ -469,6 +470,116 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
     }
   }
 
+  // ── 11e. Chat relay — bridge bot-to-bot messages over mesh ────────────────
+  // Telegram bots can't see each other's messages in group chats (platform
+  // limitation). This relay sends outbound group messages over the mesh so
+  // other bot instances can inject them as passive context.
+  if (config.chatRelay && config.chatRelay.length > 0 && meshChannel) {
+    const getMeshActions = (): MeshActions | null => {
+      if (meshChannel instanceof MeshHubPlugin) return meshChannel.meshActions;
+      if (meshChannel instanceof MeshSpokePlugin) return meshChannel.meshActions;
+      return null;
+    };
+
+    const relayConfigs = config.chatRelay;
+    const botName = config.name ?? config.id ?? 'bot';
+
+    // Outbound: when we send a message to a relayed group, also push it over mesh
+    bus.subscribe(MessageSendEvent, (event) => {
+      // Only relay telegram messages
+      if (event.channel !== 'telegram' && event.channel !== '') return;
+
+      // Don't relay relayed messages (prevent loops)
+      if (event.source === 'chat-relay') return;
+
+      // Check if this message's session matches any relay config
+      const sessionKey = event.sessionKey ?? '';
+      const matchedRelay = relayConfigs.find((r) =>
+        sessionKey.includes(r.sessionKey),
+      );
+      if (!matchedRelay) return;
+
+      const mesh = getMeshActions();
+      if (!mesh) return;
+
+      // Relay to each configured peer
+      for (const peerId of matchedRelay.peers) {
+        void mesh.send({
+          type: 'chat.relay',
+          to: peerId,
+          payload: {
+            content: event.content,
+            botName: matchedRelay.botName ?? botName,
+            sessionKey: matchedRelay.sessionKey,
+            userId: event.userId,
+            timestamp: Date.now(),
+          },
+        }).catch((err: unknown) => {
+          console.warn(`[chat-relay] failed to relay to ${peerId}:`, err);
+        });
+      }
+    });
+
+    // Inbound: when we receive a relayed message from mesh, inject as passive
+    bus.subscribe(MeshMessageEvent, (event) => {
+      if (event.meshType !== 'chat.relay') return;
+
+      const payload = event.payload as {
+        content?: string;
+        botName?: string;
+        sessionKey?: string;
+        userId?: string;
+        timestamp?: number;
+      };
+
+      if (!payload.content || !payload.sessionKey) return;
+
+      // Find the matching relay config to verify this is a session we care about
+      const matchedRelay = relayConfigs.find((r) =>
+        r.sessionKey === payload.sessionKey,
+      );
+      if (!matchedRelay) return;
+
+      // Build the full session key (add main: prefix if needed)
+      const fullSessionKey = payload.sessionKey.startsWith('main:')
+        ? payload.sessionKey
+        : `main:${payload.sessionKey}`;
+
+      // Check if the relayed message mentions this bot by name — if so, it's active (triggers inference)
+      const myName = (config.name ?? config.id ?? '').toLowerCase();
+      const contentLower = (payload.content ?? '').toLowerCase();
+      const mentionsSelf = myName.length > 0 && (
+        contentLower.includes(`@${myName}`) ||
+        contentLower.includes(`@${myName},`) ||
+        contentLower.includes(`@${myName} `) ||
+        contentLower.includes(`@${myName}?`) ||
+        contentLower.includes(`@${myName}!`)
+      );
+
+      // Inject as passive (context only) unless this bot is @mentioned
+      const received = new MessageReceivedEvent(
+        'telegram',
+        payload.userId ?? event.fromPeer,
+        `[${payload.botName ?? event.fromPeer}] ${payload.content}`,
+        undefined,
+        undefined,
+        'chat-relay',
+        fullSessionKey,
+      );
+      received.passive = !mentionsSelf;
+
+      const mode = mentionsSelf ? 'active (@mentioned)' : 'passive';
+      console.log(
+        `[chat-relay] relayed message from ${payload.botName ?? event.fromPeer} → ${fullSessionKey} [${mode}]`,
+      );
+
+      void bus.emit(received);
+    });
+
+    const relayTargets = relayConfigs.map((r) => `${r.sessionKey} → [${r.peers.join(', ')}]`).join('; ');
+    console.log(`[boot] chat relay wired: ${relayTargets}`);
+  }
+
   // ── 12. Start scheduler + auto-create heartbeat ───────────────────────────
   if (scheduler !== null && jobStore !== null && config.scheduler) {
     ensureHeartbeatJob(jobStore, config.scheduler, config);
@@ -730,6 +841,7 @@ function etaConfigToAgentConfig(eta: EtaConfig): AgentConfig {
     scheduler: eta.scheduler,
     voice: eta.voice,
     compactionInstructions: eta.compactionInstructions,
+    chatRelay: eta.chatRelay,
   } as AgentConfig;
 }
 

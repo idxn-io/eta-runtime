@@ -194,4 +194,11 @@ export interface AgentConfig {
    * If not provided, a sensible default is used.
    */
   compactionInstructions?: string;
+
+  /**
+   * Chat relay — bridges bot-to-bot messages over the mesh network.
+   * Works around Telegram's restriction that bots cannot see other bots'
+   * messages in group chats. See ChatRelayConfig in config-types.ts.
+   */
+  chatRelay?: import('./config-types.js').ChatRelayConfig[];
 }
