@@ -504,6 +504,10 @@ export class TelegramChannelPlugin implements ChannelPlugin {
   }
 
   private rememberUser(userId: number, chatId: number): void {
+    // In group chats (negative chatId), don't overwrite the user's DM chatId.
+    // The userChatMap is for routing DM responses to users. If we store the
+    // group chatId here, DM responses will leak into the group.
+    if (chatId < 0) return;
     this.userChatMap.set(userId.toString(), chatId);
   }
 
