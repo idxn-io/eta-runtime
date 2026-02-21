@@ -238,6 +238,13 @@ export function createMessageTool(
 
           try {
             await channelActions.reply(messageId, chatId, message);
+
+            // Emit so relay sees replies too
+            const replySessionKey = `${channel}:${chatId}`;
+            context.bus.emit(
+              new MessageSendEvent(channel, chatId, message, undefined, undefined, 'message-tool', replySessionKey),
+            );
+
             return { status: 'success', data: { replied: true } };
           } catch (err) {
             return { status: 'error', error: String(err) };
@@ -322,6 +329,15 @@ export function createMessageTool(
               silent,
               replyTo,
             });
+
+            // Emit so relay sees file sends (caption is the meaningful text content)
+            if (caption) {
+              const fileSessionKey = `${channel}:${target}`;
+              context.bus.emit(
+                new MessageSendEvent(channel, target, caption, undefined, undefined, 'message-tool', fileSessionKey),
+              );
+            }
+
             return { status: 'success', data: result };
           } catch (err) {
             return { status: 'error', error: String(err) };
