@@ -932,7 +932,7 @@ function etaConfigToAgentConfig(eta: EtaConfig): AgentConfig {
     contextWindow: eta.contextWindow ?? 131072,
     compactionThreshold: eta.compactionThreshold ?? 0.8,
     maxToolIterations: eta.maxToolIterations ?? 50,
-    workspaceDir: eta.workspaceDir ?? path.resolve(homeDir, '.openclaw/workspace'),
+    workspaceDir: eta.workspaceDir ?? path.resolve(defaultEtaDir, 'workspace'),
     sessionsDir: eta.sessionsDir ?? path.resolve(defaultEtaDir, 'sessions'),
     persona: eta.persona ? {
       basePrompt: eta.persona.basePrompt ?? 'SOUL.md',
