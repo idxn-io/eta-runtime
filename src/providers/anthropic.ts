@@ -297,14 +297,17 @@ export class AnthropicProvider implements LLMProvider {
     let lastError: Error | undefined;
     for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
       try {
-        const response = await this.client.messages.create({
-          model: request.model,
-          max_tokens: request.maxTokens ?? 16384,
-          temperature: request.temperature,
-          system: systemParam,
-          messages,
-          tools: tools && tools.length > 0 ? tools : undefined,
-        });
+        const response = await this.client.messages.create(
+          {
+            model: request.model,
+            max_tokens: request.maxTokens ?? 16384,
+            temperature: request.temperature,
+            system: systemParam,
+            messages,
+            tools: tools && tools.length > 0 ? tools : undefined,
+          },
+          request.signal ? { signal: request.signal } : undefined,
+        );
 
         // Extract cache stats — Anthropic returns these but they're not in the TS types yet
         const rawUsage = response.usage as unknown as Record<string, number>;
@@ -390,15 +393,18 @@ export class AnthropicProvider implements LLMProvider {
       return tool;
     });
 
-    const stream = await this.client.messages.create({
-      model: request.model,
-      max_tokens: request.maxTokens ?? 16384,
-      temperature: request.temperature,
-      system: systemParam,
-      messages,
-      tools: tools && tools.length > 0 ? tools : undefined,
-      stream: true,
-    });
+    const stream = await this.client.messages.create(
+      {
+        model: request.model,
+        max_tokens: request.maxTokens ?? 16384,
+        temperature: request.temperature,
+        system: systemParam,
+        messages,
+        tools: tools && tools.length > 0 ? tools : undefined,
+        stream: true,
+      },
+      request.signal ? { signal: request.signal } : undefined,
+    );
 
     // Accumulate partial tool call inputs during streaming
     let currentToolCallId: string | undefined;

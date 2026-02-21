@@ -232,13 +232,16 @@ export class OpenAICompatProvider implements LLMProvider {
     let lastError: Error | undefined;
     for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
       try {
-        const response = await this.client.chat.completions.create({
-          model,
-          messages,
-          tools: tools && tools.length > 0 ? tools : undefined,
-          max_tokens: request.maxTokens,
-          temperature: request.temperature,
-        });
+        const response = await this.client.chat.completions.create(
+          {
+            model,
+            messages,
+            tools: tools && tools.length > 0 ? tools : undefined,
+            max_tokens: request.maxTokens,
+            temperature: request.temperature,
+          },
+          request.signal ? { signal: request.signal } : undefined,
+        );
 
         const choice = response.choices[0];
         return {
@@ -298,14 +301,17 @@ export class OpenAICompatProvider implements LLMProvider {
       },
     }));
 
-    const stream = await this.client.chat.completions.create({
-      model,
-      messages,
-      tools: tools && tools.length > 0 ? tools : undefined,
-      max_tokens: request.maxTokens,
-      temperature: request.temperature,
-      stream: true,
-    });
+    const stream = await this.client.chat.completions.create(
+      {
+        model,
+        messages,
+        tools: tools && tools.length > 0 ? tools : undefined,
+        max_tokens: request.maxTokens,
+        temperature: request.temperature,
+        stream: true,
+      },
+      request.signal ? { signal: request.signal } : undefined,
+    );
 
     // Accumulate tool call deltas (OpenAI streams tool calls incrementally too)
     const accumulatedToolCalls: Record<number, { id: string; name: string; args: string }> = {};

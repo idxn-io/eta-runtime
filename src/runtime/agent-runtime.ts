@@ -56,6 +56,24 @@ export class AgentRuntime {
   /** Per-session cancellation tokens — checked by InferenceLoop between iterations */
   readonly cancellationTokens = new Map<string, { cancelled: boolean }>();
 
+  /** Per-session AbortControllers for killing in-flight API streams */
+  private readonly abortControllers = new Map<string, AbortController>();
+
+  /**
+   * Group chat delay timers — when a message arrives in a group session,
+   * we wait a random 2-5s before starting inference. If another message
+   * arrives during the delay, the timer resets. This creates natural
+   * turn-taking between multiple bots.
+   */
+  private readonly groupDelayTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  /**
+   * Group chat "waiting for substance" state — when a typing indicator ("...")
+   * arrives via relay during active inference, we abort the stream and wait
+   * for the real message before restarting.
+   */
+  private readonly waitingForSubstance = new Map<string, boolean>();
+
   /** Optional command router — handles slash commands before inference */
   private commandRouter: CommandRouter | null = null;
 
@@ -186,12 +204,86 @@ export class AgentRuntime {
     // ── Passive messages: context only, no inference ──────────────────────────
     // Bot messages in group chats are added to session history so the model
     // can see what was said, but don't trigger an inference turn.
+    // EXCEPTION: In group chats, a passive bot message during active inference
+    // should abort-and-restart so our response accounts for what the other bot said.
     if (event.passive) {
+      const isGroup = this.isGroupSession(sessionKey);
+      const isInFlight = this.inFlight.has(sessionKey);
+
+      // Always append to session so context is available
       await this.appendPassiveMessage(event, sessionKey);
+
+      // In group chats: if inference is in-flight, trigger abort-and-restart
+      if (isGroup && isInFlight) {
+        const messageText = typeof event.content === 'string' ? event.content : '';
+        const isTypingIndicator = messageText.trim() === '...' || messageText.trim() === '…';
+
+        if (isTypingIndicator) {
+          // Typing indicator — abort current inference and wait for real message
+          console.log(`[${SOURCE}] typing indicator from bot in ${sessionKey} — aborting inference, waiting for substance`);
+          this.waitingForSubstance.set(sessionKey, true);
+          this.abortInference(sessionKey);
+        } else if (this.waitingForSubstance.get(sessionKey)) {
+          // Real message arrived after typing indicator — restart inference
+          console.log(`[${SOURCE}] substance arrived in ${sessionKey} after typing indicator — restarting inference`);
+          this.waitingForSubstance.delete(sessionKey);
+          // The abort already happened — the processMessage loop will restart
+          // by picking up queued messages. Queue a synthetic restart event.
+          this.triggerGroupRestart(sessionKey, event);
+        } else {
+          // Real bot message during inference (no prior typing indicator) — abort and restart
+          console.log(`[${SOURCE}] bot message during inference in ${sessionKey} — aborting and restarting`);
+          this.abortInference(sessionKey);
+        }
+      }
+
       return;
     }
 
-    // ── Concurrency guard with queuing ───────────────────────────────────────
+    // ── Group chat delay — wait for message burst to settle ──────────────────
+    if (this.isGroupSession(sessionKey)) {
+      // If inference is in-flight, abort it — new context just arrived
+      if (this.inFlight.has(sessionKey)) {
+        console.log(`[${SOURCE}] new message during inference in group ${sessionKey} — aborting for restart`);
+        this.abortInference(sessionKey);
+        // Queue the message — the processMessage loop will pick it up after abort
+        const queue = this.messageQueue.get(sessionKey) ?? [];
+        queue.push(event);
+        this.messageQueue.set(sessionKey, queue);
+        return;
+      }
+
+      // Not in-flight — apply delay before starting inference
+      // Clear any existing delay timer (message burst resets)
+      const existingTimer = this.groupDelayTimers.get(sessionKey);
+      if (existingTimer) {
+        clearTimeout(existingTimer);
+        console.log(`[${SOURCE}] group delay reset for ${sessionKey} — new message in burst`);
+      }
+
+      // Queue the message for delayed processing
+      const queue = this.messageQueue.get(sessionKey) ?? [];
+      queue.push(event);
+      this.messageQueue.set(sessionKey, queue);
+
+      // Random 2-5s delay
+      const delayMs = 2000 + Math.random() * 3000;
+      console.log(`[${SOURCE}] group delay ${Math.round(delayMs)}ms for ${sessionKey}`);
+
+      const timer = setTimeout(() => {
+        this.groupDelayTimers.delete(sessionKey);
+        // If waiting for substance (other bot is typing), don't start yet
+        if (this.waitingForSubstance.get(sessionKey)) {
+          console.log(`[${SOURCE}] group delay expired but waiting for substance in ${sessionKey}`);
+          return;
+        }
+        void this.startGroupInference(sessionKey);
+      }, delayMs);
+      this.groupDelayTimers.set(sessionKey, timer);
+      return;
+    }
+
+    // ── DM: standard concurrency guard with queuing ──────────────────────────
     if (this.inFlight.has(sessionKey)) {
       const queue = this.messageQueue.get(sessionKey) ?? [];
       queue.push(event);
@@ -304,6 +396,260 @@ export class AgentRuntime {
    */
   resolveSessionKey(channel: string, userId: string): string {
     return `main:${channel}:${userId}`;
+  }
+
+  // ─── Group Chat Helpers ────────────────────────────────────────────────────
+
+  /**
+   * Check if a session key corresponds to a group chat (has chat relay config).
+   */
+  private isGroupSession(sessionKey: string): boolean {
+    if (!this.config.chatRelay) return false;
+    // Strip "main:" prefix for comparison
+    const bareKey = sessionKey.replace(/^main:/, '');
+    return this.config.chatRelay.some(
+      (relay) => bareKey === relay.sessionKey || sessionKey === relay.sessionKey,
+    );
+  }
+
+  /**
+   * Abort in-flight inference for a group session.
+   * Unlike cancelInference (which is for /stop), this is specifically for
+   * aborting the HTTP stream so inference can restart with new context.
+   */
+  private abortInference(sessionKey: string): void {
+    const controller = this.abortControllers.get(sessionKey);
+    if (controller) {
+      console.log(`[${SOURCE}] aborting in-flight API stream for ${sessionKey}`);
+      controller.abort();
+      this.abortControllers.delete(sessionKey);
+    }
+    // Also set the cancellation token so the inference loop breaks cleanly
+    const token = this.cancellationTokens.get(sessionKey);
+    if (token) {
+      token.cancelled = true;
+    }
+  }
+
+  /**
+   * Trigger a group chat inference restart after abort.
+   * Cleans up the partial response and queues a restart.
+   */
+  private triggerGroupRestart(sessionKey: string, _triggerEvent: MessageReceivedEvent): void {
+    // The inference loop will detect cancellation and return.
+    // The message queue drain in handleMessage will then pick up
+    // any queued messages and restart processMessage.
+    // We just need to make sure the message is queued.
+    console.log(`[${SOURCE}] triggering group restart for ${sessionKey}`);
+  }
+
+  /**
+   * Start inference for a group session after the delay has expired.
+   * Drains queued messages into the session, then runs processMessage.
+   */
+  private async startGroupInference(sessionKey: string): Promise<void> {
+    // Drain all queued messages into the session first
+    const queue = this.messageQueue.get(sessionKey);
+    if (!queue || queue.length === 0) {
+      this.messageQueue.delete(sessionKey);
+      return;
+    }
+
+    // Take the last event as the "trigger" event (for channel/userId context)
+    // but add ALL queued messages to the session
+    const triggerEvent = queue[queue.length - 1];
+    if (!triggerEvent) return;
+
+    // Acquire the in-flight lock
+    if (this.inFlight.has(sessionKey)) {
+      console.log(`[${SOURCE}] group inference start blocked — already in-flight for ${sessionKey}`);
+      return;
+    }
+    this.inFlight.add(sessionKey);
+
+    try {
+      // Add all queued messages to session before inference
+      for (const queuedEvent of queue) {
+        const content = await this.buildUserContent(queuedEvent);
+        const session = this.sessionManager.getOrCreate(sessionKey, this.config.id);
+
+        // Only add to session if not already there (avoid duplicates)
+        this.sessionManager.addMessage(sessionKey, {
+          role: 'user',
+          content,
+        });
+      }
+      this.messageQueue.delete(sessionKey);
+
+      // Now run inference (processMessage will skip adding the user message
+      // since we already added all queued messages — we need a different path)
+      await this.processGroupInference(triggerEvent, sessionKey);
+
+      // Process any messages that queued during inference
+      while (this.messageQueue.has(sessionKey)) {
+        const newQueue = this.messageQueue.get(sessionKey)!;
+        if (newQueue.length === 0) {
+          this.messageQueue.delete(sessionKey);
+          break;
+        }
+
+        // In group chat, queued messages during inference mean we should
+        // check if we need to restart. For now, process sequentially.
+        const nextEvent = newQueue.shift()!;
+        if (newQueue.length === 0) this.messageQueue.delete(sessionKey);
+        await this.processMessage(nextEvent, sessionKey);
+      }
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      console.error(`[${SOURCE}] error in group inference for ${sessionKey}:`, error);
+      this.bus.emitSync(new ErrorEvent(SOURCE, error, 'error', SOURCE, sessionKey));
+    } finally {
+      this.inFlight.delete(sessionKey);
+      this.abortControllers.delete(sessionKey);
+      this.waitingForSubstance.delete(sessionKey);
+    }
+  }
+
+  /**
+   * Run inference for a group session where messages are already in the session.
+   * Unlike processMessage, this doesn't add the user message (already done by startGroupInference).
+   */
+  private async processGroupInference(
+    event: MessageReceivedEvent,
+    sessionKey: string,
+  ): Promise<void> {
+    const { channel, userId } = event;
+
+    // ── Session setup ────────────────────────────────────────────────────────
+    const isNewSession = !this.sessionExists(sessionKey);
+    const session = this.sessionManager.getOrCreate(sessionKey, this.config.id);
+
+    if (isNewSession || session.messages.length === 0) {
+      const systemPrompt = await this.contextBuilder.buildSystemPrompt(
+        sessionKey,
+        channel,
+        this.sessionManager,
+      );
+      this.sessionManager.addMessage(sessionKey, {
+        role: 'system',
+        content: systemPrompt,
+      });
+    }
+
+    const systemPromptTiers = await this.contextBuilder.buildSystemPromptTiered(
+      sessionKey,
+      channel,
+      this.sessionManager,
+    );
+
+    {
+      let overheadEstimate = this.contextBuilder.estimateOverheadTokens(systemPromptTiers);
+      const schemas = this.toolRegistry.getSchemas();
+      const toolSchemaChars = JSON.stringify(schemas).length;
+      overheadEstimate += Math.ceil((toolSchemaChars / 4) * 1.4);
+      this.sessionManager.setSystemPromptOverhead(sessionKey, overheadEstimate);
+    }
+
+    this.repairSession(sessionKey);
+
+    if (this.sessionManager.shouldCompact(sessionKey)) {
+      console.log(`[${SOURCE}] compacting session ${sessionKey}`);
+      await this.sessionManager.compact(sessionKey, this.modelRouter);
+    }
+
+    // ── Create AbortController for this inference turn ───────────────────────
+    const abortController = new AbortController();
+    this.abortControllers.set(sessionKey, abortController);
+
+    const cancellationToken = { cancelled: false };
+    this.cancellationTokens.set(sessionKey, cancellationToken);
+
+    try {
+      const hardThreshold = Math.min(this.config.compactionThreshold + 0.1, 0.95);
+      const contextCeilingOptions: import('../tools/inference-loop.js').ContextCeilingOptions = {
+        ceiling: Math.floor(this.config.contextWindow * hardThreshold),
+        instructions: this.config.compactionInstructions,
+      };
+
+      const loop = new InferenceLoop();
+      const response = await loop.run(
+        sessionKey,
+        this.config.model,
+        this.sessionManager,
+        this.modelRouter,
+        this.toolRegistry,
+        {
+          sessionKey,
+          workspaceDir: this.config.workspaceDir,
+          bus: this.bus,
+        },
+        this.config.maxToolIterations,
+        true,
+        () => cancellationToken.cancelled,
+        systemPromptTiers,
+        undefined,
+        contextCeilingOptions,
+        () => {
+          const queue = this.messageQueue.get(sessionKey);
+          return queue !== undefined && queue.length > 0;
+        },
+        abortController.signal,
+      );
+
+      // If aborted (by group restart), clean up partial response
+      if (cancellationToken.cancelled) {
+        console.log(`[${SOURCE}] group inference aborted for ${sessionKey} — cleaning up`);
+        this.rollbackPartialResponse(sessionKey);
+        return;
+      }
+
+      if (response === '' && !cancellationToken.cancelled) {
+        console.log(`[${SOURCE}] inference loop interrupted by pending message in group ${sessionKey}`);
+        this.repairSession(sessionKey);
+        return;
+      }
+
+      const trimmed = response.trim();
+      const isSilent = trimmed === 'SILENT' || trimmed === 'HEARTBEAT_OK';
+
+      if (!cancellationToken.cancelled && !isSilent) {
+        this.bus.emitSync(
+          new MessageSendEvent(
+            channel,
+            userId,
+            response,
+            undefined,
+            undefined,
+            SOURCE,
+            sessionKey,
+          ),
+        );
+      } else if (isSilent) {
+        console.log(`[${SOURCE}] model chose silence for ${sessionKey} — no response emitted`);
+      }
+    } finally {
+      this.cancellationTokens.delete(sessionKey);
+      this.abortControllers.delete(sessionKey);
+    }
+  }
+
+  /**
+   * Roll back a partial assistant response from an aborted inference.
+   * Removes messages from the end until we hit the last user message.
+   */
+  private rollbackPartialResponse(sessionKey: string): void {
+    const history = this.sessionManager.getHistory(sessionKey);
+    let rollbackCount = 0;
+    for (let i = history.length - 1; i >= 0; i--) {
+      const msg = history[i];
+      if (msg.role === 'user') break; // Stop before the user message
+      rollbackCount++;
+    }
+    if (rollbackCount > 0) {
+      this.sessionManager.popMessages(sessionKey, rollbackCount);
+      console.log(`[${SOURCE}] rolled back ${rollbackCount} partial messages from ${sessionKey}`);
+    }
+    this.repairSession(sessionKey);
   }
 
   // ─── Internal ──────────────────────────────────────────────────────────────

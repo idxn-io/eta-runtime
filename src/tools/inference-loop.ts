@@ -127,6 +127,8 @@ export class InferenceLoop {
     onProgress?: (toolName: string, args: any) => boolean,
     contextCeiling?: ContextCeilingOptions,
     hasPendingMessage?: () => boolean,
+    /** AbortSignal for cancelling in-flight API streams (group chat restart) */
+    abortSignal?: AbortSignal,
   ): Promise<string> {
     const bus = context.bus;
     let iteration = 0;
@@ -166,6 +168,7 @@ export class InferenceLoop {
         tools: tools.length > 0 ? tools : undefined,
         model,
         systemPromptTiers,
+        signal: abortSignal,
       };
 
       // ── 3. Route to model (streaming for iter 0, non-streaming for rest) ──
@@ -179,6 +182,19 @@ export class InferenceLoop {
           result = await router.route(request);
         }
       } catch (err) {
+        // ── Abort handling (group chat restart) ─────────────────────────────
+        // When the AbortController fires (new message in group chat), the
+        // streaming request throws. Return empty string so the runtime can
+        // clean up and restart with updated context.
+        if (abortSignal?.aborted) {
+          console.log(`[${SOURCE}] inference aborted for ${sessionKey} — returning for restart`);
+          return '';
+        }
+        if (err instanceof Error && (err.name === 'AbortError' || err.message.includes('aborted'))) {
+          console.log(`[${SOURCE}] inference aborted (AbortError) for ${sessionKey}`);
+          return '';
+        }
+
         // ── Context overflow recovery ───────────────────────────────────────
         // If the prompt exceeds the model's context window, try emergency
         // compaction and retry once. If it still fails, re-throw so
@@ -207,6 +223,7 @@ export class InferenceLoop {
               tools: request.tools,
               model,
               systemPromptTiers,
+              signal: abortSignal,
             };
 
             if (streaming && iteration === 0) {

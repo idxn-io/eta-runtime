@@ -85,6 +85,13 @@ export interface InferenceRequest {
    * Providers that don't support caching fall back to systemPrompt.
    */
   systemPromptTiers?: SystemPromptTier[];
+  /**
+   * AbortSignal for cancelling in-flight inference requests.
+   * Used by group chat restart logic — when a new message arrives during
+   * active inference, the controller aborts the stream so the loop can
+   * restart with updated context.
+   */
+  signal?: AbortSignal;
 }
 
 /** Complete response from a provider after a full (non-streaming) inference call */
