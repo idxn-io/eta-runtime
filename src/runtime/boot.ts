@@ -545,16 +545,19 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
         ? payload.sessionKey
         : `main:${payload.sessionKey}`;
 
-      // Check if the relayed message mentions this bot by name — if so, it's active (triggers inference)
+      // Check if the relayed message mentions this bot — triggers inference if so
       const myName = (config.name ?? config.id ?? '').toLowerCase();
-      const contentLower = (payload.content ?? '').toLowerCase();
-      const mentionsSelf = myName.length > 0 && (
-        contentLower.includes(`@${myName}`) ||
-        contentLower.includes(`@${myName},`) ||
-        contentLower.includes(`@${myName} `) ||
-        contentLower.includes(`@${myName}?`) ||
-        contentLower.includes(`@${myName}!`)
-      );
+      const mentionNames: string[] = [];
+      if (myName.length > 0) mentionNames.push(myName);
+      for (const rc of relayConfigs) {
+        if (rc.botUsername) mentionNames.push(rc.botUsername.toLowerCase());
+      }
+      const msgContent = payload.content ?? '';
+      const mentionsSelf = mentionNames.some((name) => {
+        const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const re = new RegExp('@' + escaped + '(?:\\b|$)', 'i');
+        return re.test(msgContent);
+      });
 
       // Inject as passive (context only) unless this bot is @mentioned
       const received = new MessageReceivedEvent(
@@ -570,12 +573,11 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
 
       const mode = mentionsSelf ? 'active (@mentioned)' : 'passive';
       console.log(
-        `[chat-relay] relayed message from ${payload.botName ?? event.fromPeer} → ${fullSessionKey} [${mode}]`,
+        `[chat-relay] relayed message from ${payload.botName ?? event.fromPeer} \u2192 ${fullSessionKey} [${mode}]`,
       );
 
       void bus.emit(received);
     });
-
     const relayTargets = relayConfigs.map((r) => `${r.sessionKey} → [${r.peers.join(', ')}]`).join('; ');
     console.log(`[boot] chat relay wired: ${relayTargets}`);
   }
