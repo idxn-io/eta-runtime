@@ -223,10 +223,15 @@ export class AgentRuntime {
 
     // ── Group chat delay — wait for message burst to settle ──────────────────
     if (this.sessionState.isGroup(sessionKey)) {
-      // If inference is in-flight, abort it — new context just arrived
+      // If inference is in-flight, DON'T abort — let it finish.
+      // The new message is appended to session history and will be visible
+      // on the next inference turn. Aborting in-flight inference in a
+      // multi-bot group chat causes infinite restart loops: message arrives →
+      // abort → restart → another message arrives → abort → restart → ...
+      // The model's current response may be slightly stale, but that's better
+      // than never responding at all.
       if (this.sessionState.isInFlight(sessionKey)) {
-        console.log(`[${SOURCE}] new message during inference in group ${sessionKey} — aborting for restart`);
-        this.sessionState.abortForRestart(sessionKey);
+        console.log(`[${SOURCE}] new message during in-flight inference in group ${sessionKey} — appending, not aborting`);
         this.sessionState.enqueue(sessionKey, event);
         return;
       }
