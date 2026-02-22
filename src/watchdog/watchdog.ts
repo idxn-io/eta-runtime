@@ -263,13 +263,12 @@ export async function run(opts: WatchdogOptions): Promise<void> {
     current = child;
     console.log(`[watchdog] runtime pid=${child.pid}`);
 
-    // Heartbeat monitor — kill child if it stops writing the heartbeat file
-    // Also checks for restart request sentinel file
+    // Restart sentinel monitor — polls every 5s for .restart-requested
+    // Separate from heartbeat (30s) so restarts happen promptly.
     let oomKilled = false;
     let restartRequested = false;
     const restartSentinelPath = path.join(sessionsDir, '.restart-requested');
-    const hbTimer = setInterval(() => {
-      // Graceful restart request — runtime writes sentinel, watchdog sends SIGTERM
+    const sentinelTimer = setInterval(() => {
       if (fs.existsSync(restartSentinelPath)) {
         console.log('[watchdog] restart requested by runtime — sending SIGTERM');
         restartRequested = true;
@@ -277,8 +276,11 @@ export async function run(opts: WatchdogOptions): Promise<void> {
         child.kill('SIGTERM');
         // Give it 10s to shut down gracefully, then force-kill
         setTimeout(() => { child.kill('SIGKILL'); }, 10_000).unref();
-        return;
       }
+    }, 5_000);
+
+    // Heartbeat monitor — kill child if it stops writing the heartbeat file
+    const hbTimer = setInterval(() => {
       if (isHeartbeatStale(sessionsDir)) {
         console.error('[watchdog] heartbeat stale — killing hung runtime');
         hangKilled = true;
@@ -318,6 +320,7 @@ export async function run(opts: WatchdogOptions): Promise<void> {
     }, RSS_CHECK_MS);
 
     const { code, signal } = await waitForExit(child);
+    clearInterval(sentinelTimer);
     clearInterval(hbTimer);
     clearInterval(rssTimer);
     current = null;

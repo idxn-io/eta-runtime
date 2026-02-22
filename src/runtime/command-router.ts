@@ -338,11 +338,14 @@ export class CommandRouter {
       console.warn(`[${SOURCE}] failed to write restart sentinel: ${err}`);
     }
 
-    // Fallback: if watchdog doesn't pick it up within 5s, self-SIGTERM
+    // Fallback: if watchdog doesn't pick it up within 45s, self-SIGTERM.
+    // The watchdog polls the sentinel every 5s, so 45s is generous.
+    // If there's no watchdog, this ensures the process still dies.
+    // If the watchdog IS running, it will pick up the sentinel long before this fires.
     setTimeout(() => {
-      console.log(`[${SOURCE}] watchdog didn't restart us — sending SIGTERM to self (pid ${process.pid})`);
+      console.log(`[${SOURCE}] watchdog didn't restart us after 45s — sending SIGTERM to self (pid ${process.pid})`);
       process.kill(process.pid, 'SIGTERM');
-    }, 5000);
+    }, 45_000);
 
     return '🔄 Config backed up. Restart requested — watchdog will restart the process shortly.';
   }
