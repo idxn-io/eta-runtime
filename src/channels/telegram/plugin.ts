@@ -829,6 +829,27 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     // never try to edit a stream or tool progress placeholder.
     const isSlashCommand = event.source === 'command-router';
 
+    // message-tool events: the tool emits on the bus so we handle the actual send.
+    // For 'reply' and 'sendFile' actions the tool already called channelActions directly,
+    // so skip to avoid double-send. For 'send' actions, send fresh (no stream).
+    if (event.source === 'message-tool') {
+      if ((tgEvent as any).alreadySent) {
+        // Already sent by channelActions — event is for relay/mesh only, skip
+        return;
+      }
+      // Map message-tool ad-hoc properties to TelegramSendExtras
+      const toolEvt = event as any;
+      if (toolEvt.replyTo) {
+        (tgEvent as any).replyToMessageId = parseInt(toolEvt.replyTo, 10);
+      }
+      if (toolEvt.buttons) {
+        (tgEvent as any).buttons = toolEvt.buttons;
+      }
+      // Fresh send via message tool — bypass stream logic entirely
+      await this.sendNewMessage(chatId, event.content, tgEvent);
+      return;
+    }
+
     if (!isSlashCommand && stream !== null && stream !== undefined && stream.chatId === chatId) {
       // Cancel pending debounce
       if (stream.timer !== null) {

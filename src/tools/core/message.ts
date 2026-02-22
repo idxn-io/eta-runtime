@@ -173,23 +173,20 @@ export function createMessageTool(
             | undefined;
 
           try {
-            const result = await channelActions.send(target, message, {
-              silent,
-              replyTo,
-              buttons,
-            });
-
-            // Emit MessageSendEvent so relay and other bus subscribers see this message.
-            // Without this, messages sent via the tool (e.g. from cron jobs) bypass the
-            // event bus and never trigger the chat relay to other mesh peers.
+            // Emit MessageSendEvent — let the channel plugin handle the actual send.
+            // DO NOT call channelActions.send() directly; that causes double-sends
+            // because handleSend also fires on the same event.
             const sessionKey = `${channel}:${target}`;
-            context.bus.emit(
-              new MessageSendEvent(channel, target, message, undefined, undefined, 'message-tool', sessionKey),
-            );
+            const evt = new MessageSendEvent(channel, target, message, undefined, undefined, 'message-tool', sessionKey);
+            // Attach send options so the channel plugin can use them
+            (evt as any).silent = silent;
+            (evt as any).replyTo = replyTo;
+            (evt as any).buttons = buttons;
+            context.bus.emit(evt);
 
             return {
               status: 'success',
-              data: result,
+              data: { sent: true, target, channel },
             };
           } catch (err) {
             return { status: 'error', error: String(err) };
@@ -237,13 +234,15 @@ export function createMessageTool(
           }
 
           try {
+            // Reply still uses channelActions directly (handleSend doesn't support
+            // reply-to semantics natively). Emit event for relay only.
             await channelActions.reply(messageId, chatId, message);
 
-            // Emit so relay sees replies too
+            // Emit for relay/mesh — mark as already-sent so handleSend skips it
             const replySessionKey = `${channel}:${chatId}`;
-            context.bus.emit(
-              new MessageSendEvent(channel, chatId, message, undefined, undefined, 'message-tool', replySessionKey),
-            );
+            const replyEvt = new MessageSendEvent(channel, chatId, message, undefined, undefined, 'message-tool', replySessionKey);
+            (replyEvt as any).alreadySent = true;
+            context.bus.emit(replyEvt);
 
             return { status: 'success', data: { replied: true } };
           } catch (err) {
@@ -331,11 +330,12 @@ export function createMessageTool(
             });
 
             // Emit so relay sees file sends (caption is the meaningful text content)
+            // Mark as already-sent since channelActions.sendFile handled delivery
             if (caption) {
               const fileSessionKey = `${channel}:${target}`;
-              context.bus.emit(
-                new MessageSendEvent(channel, target, caption, undefined, undefined, 'message-tool', fileSessionKey),
-              );
+              const fileEvt = new MessageSendEvent(channel, target, caption, undefined, undefined, 'message-tool', fileSessionKey);
+              (fileEvt as any).alreadySent = true;
+              context.bus.emit(fileEvt);
             }
 
             return { status: 'success', data: result };

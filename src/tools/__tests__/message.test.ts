@@ -30,6 +30,7 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { EventBus } from '../../core/event-bus.js';
+import { MessageSendEvent } from '../../core/event-types.js';
 import { createMessageTool } from '../core/message.js';
 import type { ChannelActions } from '../../channels/types.js';
 import type { ToolContext } from '../types.js';
@@ -104,7 +105,10 @@ describe('message tool', () => {
   // ─── send ────────────────────────────────────────────────────────────────
 
   describe('send action', () => {
-    it('calls channelActions.send with target and message', async () => {
+    it('emits MessageSendEvent on the bus (does not call channelActions.send directly)', async () => {
+      const emitted: MessageSendEvent[] = [];
+      ctx.bus.subscribe(MessageSendEvent, (evt) => { emitted.push(evt); });
+
       const tool = createMessageTool(getChannelActions);
       const result = await tool.handler(
         { action: 'send', target: '123456', message: 'Hello!' },
@@ -112,11 +116,16 @@ describe('message tool', () => {
       );
 
       expect(result.status).toBe('success');
-      expect(mockActions.send).toHaveBeenCalledOnce();
-      expect(mockActions.send).toHaveBeenCalledWith('123456', 'Hello!', expect.any(Object));
+      // Should NOT call channelActions.send directly — bus handles delivery
+      expect(mockActions.send).not.toHaveBeenCalled();
+      // Should emit a MessageSendEvent for the channel plugin to handle
+      expect(emitted).toHaveLength(1);
+      expect(emitted[0]!.content).toBe('Hello!');
+      expect(emitted[0]!.userId).toBe('123456');
+      expect(emitted[0]!.source).toBe('message-tool');
     });
 
-    it('returns the SendResult from the channel', async () => {
+    it('returns success with target and channel info', async () => {
       const tool = createMessageTool(getChannelActions);
       const result = await tool.handler(
         { action: 'send', target: '123456', message: 'Hi' },
@@ -125,52 +134,53 @@ describe('message tool', () => {
 
       expect(result.status).toBe('success');
       expect(result.data).toMatchObject({
-        messageId: '42',
-        chatId: '123456',
+        sent: true,
+        target: '123456',
+        channel: 'telegram',
       });
     });
 
-    it('passes silent option', async () => {
+    it('attaches silent option to the emitted event', async () => {
+      const emitted: any[] = [];
+      ctx.bus.subscribe(MessageSendEvent, (evt) => { emitted.push(evt); });
+
       const tool = createMessageTool(getChannelActions);
       await tool.handler(
         { action: 'send', target: '123456', message: 'quiet', silent: true },
         ctx,
       );
 
-      expect(mockActions.send).toHaveBeenCalledWith(
-        '123456',
-        'quiet',
-        expect.objectContaining({ silent: true }),
-      );
+      expect(emitted).toHaveLength(1);
+      expect(emitted[0].silent).toBe(true);
     });
 
-    it('passes replyTo option', async () => {
+    it('attaches replyTo option to the emitted event', async () => {
+      const emitted: any[] = [];
+      ctx.bus.subscribe(MessageSendEvent, (evt) => { emitted.push(evt); });
+
       const tool = createMessageTool(getChannelActions);
       await tool.handler(
         { action: 'send', target: '123456', message: 'reply', replyTo: '99' },
         ctx,
       );
 
-      expect(mockActions.send).toHaveBeenCalledWith(
-        '123456',
-        'reply',
-        expect.objectContaining({ replyTo: '99' }),
-      );
+      expect(emitted).toHaveLength(1);
+      expect(emitted[0].replyTo).toBe('99');
     });
 
-    it('passes buttons option', async () => {
+    it('attaches buttons option to the emitted event', async () => {
       const buttons = [[{ text: 'Yes', callbackData: 'yes' }]];
+      const emitted: any[] = [];
+      ctx.bus.subscribe(MessageSendEvent, (evt) => { emitted.push(evt); });
+
       const tool = createMessageTool(getChannelActions);
       await tool.handler(
         { action: 'send', target: '123456', message: 'choose', buttons },
         ctx,
       );
 
-      expect(mockActions.send).toHaveBeenCalledWith(
-        '123456',
-        'choose',
-        expect.objectContaining({ buttons }),
-      );
+      expect(emitted).toHaveLength(1);
+      expect(emitted[0].buttons).toEqual(buttons);
     });
 
     it('returns error when target is missing', async () => {
@@ -187,15 +197,14 @@ describe('message tool', () => {
       expect(result.error).toMatch(/message/i);
     });
 
-    it('handles channelActions.send throwing gracefully', async () => {
-      mockActions.send.mockRejectedValue(new Error('Network error'));
-      const tool = createMessageTool(getChannelActions);
+    it('still requires a valid channel (returns error for null channelActions)', async () => {
+      const tool = createMessageTool(() => null);
       const result = await tool.handler(
         { action: 'send', target: '123456', message: 'Hi' },
         ctx,
       );
       expect(result.status).toBe('error');
-      expect(result.error).toMatch(/Network error/);
+      expect(result.error).toMatch(/not available/i);
     });
   });
 
