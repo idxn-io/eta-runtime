@@ -334,20 +334,20 @@ export class AgentRuntime {
    */
   private triggerGroupRestart(sessionKey: string, triggerEvent: MessageReceivedEvent): void {
     const deferrals = this.sessionState.incrementRestartDeferrals(sessionKey);
-    const MAX_DEFERRALS = 3;
+    const maxDeferrals = this.config.groupChat?.maxDeferrals ?? 3;
+    const baseDelayMs = this.config.groupChat?.baseDelayMs ?? 1000;
 
     // After enough deferrals, stop waiting — join the conversation even if
     // messages are still flowing. Patience but not infinite patience.
-    if (deferrals > MAX_DEFERRALS) {
-      console.log(`[${SOURCE}] max deferrals (${MAX_DEFERRALS}) reached for ${sessionKey} — restarting now`);
+    if (deferrals > maxDeferrals) {
+      console.log(`[${SOURCE}] max deferrals (${maxDeferrals}) reached for ${sessionKey} — restarting now`);
       void this.restartGroupInference(sessionKey, triggerEvent);
       return;
     }
 
-    // Expanding delay: first deferral ~1.5s, second ~2.5s, third ~3.5s
-    const baseDelay = 1000 + deferrals * 1000;
-    const delayMs = baseDelay + Math.random() * 1000;
-    console.log(`[${SOURCE}] scheduling group restart for ${sessionKey} (deferral ${deferrals}/${MAX_DEFERRALS}, ${Math.round(delayMs)}ms)`);
+    // Expanding delay: grows by baseDelayMs per deferral + jitter
+    const delayMs = baseDelayMs + deferrals * baseDelayMs + Math.random() * 1000;
+    console.log(`[${SOURCE}] scheduling group restart for ${sessionKey} (deferral ${deferrals}/${maxDeferrals}, ${Math.round(delayMs)}ms)`);
 
     this.sessionState.setGroupDelay(sessionKey, () => {
       if (this.sessionState.isWaitingForSubstance(sessionKey)) {

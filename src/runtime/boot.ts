@@ -960,6 +960,7 @@ function etaConfigToAgentConfig(eta: EtaConfig): AgentConfig {
     voice: eta.voice,
     compactionInstructions: eta.compactionInstructions,
     chatRelay: eta.chatRelay,
+    groupChat: eta.groupChat,
   } as AgentConfig;
 }
 

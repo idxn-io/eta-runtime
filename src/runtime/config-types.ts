@@ -204,6 +204,18 @@ export interface EtaConfig {
    * receive relayed copies of messages sent to that chat.
    */
   chatRelay?: ChatRelayConfig[];
+
+  /** Group chat behavior tuning */
+  groupChat?: GroupChatConfig;
+}
+
+export interface GroupChatConfig {
+  /** Max times to defer restart when new messages keep arriving (default: 3) */
+  maxDeferrals?: number;
+  /** Base delay in ms before restarting after an abort (default: 1000). Grows by this amount per deferral. */
+  baseDelayMs?: number;
+  /** Initial delay range in ms before first inference in group (default: 2000-5000) */
+  initialDelayMs?: number;
 }
 
 export interface ChatRelayConfig {

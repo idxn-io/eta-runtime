@@ -216,4 +216,7 @@ export interface AgentConfig {
    * messages in group chats. See ChatRelayConfig in config-types.ts.
    */
   chatRelay?: import('./config-types.js').ChatRelayConfig[];
+
+  /** Group chat behavior tuning */
+  groupChat?: import('./config-types.js').GroupChatConfig;
 }
