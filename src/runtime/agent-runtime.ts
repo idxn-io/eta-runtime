@@ -211,6 +211,7 @@ export class AgentRuntime {
         } else {
           console.log(`[${SOURCE}] bot message during inference in ${sessionKey} — aborting and restarting`);
           this.sessionState.abortForRestart(sessionKey);
+          this.triggerGroupRestart(sessionKey, event);
         }
       }
 
@@ -327,9 +328,65 @@ export class AgentRuntime {
 
   /**
    * Trigger a group chat inference restart after abort.
+   * Waits briefly for the aborted inference to clean up, then starts a new
+   * inference turn. The triggering message is already in session history
+   * (appended as passive), so we go directly to processGroupInference.
    */
-  private triggerGroupRestart(sessionKey: string, _triggerEvent: MessageReceivedEvent): void {
-    console.log(`[${SOURCE}] triggering group restart for ${sessionKey}`);
+  private triggerGroupRestart(sessionKey: string, triggerEvent: MessageReceivedEvent): void {
+    console.log(`[${SOURCE}] scheduling group restart for ${sessionKey}`);
+
+    // Short delay to let the aborted inference clean up and any burst messages arrive
+    const delayMs = 1000 + Math.random() * 1000;
+    this.sessionState.setGroupDelay(sessionKey, () => {
+      if (this.sessionState.isWaitingForSubstance(sessionKey)) {
+        console.log(`[${SOURCE}] group restart deferred — waiting for substance in ${sessionKey}`);
+        return;
+      }
+      void this.restartGroupInference(sessionKey, triggerEvent);
+    }, delayMs);
+  }
+
+  /**
+   * Restart inference for a group session after an abort.
+   * Unlike startGroupInference, this does NOT drain queued messages into session
+   * (the triggering content is already in history from the passive append).
+   * Any messages that queued during the delay ARE drained and added.
+   */
+  private async restartGroupInference(
+    sessionKey: string,
+    triggerEvent: MessageReceivedEvent,
+  ): Promise<void> {
+    if (this.sessionState.isInFlight(sessionKey)) {
+      console.log(`[${SOURCE}] group restart blocked — already in-flight for ${sessionKey}`);
+      return;
+    }
+
+    // Drain any messages that queued during the delay period and add them
+    const queue = this.sessionState.drainQueue(sessionKey);
+    const inference = this.sessionState.startInferenceWithAbort(sessionKey);
+
+    try {
+      for (const queuedEvent of queue) {
+        const content = await this.buildUserContent(queuedEvent);
+        this.sessionManager.getOrCreate(sessionKey, this.config.id);
+        this.sessionManager.addMessage(sessionKey, { role: 'user', content });
+      }
+
+      await this.processGroupInference(triggerEvent, sessionKey, inference);
+
+      // Process any messages that queued during inference
+      let nextEvent: MessageReceivedEvent | undefined;
+      while ((nextEvent = this.sessionState.dequeue(sessionKey)) !== undefined) {
+        await this.processMessage(nextEvent, sessionKey);
+      }
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      console.error(`[${SOURCE}] error in group restart inference for ${sessionKey}:`, error);
+      this.bus.emitSync(new ErrorEvent(SOURCE, error, 'error', SOURCE, sessionKey));
+    } finally {
+      this.sessionState.endInference(sessionKey);
+      this.sessionState.setWaitingForSubstance(sessionKey, false);
+    }
   }
 
   /**
