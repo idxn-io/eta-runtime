@@ -610,17 +610,26 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
         : `main:${payload.sessionKey}`;
 
       // Check if the relayed message mentions this bot — triggers inference if so
-      const myName = (config.name ?? config.id ?? '').toLowerCase();
+      // Collect all names this bot might be @mentioned by:
+      //   config.name (e.g. "Spiral (Eta)"), config.id, relay botUsername, relay botName
       const mentionNames: string[] = [];
-      if (myName.length > 0) mentionNames.push(myName);
+      const addName = (n: string | undefined) => {
+        if (n && n.length > 0) mentionNames.push(n.toLowerCase());
+      };
+      addName(config.name);
+      addName(config.id);
       for (const rc of relayConfigs) {
-        if (rc.botUsername) mentionNames.push(rc.botUsername.toLowerCase());
+        addName(rc.botUsername);
+        addName(rc.botName);
       }
       const msgContent = payload.content ?? '';
       const mentionsSelf = mentionNames.some((name) => {
         const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const re = new RegExp('@' + escaped + '(?:\\b|$)', 'i');
-        return re.test(msgContent);
+        // Match @name (explicit mention) OR name used as direct address
+        // e.g. "@Spiral", "Spiral,", "Hey Spiral", "Spiral \u2014"
+        const atMention = new RegExp('@' + escaped + '(?:\\b|$)', 'i');
+        const directAddress = new RegExp('(?:^|\\n|hey |hi )' + escaped + '(?:[,:\\s!?\\u2014]|$)', 'i');
+        return atMention.test(msgContent) || directAddress.test(msgContent);
       });
 
       // Inject as passive (context only) unless this bot is @mentioned
