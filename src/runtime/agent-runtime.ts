@@ -236,8 +236,13 @@ export class AgentRuntime {
         return;
       }
 
-      // Not in-flight — apply delay before starting inference
+      // Not in-flight — apply delay before starting inference.
+      // baseDelayMs from config controls turn-taking priority in multi-bot chats:
+      // lower value = responds first to untagged messages.
       this.sessionState.enqueue(sessionKey, event);
+      const baseDelayMs = this.config.groupChat?.baseDelayMs ?? 2000;
+      const jitterMs = this.config.groupChat?.jitterMs ?? 1000;
+      const delay = baseDelayMs + Math.random() * jitterMs;
 
       const delayMs = this.sessionState.setGroupDelay(sessionKey, () => {
         if (this.sessionState.isWaitingForSubstance(sessionKey)) {
@@ -245,7 +250,7 @@ export class AgentRuntime {
           return;
         }
         void this.startGroupInference(sessionKey);
-      });
+      }, delay);
       console.log(`[${SOURCE}] group delay ${delayMs}ms for ${sessionKey}`);
       return;
     }

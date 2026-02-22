@@ -212,8 +212,14 @@ export interface EtaConfig {
 export interface GroupChatConfig {
   /** Max times to defer restart when new messages keep arriving (default: 3) */
   maxDeferrals?: number;
-  /** Base delay in ms before restarting after an abort (default: 1000). Grows by this amount per deferral. */
+  /** Base delay in ms before starting inference on untagged group messages (default: 2000).
+   *  Lower values = respond first in multi-bot chats.
+   *  Also used as base for expanding delay on restarts (grows by this amount per deferral). */
   baseDelayMs?: number;
+  /** Jitter range in ms added to baseDelayMs (default: 1000).
+   *  Final delay = baseDelayMs + random(0, jitterMs).
+   *  Keep ranges non-overlapping between bots to avoid collisions. */
+  jitterMs?: number;
   /** Initial delay range in ms before first inference in group (default: 2000-5000) */
   initialDelayMs?: number;
 }
