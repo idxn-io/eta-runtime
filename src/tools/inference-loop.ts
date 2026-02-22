@@ -41,6 +41,24 @@ const DEFAULT_MAX_ITERATIONS = 50;
 const DEFAULT_CEILING_MAX_ITERATIONS = 5;
 const SOURCE = 'inference-loop';
 
+/** Detect transient network/connection errors that are safe to retry. */
+function isTransientConnectionError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const msg = err.message.toLowerCase();
+  const name = err.name;
+  // Anthropic SDK wraps connection failures as APIConnectionError
+  if (name === 'APIConnectionError') return true;
+  // Common transient indicators
+  if (msg.includes('etimedout') || msg.includes('econnreset') ||
+      msg.includes('econnrefused') || msg.includes('enotfound') ||
+      msg.includes('fetch failed') || msg.includes('socket hang up') ||
+      msg.includes('network') || msg.includes('connection error')) return true;
+  // Check cause chain
+  const cause = (err as any).cause;
+  if (cause instanceof Error) return isTransientConnectionError(cause);
+  return false;
+}
+
 /**
  * Options for context ceiling behavior — forced progress summary when
  * approaching the token limit mid-tool-chain.
@@ -173,7 +191,7 @@ export class InferenceLoop {
 
       // ── 3. Route to model (streaming for iter 0, non-streaming for rest) ──
 
-      let result: InferenceResult;
+      let result!: InferenceResult;
 
       try {
         if (streaming && iteration === 0) {
@@ -242,6 +260,45 @@ export class InferenceLoop {
             // Re-throw as ContextOverflowError so agent-runtime can handle
             throw retryErr instanceof ContextOverflowError ? retryErr : err;
           }
+        } else if (isTransientConnectionError(err)) {
+          // ── Transient connection errors ────────────────────────────────────
+          // Network hiccups, DNS failures on cold boot, API timeouts.
+          // Retry up to 3 times with exponential backoff before giving up.
+          const maxRetries = 3;
+          let retried = false;
+          for (let attempt = 1; attempt <= maxRetries; attempt++) {
+            const delayMs = 1000 * Math.pow(2, attempt - 1); // 1s, 2s, 4s
+            console.warn(
+              `[${SOURCE}] transient connection error in ${sessionKey} — ` +
+              `retry ${attempt}/${maxRetries} after ${delayMs}ms`,
+            );
+            await new Promise(resolve => setTimeout(resolve, delayMs));
+
+            if (abortSignal?.aborted) {
+              console.log(`[${SOURCE}] inference aborted during retry backoff for ${sessionKey}`);
+              return '';
+            }
+
+            try {
+              if (streaming && iteration === 0) {
+                result = await this.routeStreaming(sessionKey, request, router, bus);
+              } else {
+                result = await router.route(request);
+              }
+              retried = true;
+              console.log(`[${SOURCE}] retry ${attempt} succeeded for ${sessionKey}`);
+              break;
+            } catch (retryErr) {
+              if (attempt === maxRetries) {
+                console.error(
+                  `[${SOURCE}] all ${maxRetries} retries exhausted for ${sessionKey}`,
+                );
+                throw err; // Throw original error
+              }
+              // Otherwise loop continues to next attempt
+            }
+          }
+          if (!retried) throw err;
         } else {
           throw err;
         }
