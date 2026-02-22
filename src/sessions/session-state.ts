@@ -459,6 +459,11 @@ export class SessionStateStore {
     state.telegramTyping = { chatId, timer };
   }
 
+  isTyping(sessionKey: string): boolean {
+    const state = this.states.get(sessionKey);
+    return state?.telegramTyping !== undefined;
+  }
+
   stopTyping(sessionKey: string): void {
     const state = this.states.get(sessionKey);
     if (state?.telegramTyping) {

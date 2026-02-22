@@ -570,8 +570,11 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       ? `telegram:${chatId}`
       : this.buildSessionKey(userId);
 
-    // Only show typing for active (non-passive) messages
-    if (!passive) {
+    // Only show typing for active (non-passive) messages.
+    // In group chats, defer typing until inference actually starts (first chunk)
+    // so staggered group delays work visually — the bot that starts inference
+    // first shows typing first.
+    if (!passive && !isGroup) {
       this.startTyping(chatId, sessionKey);
     }
 
@@ -983,6 +986,12 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     // Don't start streaming if we already have tool progress — the tool
     // progress message will be used for the final response instead
     if (this.sessionState.hasToolProgress(sessionKey)) return;
+
+    // For group chats, typing was deferred from message receipt —
+    // start it now that inference is actually producing output.
+    if (chatId < 0 && !this.sessionState.isTyping(sessionKey)) {
+      this.startTyping(chatId, sessionKey);
+    }
 
     let state = this.sessionState.getStream(sessionKey);
 
