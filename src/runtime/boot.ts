@@ -180,7 +180,7 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
 
   // ── 6. Tool registry ──────────────────────────────────────────────────────
   const toolRegistry = new ToolRegistry();
-  registerCoreTools(toolRegistry);
+  registerCoreTools(toolRegistry, config.id ?? config.name ?? 'unknown');
   console.log(`[boot] registered ${toolRegistry.list().length} core tools`);
 
   // ── 6b. Module loader + module tools ──────────────────────────────────────

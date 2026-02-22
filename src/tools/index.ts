@@ -29,6 +29,8 @@ export { sessionStatusTool } from './core/session-status.js';
 export { createMessageTool } from './core/message.js';
 export { createImageTool } from './core/image.js';
 export { createPtyTools } from './core/pty.js';
+export { createLockTools } from './core/lock.js';
+export { withLockCheck, withExecAdvisory, execLockAdvisory } from './lockfile.js';
 
 // ─── registerCoreTools ────────────────────────────────────────────────────────
 
@@ -38,25 +40,36 @@ import { readTool, writeTool, editTool } from './core/files.js';
 import { webSearchTool, webFetchTool } from './core/web.js';
 import { sessionStatusTool } from './core/session-status.js';
 import { createPtyTools } from './core/pty.js';
+import { createLockTools } from './core/lock.js';
+import { withLockCheck, withExecAdvisory } from './lockfile.js';
 
 /**
  * Register all built-in core tools into the provided registry.
  *
  * Call this once at agent startup:
  *   const registry = new ToolRegistry();
- *   registerCoreTools(registry);
+ *   registerCoreTools(registry, 'spiral');
+ *
+ * @param agentName Used for lockfile tenant identification. Falls back to 'unknown'.
  */
-export function registerCoreTools(registry: ToolRegistry): void {
-  registry.register(execTool);
+export function registerCoreTools(registry: ToolRegistry, agentName = 'unknown'): void {
+  // exec is wrapped with lockfile advisory (soft — surfaces info, doesn't block)
+  registry.register(withExecAdvisory(execTool, agentName));
   registry.register(execReadTool);
   registry.register(execKillTool);
   registry.register(execListTool);
   registry.register(readTool);
-  registry.register(writeTool);
-  registry.register(editTool);
+  // write and edit are wrapped with lockfile checking (hard — blocks on conflict)
+  registry.register(withLockCheck(writeTool, agentName));
+  registry.register(withLockCheck(editTool, agentName));
   registry.register(webSearchTool);
   registry.register(webFetchTool);
   registry.register(sessionStatusTool);
+
+  // Lock management tools
+  for (const tool of createLockTools(agentName)) {
+    registry.register(tool);
+  }
 
   // PTY tools (persistent terminal sessions)
   for (const tool of createPtyTools()) {

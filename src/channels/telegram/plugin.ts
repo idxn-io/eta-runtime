@@ -545,13 +545,14 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     content: string,
     media?: MediaAttachment,
     replyTo?: string,
-    options?: { isBot?: boolean; mentionsSelf?: boolean; hasMentions?: boolean },
+    options?: { isBot?: boolean; mentionsSelf?: boolean; hasMentions?: boolean; senderName?: string },
   ): void {
     if (this.bus === null) return;
 
     const isBot = options?.isBot ?? false;
     const mentionsSelf = options?.mentionsSelf ?? false;
     const hasMentions = options?.hasMentions ?? false;
+    const senderName = options?.senderName;
     const isGroup = this.isGroupChat(chatId);
 
     // In group chats:
@@ -574,16 +575,23 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       this.startTyping(chatId, sessionKey);
     }
 
+    // In group chats, prefix messages with sender name so the model and session
+    // logs clearly show who said what (e.g. "[Maldaris] hey guys" or "[Sea] ...")
+    const labeledContent = (isGroup && senderName)
+      ? `[${senderName}] ${content}`
+      : content;
+
     const event = new MessageReceivedEvent(
       'telegram',
       userId.toString(),
-      content,
+      labeledContent,
       media,
       replyTo,
       'telegram-plugin',
       sessionKey,
     );
     event.passive = passive;
+    event.displayName = senderName;
 
     if (passive) {
       console.log(
@@ -606,6 +614,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     const userId = ctx.from?.id;
     const chatId = ctx.chat.id;
     const isBot = ctx.from?.is_bot ?? false;
+    const senderName = ctx.from?.first_name ?? ctx.from?.username;
     if (userId === undefined || !this.isAllowed(userId, chatId)) return;
     this.rememberUser(userId, chatId);
 
@@ -621,7 +630,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       ctx.message.text,
       undefined,
       replyTo,
-      { isBot, mentionsSelf, hasMentions: this.messageHasMentions(ctx) },
+      { isBot, mentionsSelf, hasMentions: this.messageHasMentions(ctx), senderName },
     );
   }
 
@@ -629,6 +638,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     const userId = ctx.from?.id;
     const chatId = ctx.chat.id;
     const isBot = ctx.from?.is_bot ?? false;
+    const senderName = ctx.from?.first_name ?? ctx.from?.username;
     if (userId === undefined || !this.isAllowed(userId, chatId)) return;
     this.rememberUser(userId, chatId);
     const mentionsSelf = this.messageTargetsSelf(ctx);
@@ -647,7 +657,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       ctx.message.caption ?? '',
       media,
       ctx.message.reply_to_message?.message_id?.toString(),
-      { isBot, mentionsSelf, hasMentions: this.messageHasMentions(ctx) },
+      { isBot, mentionsSelf, hasMentions: this.messageHasMentions(ctx), senderName },
     );
   }
 
@@ -655,6 +665,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     const userId = ctx.from?.id;
     const chatId = ctx.chat.id;
     const isBot = ctx.from?.is_bot ?? false;
+    const senderName = ctx.from?.first_name ?? ctx.from?.username;
     if (userId === undefined || !this.isAllowed(userId, chatId)) return;
     this.rememberUser(userId, chatId);
     const mentionsSelf = this.messageTargetsSelf(ctx);
@@ -679,7 +690,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       ctx.message.caption ?? '',
       media,
       ctx.message.reply_to_message?.message_id?.toString(),
-      { isBot, mentionsSelf, hasMentions: this.messageHasMentions(ctx) },
+      { isBot, mentionsSelf, hasMentions: this.messageHasMentions(ctx), senderName },
     );
   }
 
@@ -687,6 +698,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     const userId = ctx.from?.id;
     const chatId = ctx.chat.id;
     const isBot = ctx.from?.is_bot ?? false;
+    const senderName = ctx.from?.first_name ?? ctx.from?.username;
     if (userId === undefined || !this.isAllowed(userId, chatId)) return;
     this.rememberUser(userId, chatId);
     const mentionsSelf = this.messageTargetsSelf(ctx);
@@ -708,7 +720,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       ctx.message.caption ?? '',
       media,
       ctx.message.reply_to_message?.message_id?.toString(),
-      { isBot, mentionsSelf, hasMentions: this.messageHasMentions(ctx) },
+      { isBot, mentionsSelf, hasMentions: this.messageHasMentions(ctx), senderName },
     );
   }
 

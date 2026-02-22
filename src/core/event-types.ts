@@ -81,6 +81,9 @@ export class MessageReceivedEvent extends BaseEvent {
    */
   passive: boolean = false;
 
+  /** Human-readable sender name (e.g. "Maldaris", "Sea") for group chat context */
+  displayName?: string;
+
   constructor(
     /** Channel identifier, e.g. "telegram", "shortwave" */
     readonly channel: string,
