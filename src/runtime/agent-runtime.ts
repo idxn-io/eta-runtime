@@ -333,10 +333,22 @@ export class AgentRuntime {
    * (appended as passive), so we go directly to processGroupInference.
    */
   private triggerGroupRestart(sessionKey: string, triggerEvent: MessageReceivedEvent): void {
-    console.log(`[${SOURCE}] scheduling group restart for ${sessionKey}`);
+    const deferrals = this.sessionState.incrementRestartDeferrals(sessionKey);
+    const MAX_DEFERRALS = 3;
 
-    // Short delay to let the aborted inference clean up and any burst messages arrive
-    const delayMs = 1000 + Math.random() * 1000;
+    // After enough deferrals, stop waiting — join the conversation even if
+    // messages are still flowing. Patience but not infinite patience.
+    if (deferrals > MAX_DEFERRALS) {
+      console.log(`[${SOURCE}] max deferrals (${MAX_DEFERRALS}) reached for ${sessionKey} — restarting now`);
+      void this.restartGroupInference(sessionKey, triggerEvent);
+      return;
+    }
+
+    // Expanding delay: first deferral ~1.5s, second ~2.5s, third ~3.5s
+    const baseDelay = 1000 + deferrals * 1000;
+    const delayMs = baseDelay + Math.random() * 1000;
+    console.log(`[${SOURCE}] scheduling group restart for ${sessionKey} (deferral ${deferrals}/${MAX_DEFERRALS}, ${Math.round(delayMs)}ms)`);
+
     this.sessionState.setGroupDelay(sessionKey, () => {
       if (this.sessionState.isWaitingForSubstance(sessionKey)) {
         console.log(`[${SOURCE}] group restart deferred — waiting for substance in ${sessionKey}`);

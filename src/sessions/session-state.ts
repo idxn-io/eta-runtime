@@ -43,6 +43,8 @@ export interface GroupDelayComponent {
   timer: ReturnType<typeof setTimeout>;
   /** Whether we're waiting for the "real" message after a typing indicator */
   waitingForSubstance: boolean;
+  /** How many times a restart has been deferred by new messages */
+  restartDeferrals: number;
 }
 
 /** Telegram streaming state — progressive message display */
@@ -313,6 +315,7 @@ export class SessionStateStore {
         callback();
       }, delay),
       waitingForSubstance: state.groupDelay?.waitingForSubstance ?? false,
+      restartDeferrals: state.groupDelay?.restartDeferrals ?? 0,
     };
 
     return Math.round(delay);
@@ -342,12 +345,29 @@ export class SessionStateStore {
       state.groupDelay = {
         timer: setTimeout(() => {}, 0),
         waitingForSubstance: true,
+        restartDeferrals: 0,
       };
     }
   }
 
   isWaitingForSubstance(sessionKey: string): boolean {
     return this.states.get(sessionKey)?.groupDelay?.waitingForSubstance === true;
+  }
+
+  /**
+   * Increment the restart deferral counter and return the new count.
+   */
+  incrementRestartDeferrals(sessionKey: string): number {
+    const state = this.get(sessionKey);
+    if (state.groupDelay) {
+      state.groupDelay.restartDeferrals = (state.groupDelay.restartDeferrals ?? 0) + 1;
+      return state.groupDelay.restartDeferrals;
+    }
+    return 0;
+  }
+
+  getRestartDeferrals(sessionKey: string): number {
+    return this.states.get(sessionKey)?.groupDelay?.restartDeferrals ?? 0;
   }
 
   // ─── Telegram Stream ────────────────────────────────────────────────────────
