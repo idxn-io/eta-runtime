@@ -201,17 +201,20 @@ export class AgentRuntime {
         const isTypingIndicator = messageText.trim() === '...' || messageText.trim() === '…';
 
         if (isTypingIndicator) {
-          console.log(`[${SOURCE}] typing indicator from bot in ${sessionKey} — aborting inference, waiting for substance`);
-          this.sessionState.setWaitingForSubstance(sessionKey, true);
-          this.sessionState.abortForRestart(sessionKey);
+          // Typing indicator from peer bot — just note it, don't abort.
+          // The peer is composing; we'll see their message when it arrives.
+          console.log(`[${SOURCE}] typing indicator from bot in ${sessionKey} — noted (not aborting)`);
         } else if (this.sessionState.isWaitingForSubstance(sessionKey)) {
           console.log(`[${SOURCE}] substance arrived in ${sessionKey} after typing indicator — restarting inference`);
           this.sessionState.setWaitingForSubstance(sessionKey, false);
           this.triggerGroupRestart(sessionKey, event);
         } else {
-          console.log(`[${SOURCE}] bot message during inference in ${sessionKey} — aborting and restarting`);
-          this.sessionState.abortForRestart(sessionKey);
-          this.triggerGroupRestart(sessionKey, event);
+          // Passive bot message during inference — don't abort. The message
+          // is already appended to session history. Current inference continues;
+          // the model will see this message on the next turn. Aborting here
+          // causes infinite restart loops when two bots are active in the
+          // same group chat.
+          console.log(`[${SOURCE}] bot message during inference in ${sessionKey} — appended (not aborting)`);
         }
       }
 
