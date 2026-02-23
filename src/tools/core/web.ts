@@ -1,16 +1,17 @@
 /**
  * src/tools/core/web.ts
  *
- * Web tools: `web_search` and `web_fetch`.
+ * Web tools: `web_search`, `web_fetch`, and `web_read`.
  *
  * web_search: Calls the Brave Search API. API key read from BRAVE_API_KEY env var.
  *             Returns structured results: [{ title, url, snippet }].
- *             Tests should mock the HTTP call — the tool is a thin HTTP wrapper.
  *
  * web_fetch:  HTTP GET a URL, extract readable text content.
- *             Uses linkedom to parse HTML and extract readable text.
- *             Truncates at maxChars (default 50000).
- *             Returns { content, title, url }.
+ *             Content is buffered — returns { fetchId, totalLength, title, url }.
+ *             Use web_read to retrieve content in chunks.
+ *
+ * web_read:   Read buffered content from a web_fetch. Supports offset/limit
+ *             for pagination, negative offsets for reading from end.
  */
 
 import type { ToolDefinition, ToolResult } from '../types.js';
@@ -18,6 +19,34 @@ import type { ToolDefinition, ToolResult } from '../types.js';
 const BRAVE_API_URL = 'https://api.search.brave.com/res/v1/web/search';
 const DEFAULT_MAX_CHARS = 50_000;
 const DEFAULT_SEARCH_COUNT = 5;
+const DEFAULT_READ_LIMIT = 4096;
+
+// ─── Fetch buffer registry ────────────────────────────────────────────────────
+
+export interface FetchBuffer {
+  fetchId: string;
+  url: string;
+  title?: string;
+  contentType: string;
+  content: string;
+  fetchedAt: number;
+}
+
+/** Module-level registry of buffered fetches. Keyed by fetchId. */
+const fetchBuffers = new Map<string, FetchBuffer>();
+
+/** Auto-incrementing counter for fetchId generation */
+let fetchCounter = 0;
+
+/** Clean up old buffers (older than 30 minutes) */
+function cleanupOldBuffers(): void {
+  const cutoff = Date.now() - 30 * 60 * 1000;
+  for (const [id, buf] of fetchBuffers) {
+    if (buf.fetchedAt < cutoff) {
+      fetchBuffers.delete(id);
+    }
+  }
+}
 
 // ─── web_search tool ──────────────────────────────────────────────────────────
 
@@ -119,7 +148,8 @@ export const webFetchTool: ToolDefinition = {
   name: 'web_fetch',
   description:
     'Fetch a URL and return its readable text content. ' +
-    'HTML is stripped to plain text. Binary content is rejected.',
+    'HTML is stripped to plain text. Binary content is rejected. ' +
+    'Content is buffered — use web_read(fetchId) to retrieve in chunks.',
   parameters: {
     type: 'object',
     properties: {
@@ -129,7 +159,7 @@ export const webFetchTool: ToolDefinition = {
       },
       maxChars: {
         type: 'number',
-        description: `Maximum characters to return (default ${DEFAULT_MAX_CHARS})`,
+        description: `Maximum characters to buffer (default ${DEFAULT_MAX_CHARS})`,
       },
     },
     required: ['url'],
@@ -138,6 +168,9 @@ export const webFetchTool: ToolDefinition = {
   async handler(params): Promise<ToolResult> {
     const url = params['url'] as string;
     const maxChars = (params['maxChars'] as number | undefined) ?? DEFAULT_MAX_CHARS;
+
+    // Clean up old buffers periodically
+    cleanupOldBuffers();
 
     let response: Response;
     try {
@@ -189,12 +222,96 @@ export const webFetchTool: ToolDefinition = {
     }
 
     if (content.length > maxChars) {
-      content = content.slice(0, maxChars) + '\n\n[truncated]';
+      content = content.slice(0, maxChars) + '\n\n[truncated at ' + maxChars + ' chars]';
     }
+
+    // Buffer the content
+    const fetchId = `fetch-${++fetchCounter}`;
+    const buffer: FetchBuffer = {
+      fetchId,
+      url,
+      title,
+      contentType,
+      content,
+      fetchedAt: Date.now(),
+    };
+    fetchBuffers.set(fetchId, buffer);
 
     return {
       status: 'success',
-      data: { content, title, url },
+      data: {
+        fetchId,
+        url,
+        title,
+        contentType,
+        totalLength: content.length,
+        // Include a preview (first chunk) so the model has immediate context
+        preview: content.slice(0, DEFAULT_READ_LIMIT),
+        hasMore: content.length > DEFAULT_READ_LIMIT,
+      },
+    };
+  },
+};
+
+// ─── web_read tool ────────────────────────────────────────────────────────────
+
+export const webReadTool: ToolDefinition = {
+  name: 'web_read',
+  description:
+    'Read buffered content from a previous web_fetch. Returns content from the given offset, ' +
+    'plus the new offset for subsequent reads. Supports negative offsets to read from the end.',
+  parameters: {
+    type: 'object',
+    properties: {
+      fetchId: {
+        type: 'string',
+        description: 'Fetch ID returned by web_fetch',
+      },
+      offset: {
+        type: 'number',
+        description: 'Character offset to read from (default 0). Negative values read from the end (e.g. -1000 = last 1000 chars).',
+      },
+      limit: {
+        type: 'number',
+        description: `Maximum characters to return (default ${DEFAULT_READ_LIMIT})`,
+      },
+    },
+    required: ['fetchId'],
+  },
+
+  async handler(params): Promise<ToolResult> {
+    const fetchId = params['fetchId'] as string;
+    const rawOffset = (params['offset'] as number | undefined) ?? 0;
+    const limit = (params['limit'] as number | undefined) ?? DEFAULT_READ_LIMIT;
+
+    const buffer = fetchBuffers.get(fetchId);
+    if (!buffer) {
+      return {
+        status: 'error',
+        error: `No buffered fetch '${fetchId}'. Buffers expire after 30 minutes. Use web_fetch to fetch again.`,
+      };
+    }
+
+    // Negative offset = N characters from end
+    const offset = rawOffset < 0
+      ? Math.max(0, buffer.content.length + rawOffset)
+      : rawOffset;
+
+    const content = buffer.content.slice(offset, offset + limit);
+    const newOffset = offset + content.length;
+    const hasMore = newOffset < buffer.content.length;
+
+    return {
+      status: 'success',
+      data: {
+        fetchId,
+        url: buffer.url,
+        title: buffer.title,
+        content,
+        offset: newOffset,
+        hasMore,
+        totalLength: buffer.content.length,
+      },
     };
   },
 };

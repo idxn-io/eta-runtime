@@ -24,7 +24,8 @@ export type { ContextCeilingOptions } from './inference-loop.js';
 export { execTool, execReadTool, execKillTool, execListTool, backgroundSessions, killAllForSession, getExecComponent } from './core/exec.js';
 export type { ExecProcess, ExecProcessComponent } from './core/exec.js';
 export { readTool, writeTool, editTool } from './core/files.js';
-export { webSearchTool, webFetchTool } from './core/web.js';
+export { webSearchTool, webFetchTool, webReadTool } from './core/web.js';
+export type { FetchBuffer } from './core/web.js';
 export { sessionStatusTool } from './core/session-status.js';
 export { createMessageTool } from './core/message.js';
 export { createImageTool } from './core/image.js';
@@ -37,7 +38,7 @@ export { withLockCheck, withExecAdvisory, execLockAdvisory } from './lockfile.js
 import type { ToolRegistry } from './registry.js';
 import { execTool, execReadTool, execKillTool, execListTool } from './core/exec.js';
 import { readTool, writeTool, editTool } from './core/files.js';
-import { webSearchTool, webFetchTool } from './core/web.js';
+import { webSearchTool, webFetchTool, webReadTool } from './core/web.js';
 import { sessionStatusTool } from './core/session-status.js';
 import { createPtyTools } from './core/pty.js';
 import { createLockTools } from './core/lock.js';
@@ -64,6 +65,7 @@ export function registerCoreTools(registry: ToolRegistry, agentName = 'unknown')
   registry.register(withLockCheck(editTool, agentName));
   registry.register(webSearchTool);
   registry.register(webFetchTool);
+  registry.register(webReadTool);
   registry.register(sessionStatusTool);
 
   // Lock management tools
