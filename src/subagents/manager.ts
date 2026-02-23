@@ -31,6 +31,7 @@ import type { ContextBuilder } from '../runtime/context-builder.js';
 import type { AgentConfig } from '../runtime/types.js';
 import type { SubAgentConfig, SubAgentRun } from './types.js';
 import type { ChannelActions } from '../channels/types.js';
+import { MessageSendEvent } from '../core/event-types.js';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -441,24 +442,19 @@ export class SubAgentManager {
         return;
       }
 
-      // Get channel actions
-      const channelActions = this.getChannelActions(channel);
-      if (!channelActions) {
-        console.warn(
-          `[${SOURCE}] channel '${channel}' not available, falling back to session injection`,
-        );
-        this.fallbackToSessionInjection(run, content, icon);
-        return;
-      }
-
-      // Send via channel
+      // Emit via bus — channel plugin handles the actual send,
+      // and relay subscriptions fire for cross-bot communication.
       const fullMessage = `${icon} ${content}`;
-      await channelActions.send(target, fullMessage, { 
-        silent: true // Don't send notification sound for subagent completions
-      });
+      const sessionKey = `${channel}:${target}`;
+      const evt = new MessageSendEvent(
+        channel, target, fullMessage, undefined, undefined,
+        SOURCE, sessionKey,
+      );
+      (evt as any).silent = true; // Don't send notification sound
+      await this.bus.emit(evt);
 
       console.log(
-        `[${SOURCE}] announced sub-agent ${run.runId} result via channel ${channel} to ${target}`,
+        `[${SOURCE}] announced sub-agent ${run.runId} result via bus → ${channel}:${target}`,
       );
     } catch (err) {
       // Non-fatal — if channel send fails, fall back to session injection
