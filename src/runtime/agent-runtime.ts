@@ -477,7 +477,7 @@ export class AgentRuntime {
     }
 
     const systemPromptTiers = await this.contextBuilder.buildSystemPromptTiered(
-      sessionKey, channel, this.sessionManager,
+      sessionKey, channel, this.sessionManager, event.content,
     );
 
     {
@@ -604,6 +604,7 @@ export class AgentRuntime {
       sessionKey,
       channel,
       this.sessionManager,
+      event.content,
     );
 
     // ── 2c. Measure system prompt overhead for compaction budget ─────────

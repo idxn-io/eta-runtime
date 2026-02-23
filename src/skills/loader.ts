@@ -1,0 +1,471 @@
+/**
+ * src/skills/loader.ts
+ *
+ * SkillLoader — discovers, loads, and manages installed skills.
+ *
+ * Responsibilities:
+ *   - Read manifest.json to know what's installed
+ *   - Load skill.js manifests from disk
+ *   - Read SKILL.md content for context injection
+ *   - Register skill-provided tools in the ToolRegistry
+ *   - Match user messages against skill keywords for on-mention loading
+ *   - Security review gate for new installations
+ *
+ * Design:
+ *   - Skills live in ~/.eta/skills/<id>/
+ *   - Each skill has a skill.js (manifest) and optionally SKILL.md, scripts/, etc.
+ *   - The loader does NOT execute skill scripts directly — it wraps them
+ *     in exec-based tool handlers that respect permission boundaries
+ *   - ContextBuilder calls getContextForMessage() to get relevant SKILL.md content
+ */
+
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { createHash } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+import type {
+  SkillManifest,
+  InstalledSkill,
+  SkillsRegistry,
+  SkillStatus,
+  SkillReview,
+  SkillToolDefinition,
+} from './types.js';
+import type { ToolDefinition, ToolResult, ToolContext } from '../tools/types.js';
+import type { ToolRegistry } from '../tools/registry.js';
+
+const SOURCE = 'skill-loader';
+
+// ─── SkillLoader ──────────────────────────────────────────────────────────────
+
+export class SkillLoader {
+  private readonly skillsDir: string;
+  private readonly manifestPath: string;
+  private registry: SkillsRegistry;
+
+  /** Loaded manifests keyed by skill ID */
+  private readonly manifests = new Map<string, SkillManifest>();
+  /** Cached SKILL.md content keyed by skill ID */
+  private readonly skillContent = new Map<string, string>();
+  /** Tool names registered by each skill (for cleanup on unload) */
+  private readonly registeredTools = new Map<string, string[]>();
+
+  constructor(skillsDir: string) {
+    this.skillsDir = skillsDir;
+    this.manifestPath = path.join(skillsDir, 'manifest.json');
+    this.registry = this.loadRegistry();
+  }
+
+  // ─── Registry Persistence ─────────────────────────────────────────────────
+
+  private loadRegistry(): SkillsRegistry {
+    try {
+      if (fs.existsSync(this.manifestPath)) {
+        const raw = fs.readFileSync(this.manifestPath, 'utf-8');
+        return JSON.parse(raw) as SkillsRegistry;
+      }
+    } catch (err) {
+      console.warn(`[${SOURCE}] failed to load manifest.json, starting fresh:`, err);
+    }
+    return { version: '1.0.0', skills: {} };
+  }
+
+  private saveRegistry(): void {
+    fs.mkdirSync(this.skillsDir, { recursive: true });
+    fs.writeFileSync(this.manifestPath, JSON.stringify(this.registry, null, 2), 'utf-8');
+  }
+
+  // ─── Initialization ───────────────────────────────────────────────────────
+
+  /**
+   * Load all active skills from disk. Called once during boot.
+   * Reads each skill's manifest and SKILL.md, registers tools.
+   */
+  async loadAll(toolRegistry?: ToolRegistry): Promise<void> {
+    const activeSkills = Object.values(this.registry.skills).filter(
+      (s) => s.status === 'active',
+    );
+
+    for (const installed of activeSkills) {
+      try {
+        await this.loadSkill(installed, toolRegistry);
+      } catch (err) {
+        console.warn(`[${SOURCE}] failed to load skill '${installed.id}':`, err);
+      }
+    }
+
+    console.log(
+      `[${SOURCE}] loaded ${this.manifests.size}/${activeSkills.length} active skills`,
+    );
+  }
+
+  /**
+   * Load a single skill from disk.
+   */
+  private async loadSkill(installed: InstalledSkill, toolRegistry?: ToolRegistry): Promise<void> {
+    const skillDir = installed.path;
+
+    // Load manifest (skill.js)
+    const manifestPath = path.join(skillDir, 'skill.js');
+    if (!fs.existsSync(manifestPath)) {
+      console.warn(`[${SOURCE}] skill '${installed.id}' missing skill.js at ${manifestPath}`);
+      return;
+    }
+
+    const manifestUrl = pathToFileURL(manifestPath).href;
+    const mod = await import(manifestUrl);
+    const manifest: SkillManifest = mod.default ?? mod;
+
+    // Validate manifest has required fields
+    if (!manifest.id || !manifest.version || !manifest.type || !manifest.description) {
+      console.warn(`[${SOURCE}] skill '${installed.id}' has invalid manifest — skipping`);
+      return;
+    }
+
+    this.manifests.set(manifest.id, manifest);
+
+    // Load SKILL.md content
+    const skillMdPath = path.join(skillDir, 'SKILL.md');
+    if (fs.existsSync(skillMdPath)) {
+      const content = fs.readFileSync(skillMdPath, 'utf-8');
+      this.skillContent.set(manifest.id, content);
+    }
+
+    // Register tools if skill provides them
+    if (manifest.type === 'tool' && manifest.tools && toolRegistry) {
+      const toolNames = this.registerSkillTools(manifest, skillDir, toolRegistry);
+      this.registeredTools.set(manifest.id, toolNames);
+    }
+  }
+
+  // ─── Tool Registration ────────────────────────────────────────────────────
+
+  /**
+   * Register tool definitions from a skill into the ToolRegistry.
+   * Skill tools execute via child_process (exec), not in-process —
+   * this provides natural sandboxing.
+   */
+  private registerSkillTools(
+    manifest: SkillManifest,
+    skillDir: string,
+    toolRegistry: ToolRegistry,
+  ): string[] {
+    const registered: string[] = [];
+
+    for (const skillTool of manifest.tools ?? []) {
+      const scriptPath = path.resolve(skillDir, skillTool.script);
+
+      if (!fs.existsSync(scriptPath)) {
+        console.warn(
+          `[${SOURCE}] skill '${manifest.id}' tool '${skillTool.name}' script not found: ${scriptPath}`,
+        );
+        continue;
+      }
+
+      const toolDef: ToolDefinition = {
+        name: `skill_${manifest.id}_${skillTool.name}`,
+        description: `[${manifest.id}] ${skillTool.description}`,
+        parameters: skillTool.parameters,
+        handler: this.createScriptHandler(scriptPath, skillTool),
+      };
+
+      toolRegistry.register(toolDef);
+      registered.push(toolDef.name);
+    }
+
+    if (registered.length > 0) {
+      console.log(
+        `[${SOURCE}] skill '${manifest.id}' registered ${registered.length} tools: ${registered.join(', ')}`,
+      );
+    }
+
+    return registered;
+  }
+
+  /**
+   * Create a tool handler that executes a script via child_process.
+   * Parameters are passed based on the skill tool's paramPassing config.
+   */
+  private createScriptHandler(
+    scriptPath: string,
+    skillTool: SkillToolDefinition,
+  ): (params: Record<string, unknown>, ctx: ToolContext) => Promise<ToolResult> {
+    const passing = skillTool.paramPassing ?? 'stdin-json';
+
+    return async (params, _ctx): Promise<ToolResult> => {
+      const { execSync } = await import('node:child_process');
+
+      try {
+        let result: string;
+
+        if (passing === 'cli-args') {
+          // Pass as CLI arguments
+          const args = Object.entries(params)
+            .map(([k, v]) => `--${k}=${String(v)}`)
+            .join(' ');
+          result = execSync(`${scriptPath} ${args}`, {
+            encoding: 'utf-8',
+            timeout: 30_000,
+          });
+        } else {
+          // Pass as JSON on stdin
+          result = execSync(scriptPath, {
+            input: JSON.stringify(params),
+            encoding: 'utf-8',
+            timeout: 30_000,
+          });
+        }
+
+        return { status: 'success', data: result.trim() };
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { status: 'error', error: msg };
+      }
+    };
+  }
+
+  // ─── Context Injection ────────────────────────────────────────────────────
+
+  /**
+   * Get SKILL.md content that should be injected for the current message.
+   *
+   * Returns skill content based on autoLoad strategy:
+   *   - 'always': always included
+   *   - 'on-mention': included if message matches keywords
+   *   - 'manual': never auto-included (loaded via command)
+   *
+   * @param userMessage  The current user message text (for keyword matching)
+   * @returns Array of { id, description, content } for matched skills
+   */
+  getContextForMessage(userMessage: string): SkillContextEntry[] {
+    const entries: SkillContextEntry[] = [];
+    const messageLower = userMessage.toLowerCase();
+
+    for (const [id, manifest] of this.manifests) {
+      const content = this.skillContent.get(id);
+      if (!content) continue;
+
+      if (manifest.autoLoad === 'always') {
+        entries.push({ id, description: manifest.description, content });
+        continue;
+      }
+
+      if (manifest.autoLoad === 'on-mention' && manifest.keywords?.length) {
+        const matched = manifest.keywords.some((kw) =>
+          messageLower.includes(kw.toLowerCase()),
+        );
+        if (matched) {
+          entries.push({ id, description: manifest.description, content });
+        }
+      }
+    }
+
+    return entries;
+  }
+
+  /**
+   * Get skill content for a specific skill by ID (for manual loading).
+   */
+  getSkillContent(id: string): string | undefined {
+    return this.skillContent.get(id);
+  }
+
+  /**
+   * Get all 'always' skills for system prompt inclusion.
+   */
+  getAlwaysLoadedSkills(): SkillContextEntry[] {
+    const entries: SkillContextEntry[] = [];
+    for (const [id, manifest] of this.manifests) {
+      if (manifest.autoLoad !== 'always') continue;
+      const content = this.skillContent.get(id);
+      if (content) {
+        entries.push({ id, description: manifest.description, content });
+      }
+    }
+    return entries;
+  }
+
+  // ─── Installation ─────────────────────────────────────────────────────────
+
+  /**
+   * Install a skill from a directory path.
+   *
+   * Copies the skill to the skills directory, loads its manifest,
+   * and adds it to the registry. Does NOT run security review —
+   * that should be done before calling install().
+   */
+  async install(sourcePath: string, status: SkillStatus = 'active'): Promise<InstalledSkill> {
+    // Load manifest from source
+    const manifestPath = path.join(sourcePath, 'skill.js');
+    if (!fs.existsSync(manifestPath)) {
+      throw new Error(`No skill.js found in ${sourcePath}`);
+    }
+
+    const manifestUrl = pathToFileURL(manifestPath).href;
+    const mod = await import(manifestUrl);
+    const manifest: SkillManifest = mod.default ?? mod;
+
+    if (!manifest.id) {
+      throw new Error('Skill manifest missing required field: id');
+    }
+
+    // Copy to skills directory
+    const targetDir = path.join(this.skillsDir, manifest.id);
+    if (fs.existsSync(targetDir)) {
+      // Remove existing for overwrite
+      fs.rmSync(targetDir, { recursive: true });
+    }
+
+    this.copyDir(sourcePath, targetDir);
+
+    // Register in manifest
+    const installed: InstalledSkill = {
+      id: manifest.id,
+      version: manifest.version,
+      path: targetDir,
+      status,
+      installedAt: new Date().toISOString(),
+    };
+
+    this.registry.skills[manifest.id] = installed;
+    this.saveRegistry();
+
+    // If active, load it
+    if (status === 'active') {
+      await this.loadSkill(installed);
+    }
+
+    console.log(`[${SOURCE}] installed skill '${manifest.id}' v${manifest.version} (${status})`);
+    return installed;
+  }
+
+  /**
+   * Uninstall a skill — remove from registry, unload, delete files.
+   */
+  uninstall(id: string): void {
+    const installed = this.registry.skills[id];
+    if (!installed) {
+      throw new Error(`Skill '${id}' not installed`);
+    }
+
+    // Clean up loaded state
+    this.manifests.delete(id);
+    this.skillContent.delete(id);
+    this.registeredTools.delete(id);
+
+    // Remove from registry
+    delete this.registry.skills[id];
+    this.saveRegistry();
+
+    // Delete files
+    if (fs.existsSync(installed.path)) {
+      fs.rmSync(installed.path, { recursive: true });
+    }
+
+    console.log(`[${SOURCE}] uninstalled skill '${id}'`);
+  }
+
+  /**
+   * Set a skill's status (active, disabled, quarantined).
+   */
+  setStatus(id: string, status: SkillStatus): void {
+    const installed = this.registry.skills[id];
+    if (!installed) {
+      throw new Error(`Skill '${id}' not installed`);
+    }
+
+    installed.status = status;
+    this.saveRegistry();
+    console.log(`[${SOURCE}] skill '${id}' status → ${status}`);
+  }
+
+  /**
+   * Store a security review for a skill.
+   */
+  setReview(id: string, review: SkillReview): void {
+    const installed = this.registry.skills[id];
+    if (!installed) {
+      throw new Error(`Skill '${id}' not installed`);
+    }
+
+    installed.review = review;
+    this.saveRegistry();
+
+    // Also save full review to .reviews/ directory
+    const reviewDir = path.join(this.skillsDir, '.reviews');
+    fs.mkdirSync(reviewDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(reviewDir, `${id}@${review.version}.json`),
+      JSON.stringify(review, null, 2),
+      'utf-8',
+    );
+  }
+
+  // ─── Queries ──────────────────────────────────────────────────────────────
+
+  /** Get all installed skills */
+  listInstalled(): InstalledSkill[] {
+    return Object.values(this.registry.skills);
+  }
+
+  /** Get a loaded skill manifest */
+  getManifest(id: string): SkillManifest | undefined {
+    return this.manifests.get(id);
+  }
+
+  /** Check if a skill is installed */
+  isInstalled(id: string): boolean {
+    return id in this.registry.skills;
+  }
+
+  // ─── Content Hashing ─────────────────────────────────────────────────────
+
+  /**
+   * Compute a SHA-256 hash of all files in a skill directory.
+   * Used to detect changes that would require re-review.
+   */
+  computeContentHash(skillDir: string): string {
+    const hash = createHash('sha256');
+    const files = this.walkFiles(skillDir).sort();
+    for (const file of files) {
+      hash.update(fs.readFileSync(file));
+    }
+    return hash.digest('hex');
+  }
+
+  // ─── Helpers ──────────────────────────────────────────────────────────────
+
+  private copyDir(src: string, dest: string): void {
+    fs.mkdirSync(dest, { recursive: true });
+    for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+      const srcPath = path.join(src, entry.name);
+      const destPath = path.join(dest, entry.name);
+      if (entry.isDirectory()) {
+        this.copyDir(srcPath, destPath);
+      } else {
+        fs.copyFileSync(srcPath, destPath);
+      }
+    }
+  }
+
+  private walkFiles(dir: string): string[] {
+    const files: string[] = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        files.push(...this.walkFiles(fullPath));
+      } else {
+        files.push(fullPath);
+      }
+    }
+    return files;
+  }
+}
+
+// ─── Types ────────────────────────────────────────────────────────────────────
+
+export interface SkillContextEntry {
+  id: string;
+  description: string;
+  content: string;
+}

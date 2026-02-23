@@ -32,6 +32,7 @@ import type { AgentConfig, RelatedSessionConfig } from './types.js';
 import type { SessionManager } from '../sessions/index.js';
 import type { SessionMessage } from '../sessions/types.js';
 import type { SystemPromptTier } from '../providers/types.js';
+import type { SkillLoader, SkillContextEntry } from '../skills/index.js';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -57,8 +58,18 @@ export interface ChannelFailureInfo {
 export class ContextBuilder {
   /** Failed channels to surface in the runtime context block */
   private failures: ChannelFailureInfo[] = [];
+  /** Skill loader for context injection */
+  private skillLoader?: SkillLoader;
 
   constructor(private readonly config: AgentConfig) {}
+
+  /**
+   * Set the skill loader for context-aware skill injection.
+   * Called after SkillLoader is created in boot().
+   */
+  setSkillLoader(loader: SkillLoader): void {
+    this.skillLoader = loader;
+  }
 
   /**
    * Set channel failures to inject into the runtime context block.
@@ -165,6 +176,7 @@ export class ContextBuilder {
     sessionKey: string,
     channel: string,
     sessionManager: SessionManager,
+    userMessage?: string,
   ): Promise<SystemPromptTier[]> {
     const budgetChars = Math.floor(
       this.config.contextWindow * SYSTEM_PROMPT_BUDGET_FRACTION * CHARS_PER_TOKEN,
@@ -232,6 +244,21 @@ export class ContextBuilder {
       }
     }
 
+    // Always-loaded skills (semi-static — they don't change per-message)
+    const alwaysSkillIds = new Set<string>();
+    if (this.skillLoader && usedChars < budgetChars) {
+      for (const skill of this.skillLoader.getAlwaysLoadedSkills()) {
+        if (usedChars >= budgetChars) break;
+        const section = `## Skill: ${skill.id}\n${skill.description}\n\n${skill.content}`;
+        const available = budgetChars - usedChars;
+        if (section.length <= available) {
+          semiStaticParts.push(section);
+          usedChars += section.length;
+          alwaysSkillIds.add(skill.id);
+        }
+      }
+    }
+
     if (semiStaticParts.length > 0) {
       tiers.push({ tier: 'semi-static', text: semiStaticParts.join('\n\n') });
     }
@@ -267,6 +294,21 @@ export class ContextBuilder {
       if (relatedSection) {
         volatileParts.push(relatedSection);
         usedChars += relatedSection.length;
+      }
+    }
+
+    // Skill context (on-mention — matched against latest user message)
+    if (usedChars < budgetChars && this.skillLoader && userMessage) {
+      const mentionSkills = this.skillLoader.getContextForMessage(userMessage)
+        .filter((s) => !alwaysSkillIds.has(s.id)); // don't duplicate always-loaded
+      for (const skill of mentionSkills) {
+        if (usedChars >= budgetChars) break;
+        const section = `## Skill: ${skill.id}\n${skill.description}\n\n${skill.content}`;
+        const available = budgetChars - usedChars;
+        if (section.length <= available) {
+          volatileParts.push(section);
+          usedChars += section.length;
+        }
       }
     }
 

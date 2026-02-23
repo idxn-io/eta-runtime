@@ -278,6 +278,24 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
   }
   console.log(`[boot] registered ${memoryTools.length} memory tools`);
 
+  // ── 7d. Skills loader ────────────────────────────────────────────────────
+  const skillsDir = path.join(path.dirname(config.sessionsDir), 'skills');
+  fs.mkdirSync(skillsDir, { recursive: true });
+
+  const { SkillLoader, createSkillTools } = await import('../skills/index.js');
+  const skillLoader = new SkillLoader(skillsDir);
+  await skillLoader.loadAll(toolRegistry);
+
+  // Wire skill loader into context builder for SKILL.md injection
+  contextBuilder.setSkillLoader(skillLoader);
+
+  // Register skill management tools
+  const skillTools = createSkillTools(skillLoader);
+  for (const tool of skillTools) {
+    toolRegistry.register(tool);
+  }
+  console.log(`[boot] skills: ${skillLoader.listInstalled().filter(s => s.status === 'active').length} active, ${skillTools.length} management tools registered`);
+
   // ── 8. Scheduler (optional) ───────────────────────────────────────────────
   let scheduler: Scheduler | null = null;
   let jobStore: JobStore | null = null;
