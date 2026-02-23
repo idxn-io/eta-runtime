@@ -29,8 +29,7 @@ import { randomUUID } from 'node:crypto';
 import type { EventBus } from '../core/event-bus.js';
 import type { ModelRouter } from '../providers/index.js';
 import type { SessionManager } from '../sessions/index.js';
-import type { ToolRegistry } from '../tools/index.js';
-import { InferenceLoop } from '../tools/index.js';
+import { ToolRegistry, InferenceLoop } from '../tools/index.js';
 import type { ContextBuilder } from '../runtime/context-builder.js';
 import type { AgentConfig } from '../runtime/types.js';
 import type { SubAgentConfig, SubAgentRun } from './types.js';
@@ -446,12 +445,18 @@ export class SubAgentManager {
         instructions: this.agentConfig.compactionInstructions,
       };
 
+      // When noTools is set, use an empty registry — structural guarantee
+      // that the sub-agent cannot execute any tools, regardless of prompt.
+      const effectiveRegistry = config.noTools
+        ? new ToolRegistry()
+        : this.toolRegistry;
+
       const result = await loop.run(
         run.sessionKey,
         run.model,
         this.sessionManager,
         this.modelRouter,
-        this.toolRegistry,
+        effectiveRegistry,
         {
           sessionKey: run.sessionKey,
           workspaceDir: this.agentConfig.workspaceDir,

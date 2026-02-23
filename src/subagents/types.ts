@@ -36,6 +36,15 @@ export interface SubAgentConfig {
    * 'delete' — archive/remove session after run completes
    */
   cleanup?: 'keep' | 'delete';
+
+  /**
+   * When true, the sub-agent runs with NO tools — pure text inference only.
+   * Used for security-sensitive tasks (e.g., skill review) where the sub-agent
+   * must not be able to execute anything, even if prompted to do so.
+   *
+   * This is a structural guarantee, not a prompt-level instruction.
+   */
+  noTools?: boolean;
 }
 
 // ─── SubAgentRun ──────────────────────────────────────────────────────────────

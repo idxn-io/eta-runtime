@@ -165,9 +165,7 @@ export async function llmReview(
     label: 'skill-security-review',
     timeoutSeconds: 60,
     parentSessionKey: 'system:skill-review',
-    // The subagent gets the standard tools, but the prompt instructs it not to use them.
-    // For true isolation, the subagent spawner would need a "noTools" option.
-    // TODO: Add noTools option to SubAgentManager.spawn()
+    noTools: true, // Structural guarantee — reviewer cannot execute anything
   });
 
   // Wait for completion

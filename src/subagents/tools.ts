@@ -84,6 +84,13 @@ function subagentSpawnTool(manager: SubAgentManager): ToolDefinition {
             '"keep" (default) preserves history for subagent_history. ' +
             '"delete" archives the session immediately.',
         },
+        noTools: {
+          type: 'boolean',
+          description:
+            'When true, the sub-agent runs with NO tools — pure text inference only. ' +
+            'Used for security-sensitive tasks where the sub-agent must not be able to ' +
+            'execute anything. This is a structural guarantee, not a prompt instruction.',
+        },
       },
       required: ['task'],
     },
@@ -94,6 +101,7 @@ function subagentSpawnTool(manager: SubAgentManager): ToolDefinition {
       const model = params['model'] as string | undefined;
       const timeoutSeconds = params['timeoutSeconds'] as number | undefined;
       const cleanup = params['cleanup'] as 'keep' | 'delete' | undefined;
+      const noTools = params['noTools'] as boolean | undefined;
 
       const { runId, sessionKey } = await manager.spawn({
         task,
@@ -101,6 +109,7 @@ function subagentSpawnTool(manager: SubAgentManager): ToolDefinition {
         model,
         timeoutSeconds,
         cleanup,
+        noTools,
         parentSessionKey: context.sessionKey,
       });
 
