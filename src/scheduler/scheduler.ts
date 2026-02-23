@@ -344,6 +344,8 @@ export class Scheduler {
     const { delivery } = job;
     if (delivery.mode !== 'announce' || !delivery.channel || !delivery.to) return;
 
+    // Include sessionKey so relay subscriptions can match this delivery
+    const sessionKey = `${delivery.channel}:${delivery.to}`;
     this.bus.emitSync(
       new MessageSendEvent(
         delivery.channel,
@@ -352,6 +354,7 @@ export class Scheduler {
         undefined,
         undefined,
         SOURCE,
+        sessionKey,
       ),
     );
   }
