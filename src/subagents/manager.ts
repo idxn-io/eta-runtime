@@ -13,12 +13,16 @@
  * Sub-agents run in-process via async/await — NOT as child processes.
  *
  * Cancellation:
- *   kill() sets a flag in `cancelledRuns`. InferenceLoop checks `isCancelled()`
- *   at the start of each iteration (between tool calls) and exits early.
+ *   kill() and timeout both add the runId to `cancelledRuns`.
+ *   They also signal the AbortController so in-flight API requests are killed.
+ *   InferenceLoop checks `isCancelled()` at the start of each iteration
+ *   (between tool calls) and exits early. The AbortSignal cancels any
+ *   in-flight HTTP request immediately.
  *
  * Announcement:
- *   On completion (any terminal status), a user-role message is injected into
- *   the parent session so the main agent sees the result on its next inference turn.
+ *   On completion (any terminal status), a MessageSendEvent is emitted on
+ *   the bus so channel plugins deliver it AND the relay fires for cross-bot
+ *   communication. Falls back to session injection if bus delivery fails.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -32,6 +36,7 @@ import type { AgentConfig } from '../runtime/types.js';
 import type { SubAgentConfig, SubAgentRun } from './types.js';
 import type { ChannelActions } from '../channels/types.js';
 import { MessageSendEvent } from '../core/event-types.js';
+import { parseSessionKey } from '../core/session-key.js';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -40,6 +45,13 @@ const MAX_CONCURRENT = 10;
 
 /** Default timeout for spawn() in seconds */
 const DEFAULT_TIMEOUT_SECONDS = 600;
+
+/**
+ * Hard cap on total iterations even with progress resets.
+ * Prevents infinite loops when a sub-agent keeps "making progress" forever.
+ * Set to 3× the configured maxToolIterations.
+ */
+const PROGRESS_HARD_CAP_MULTIPLIER = 3;
 
 const SOURCE = 'sub-agent-manager';
 
@@ -50,10 +62,22 @@ export class SubAgentManager {
   private readonly runs = new Map<string, SubAgentRun>();
 
   /**
-   * Set of runIds that have been kill()ed.
+   * Set of runIds that have been cancelled (via kill() or timeout).
    * InferenceLoop checks isCancelled() between tool-call iterations.
    */
   private readonly cancelledRuns = new Set<string>();
+
+  /**
+   * AbortControllers per runId — used to kill in-flight API requests
+   * when a sub-agent is killed or times out.
+   */
+  private readonly abortControllers = new Map<string, AbortController>();
+
+  /**
+   * Timeout handles per runId — stored so we can clear them on early completion
+   * (prevents the timeout from firing after a sub-agent has already finished).
+   */
+  private readonly timeoutHandles = new Map<string, ReturnType<typeof setTimeout>>();
 
   constructor(
     private readonly bus: EventBus,
@@ -104,8 +128,12 @@ export class SubAgentManager {
 
     this.runs.set(runId, run);
 
+    // Create AbortController for this run
+    const abortController = new AbortController();
+    this.abortControllers.set(runId, abortController);
+
     // Fire-and-forget — errors are caught inside runAgent()
-    void this.runAgent(run, config);
+    void this.runAgent(run, config, abortController);
 
     return { runId, sessionKey };
   }
@@ -116,8 +144,8 @@ export class SubAgentManager {
    * Send a correction message into a running sub-agent's session and wait
    * for the sub-agent's response.
    *
-   * Blocks until the sub-agent produces its next assistant message or
-   * until timeoutSeconds elapses.
+   * Injects the message as a user turn and runs one inference cycle.
+   * Uses its own AbortController tied to the run's cancellation state.
    *
    * @throws If the target sub-agent is not found or not running.
    */
@@ -137,21 +165,23 @@ export class SubAgentManager {
     // Inject the correction as a user message
     this.sessionManager.addMessage(run.sessionKey, { role: 'user', content: message });
 
-    // Run one inference turn (no streaming — keep send() simple)
+    // Use the run's existing AbortController so kill() cancels send() too
+    const abortController = this.abortControllers.get(run.runId);
+    const abortSignal = abortController?.signal;
+
+    // Run one inference turn
     const loop = new InferenceLoop();
     const isCancelled = () => this.cancelledRuns.has(run.runId);
 
     // Progress detection: reset iteration budget when subagent reports to parent
     const onProgress = (toolName: string, args: any): boolean => {
-      // Detect message tool calls to parent session (progress reporting)
       if (toolName === 'message' && args.action === 'send' && args.target) {
-        // Check if target matches parent session user ID or session key
         const parentUser = run.parentSessionKey.split(':').pop();
         if (args.target === parentUser || args.target === run.parentSessionKey) {
-          return true; // This is progress - reset iteration budget
+          return true;
         }
       }
-      return false; // Not progress
+      return false;
     };
 
     // Context ceiling for subagents — same hard threshold as main agent
@@ -178,6 +208,8 @@ export class SubAgentManager {
       undefined, // systemPromptTiers
       onProgress,
       sendContextCeiling,
+      undefined, // hasPendingMessage
+      abortSignal,
     );
 
     if (timeoutSeconds > 0) {
@@ -217,8 +249,9 @@ export class SubAgentManager {
   /**
    * Kill a running sub-agent.
    *
-   * Sets a cancellation flag that InferenceLoop checks between tool calls.
-   * Immediately updates run status to 'killed'.
+   * Sets a cancellation flag, aborts in-flight API requests via AbortController,
+   * and clears any pending timeout. The InferenceLoop exits at the next
+   * cancellation check or immediately if mid-request.
    *
    * @param target  runId or sessionKey of the run to kill.
    * @returns       true if a running sub-agent was killed, false otherwise.
@@ -228,9 +261,7 @@ export class SubAgentManager {
     if (!run) return false;
     if (run.status !== 'running') return false;
 
-    this.cancelledRuns.add(run.runId);
-    run.status = 'killed';
-    run.endedAt = Date.now();
+    this.cancelRun(run.runId, 'killed');
 
     console.log(`[${SOURCE}] killed sub-agent ${run.runId} (${run.label})`);
     return true;
@@ -257,6 +288,51 @@ export class SubAgentManager {
     return undefined;
   }
 
+  // ─── Private: cancelRun ──────────────────────────────────────────────────────
+
+  /**
+   * Cancel a run — shared logic for kill() and timeout.
+   * Sets the cancellation flag, aborts in-flight requests, clears timeout,
+   * and updates run status.
+   */
+  private cancelRun(runId: string, status: 'killed' | 'timeout', error?: string): void {
+    const run = this.runs.get(runId);
+    if (!run) return;
+
+    // Mark as cancelled so isCancelled() returns true
+    this.cancelledRuns.add(runId);
+
+    // Abort in-flight API request
+    const controller = this.abortControllers.get(runId);
+    if (controller && !controller.signal.aborted) {
+      controller.abort();
+    }
+
+    // Clear timeout handle if it exists (prevents double-fire)
+    const timeout = this.timeoutHandles.get(runId);
+    if (timeout) {
+      clearTimeout(timeout);
+      this.timeoutHandles.delete(runId);
+    }
+
+    // Update run state
+    run.status = status;
+    run.endedAt = run.endedAt ?? Date.now();
+    if (error) run.error = error;
+  }
+
+  /**
+   * Clean up controller/timeout maps after a run finishes (any terminal state).
+   */
+  private cleanupRun(runId: string): void {
+    this.abortControllers.delete(runId);
+    const timeout = this.timeoutHandles.get(runId);
+    if (timeout) {
+      clearTimeout(timeout);
+      this.timeoutHandles.delete(runId);
+    }
+  }
+
   // ─── Private: runAgent ───────────────────────────────────────────────────────
 
   /**
@@ -264,11 +340,32 @@ export class SubAgentManager {
    * Called fire-and-forget from spawn(). All errors are caught and turned into
    * terminal run states — they never propagate to the caller.
    */
-  private async runAgent(run: SubAgentRun, config: SubAgentConfig): Promise<void> {
+  private async runAgent(
+    run: SubAgentRun,
+    config: SubAgentConfig,
+    abortController: AbortController,
+  ): Promise<void> {
     const timeoutMs =
       (config.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS) > 0
         ? (config.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS) * 1000
         : 0;
+
+    // Set up timeout that actually cancels the run
+    if (timeoutMs > 0) {
+      const handle = setTimeout(() => {
+        if (run.status !== 'running') return; // Already finished
+        console.warn(
+          `[${SOURCE}] sub-agent ${run.runId} (${run.label}) timed out after ` +
+          `${config.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS}s`,
+        );
+        this.cancelRun(
+          run.runId,
+          'timeout',
+          `Timed out after ${config.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS}s`,
+        );
+      }, timeoutMs);
+      this.timeoutHandles.set(run.runId, handle);
+    }
 
     try {
       // ── 1. Create session ──────────────────────────────────────────────────
@@ -291,18 +388,41 @@ export class SubAgentManager {
         content: run.task,
       });
 
-      // ── 4. Run inference loop with optional timeout ────────────────────────
+      // ── 4. Run inference loop ──────────────────────────────────────────────
       const loop = new InferenceLoop();
       const isCancelled = () => this.cancelledRuns.has(run.runId);
 
-      // Context ceiling for subagents — same hard threshold as main agent
+      // Progress callback with hard cap to prevent infinite loops
+      const hardCap = this.agentConfig.maxToolIterations * PROGRESS_HARD_CAP_MULTIPLIER;
+      let totalIterations = 0;
+      const onProgress = (toolName: string, args: any): boolean => {
+        totalIterations++;
+        if (totalIterations >= hardCap) {
+          console.warn(
+            `[${SOURCE}] sub-agent ${run.runId} hit hard iteration cap (${hardCap}) — ` +
+            `no more progress resets`,
+          );
+          return false; // Stop resetting
+        }
+
+        // Detect message tool calls to parent session (progress reporting)
+        if (toolName === 'message' && args.action === 'send' && args.target) {
+          const parentUser = run.parentSessionKey.split(':').pop();
+          if (args.target === parentUser || args.target === run.parentSessionKey) {
+            return true; // This is progress — reset iteration budget
+          }
+        }
+        return false;
+      };
+
+      // Context ceiling for subagents
       const spawnHardThreshold = Math.min(this.agentConfig.compactionThreshold + 0.1, 0.95);
       const spawnContextCeiling: import('../tools/inference-loop.js').ContextCeilingOptions = {
         ceiling: Math.floor(this.agentConfig.contextWindow * spawnHardThreshold),
         instructions: this.agentConfig.compactionInstructions,
       };
 
-      const inferencePromise = loop.run(
+      const result = await loop.run(
         run.sessionKey,
         run.model,
         this.sessionManager,
@@ -314,32 +434,22 @@ export class SubAgentManager {
           bus: this.bus,
         },
         this.agentConfig.maxToolIterations,
-        false, // no streaming for sub-agents (output goes to session, not a channel)
+        false, // no streaming for sub-agents
         isCancelled,
         undefined, // systemPromptTiers
-        undefined, // onProgress
+        onProgress,
         spawnContextCeiling,
+        undefined, // hasPendingMessage
+        abortController.signal,
       );
 
-      let result: string;
-      if (timeoutMs > 0) {
-        const timeoutPromise = new Promise<never>((_, reject) =>
-          setTimeout(
-            () => reject(new Error('__subagent_timeout__')),
-            timeoutMs,
-          ),
-        );
-        result = await Promise.race([inferencePromise, timeoutPromise]);
-      } else {
-        result = await inferencePromise;
-      }
-
       // ── 5. Handle cancellation that occurred mid-loop ──────────────────────
-      // If the loop exited early due to cancellation, run.status is already 'killed'
       if (this.cancelledRuns.has(run.runId)) {
-        // Status already set by kill() — don't override
-        run.endedAt = run.endedAt ?? Date.now();
-        // No announcement for killed runs (kill() is intentional, not a failure)
+        // Status already set by cancelRun() — don't override
+        // Announce timeout (but not kill — kill is intentional)
+        if (run.status === 'timeout') {
+          this.announceToParent(run);
+        }
         return;
       }
 
@@ -358,27 +468,39 @@ export class SubAgentManager {
       const errMsg = err instanceof Error ? err.message : String(err);
 
       if (this.cancelledRuns.has(run.runId)) {
-        // Already killed — status set by kill()
-        run.endedAt = run.endedAt ?? Date.now();
+        // Already cancelled — status set by cancelRun()
+        // Announce timeout (but not kill)
+        if (run.status === 'timeout') {
+          this.announceToParent(run);
+        }
         return;
       }
 
-      if (errMsg === '__subagent_timeout__') {
-        run.status = 'timeout';
-        run.error = `Timed out after ${(config.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS)}s`;
-      } else {
-        run.status = 'failed';
-        run.error = errMsg;
+      // Abort errors from our own AbortController are cancellations, not failures
+      if (
+        abortController.signal.aborted ||
+        (err instanceof Error && (err.name === 'AbortError' || errMsg.includes('aborted')))
+      ) {
+        if (run.status === 'running') {
+          run.status = 'killed';
+          run.endedAt = Date.now();
+        }
+        return;
       }
 
+      run.status = 'failed';
+      run.error = errMsg;
       run.endedAt = Date.now();
+
       console.error(
         `[${SOURCE}] sub-agent ${run.runId} (${run.label}) ${run.status}: ${run.error}`,
       );
 
       this.announceToParent(run);
     } finally {
-      // ── 7. Optional cleanup ────────────────────────────────────────────────
+      // ── 7. Cleanup ─────────────────────────────────────────────────────────
+      this.cleanupRun(run.runId);
+
       if (config.cleanup === 'delete') {
         try {
           this.sessionManager.archive(run.sessionKey);
@@ -392,12 +514,12 @@ export class SubAgentManager {
   // ─── Private: announceToParent ───────────────────────────────────────────────
 
   /**
-   * Send a completion message to the parent session via the appropriate channel.
-   * This uses the message tool to send via channel plugins (Telegram, browser, etc.)
-   * rather than directly injecting into session history.
-   * 
-   * The message includes metadata to identify it as subagent-sourced and allow
-   * channel-specific styling/filtering.
+   * Send a completion message to the parent session via the event bus.
+   *
+   * Uses parseSessionKey() to extract channel and target from the parent
+   * session key, supporting all known formats.
+   *
+   * Falls back to session injection if bus delivery fails.
    */
   private async announceToParent(run: SubAgentRun): Promise<void> {
     let content: string;
@@ -422,39 +544,30 @@ export class SubAgentManager {
     }
 
     try {
-      // Parse parent session key to extract channel and target
-      // Format: "main:<channel>:<userId>" or "agent:main:<channel>:<userId>"
-      const sessionParts = run.parentSessionKey.split(':');
-      let channel: string;
-      let target: string;
+      const parsed = parseSessionKey(run.parentSessionKey);
 
-      if (sessionParts.length >= 3) {
-        // Handle both "main:telegram:123" and "agent:main:telegram:123" formats
-        const channelIndex = sessionParts.length === 3 ? 1 : 2;
-        const targetIndex = sessionParts.length === 3 ? 2 : 3;
-        
-        channel = sessionParts[channelIndex];
-        target = sessionParts[targetIndex];
-      } else {
-        console.error(
-          `[${SOURCE}] invalid parent session key format: ${run.parentSessionKey}`,
+      if (!parsed.channel || !parsed.target) {
+        console.warn(
+          `[${SOURCE}] cannot route announcement — session key "${run.parentSessionKey}" ` +
+          `has no channel/target (prefix: ${parsed.prefix})`,
         );
+        this.fallbackToSessionInjection(run, content, icon);
         return;
       }
 
       // Emit via bus — channel plugin handles the actual send,
       // and relay subscriptions fire for cross-bot communication.
       const fullMessage = `${icon} ${content}`;
-      const sessionKey = `${channel}:${target}`;
+      const sessionKey = `${parsed.channel}:${parsed.target}`;
       const evt = new MessageSendEvent(
-        channel, target, fullMessage, undefined, undefined,
+        parsed.channel, parsed.target, fullMessage, undefined, undefined,
         SOURCE, sessionKey,
       );
       (evt as any).silent = true; // Don't send notification sound
       await this.bus.emit(evt);
 
       console.log(
-        `[${SOURCE}] announced sub-agent ${run.runId} result via bus → ${channel}:${target}`,
+        `[${SOURCE}] announced sub-agent ${run.runId} result via bus → ${parsed.channel}:${parsed.target}`,
       );
     } catch (err) {
       // Non-fatal — if channel send fails, fall back to session injection
@@ -462,10 +575,7 @@ export class SubAgentManager {
         `[${SOURCE}] failed to announce via channel, falling back to session injection:`,
         err,
       );
-      const fullContent = content.includes('✅') || content.includes('❌') || content.includes('⏰') 
-        ? content 
-        : `[Sub-agent "${run.label}"] ${content}`;
-      this.fallbackToSessionInjection(run, fullContent);
+      this.fallbackToSessionInjection(run, content, icon);
     }
   }
 

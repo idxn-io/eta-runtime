@@ -27,6 +27,7 @@
 import type { EventBus } from '../core/event-bus.js';
 import { MessageReceivedEvent, MessageSendEvent, ErrorEvent, InferenceCancelledEvent } from '../core/event-types.js';
 import type { ContentPart } from '../core/event-types.js';
+import { parseSessionKey } from '../core/session-key.js';
 import { repairHistory } from '../sessions/repair.js';
 import { ContextOverflowError } from '../providers/index.js';
 import type { ModelRouter } from '../providers/index.js';
@@ -101,11 +102,9 @@ export class AgentRuntime {
     this.repairSession(sessionKey);
 
     // Emit cancellation event so channel plugins can clear streaming/progress state.
-    const parts = sessionKey.split(':');
-    const channel = parts[1] ?? '';
-    const userId = parts[2] ?? '';
+    const parsed = parseSessionKey(sessionKey);
     this.bus.emitSync(
-      new InferenceCancelledEvent(channel, userId, SOURCE, sessionKey),
+      new InferenceCancelledEvent(parsed.channel ?? '', parsed.target ?? '', SOURCE, sessionKey),
     );
 
     return true;

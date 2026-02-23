@@ -42,3 +42,7 @@ export type {
 } from './event-types.js';
 
 export { messageToText } from './event-types.js';
+
+// ─── Session Key Parser ───────────────────────────────────────────────────────
+export { parseSessionKey } from './session-key.js';
+export type { ParsedSessionKey } from './session-key.js';

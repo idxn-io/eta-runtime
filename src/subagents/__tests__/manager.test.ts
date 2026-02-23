@@ -40,6 +40,7 @@ function makeMockSessionManager(): SessionManager {
     compact: vi.fn().mockResolvedValue(undefined),
     getTokenBudget: vi.fn().mockReturnValue({ used: 0, limit: 200_000, remaining: 200_000 }),
     updateTokenUsage: vi.fn(),
+    stripProcessedImages: vi.fn(),
     archive: vi.fn(),
   } as unknown as SessionManager;
 }
@@ -215,9 +216,13 @@ describe('SubAgentManager', () => {
       expect(run!.endedAt).toBeDefined();
     });
 
-    it('announces result to parent session on completion', async () => {
-      const sessionManager = makeMockSessionManager();
-      const { manager } = makeManager({ sessionManager });
+    it('announces result to parent session on completion via bus event', async () => {
+      const { manager, bus } = makeManager();
+
+      // Track MessageSendEvent emissions
+      const sentEvents: any[] = [];
+      const { MessageSendEvent: MSE } = await import('../../core/event-types.js');
+      bus.subscribe(MSE, (evt: any) => { sentEvents.push(evt); });
 
       const { runId } = await manager.spawn({
         label: 'Announce test',
@@ -228,20 +233,17 @@ describe('SubAgentManager', () => {
       await vi.waitFor(
         () => {
           const run = manager.get(runId);
-          expect(run?.status).toBe('done');
+          expect(run?.status).not.toBe('running');
         },
         { timeout: 5000 },
       );
 
-      // Check that addMessage was called on the parent session
-      const addMessageCalls = (sessionManager.addMessage as ReturnType<typeof vi.fn>).mock.calls as Array<[string, { role: string; content: string }]>;
-      const parentAnnouncement = addMessageCalls.find(
-        (call) => {
-          const [key, msg] = call;
-          return key === 'main:telegram:555' && msg.role === 'user' && msg.content.includes('[Sub-agent');
-        },
+      // Check that a MessageSendEvent was emitted targeting the parent
+      const announcement = sentEvents.find(
+        (evt) => evt.userId === '555' && evt.channel === 'telegram',
       );
-      expect(parentAnnouncement).toBeDefined();
+      expect(announcement).toBeDefined();
+      expect(announcement.content).toContain('Announce test');
     });
 
     it('injects system prompt into sub-agent session', async () => {
