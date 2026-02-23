@@ -288,6 +288,30 @@ export class SubAgentManager {
     return undefined;
   }
 
+  // ─── waitForCompletion() ────────────────────────────────────────────────────
+
+  /**
+   * Wait for a sub-agent run to reach a terminal state (done/failed/killed/timeout).
+   * Polls the run status at 500ms intervals.
+   *
+   * @param runId       The run to wait for.
+   * @param timeoutMs   Max time to wait (default: 60s). Returns null on timeout.
+   * @returns           The completed run, or null if wait timed out.
+   */
+  async waitForCompletion(runId: string, timeoutMs: number = 60_000): Promise<SubAgentRun | null> {
+    const deadline = Date.now() + timeoutMs;
+    const pollMs = 500;
+
+    while (Date.now() < deadline) {
+      const run = this.runs.get(runId);
+      if (!run) return null;
+      if (run.status !== 'running') return run;
+      await new Promise((resolve) => setTimeout(resolve, pollMs));
+    }
+
+    return null; // Timed out waiting
+  }
+
   // ─── Private: cancelRun ──────────────────────────────────────────────────────
 
   /**

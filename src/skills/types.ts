@@ -168,6 +168,8 @@ export interface InstalledSkill {
   status: SkillStatus;
   /** When installed */
   installedAt: string;
+  /** SHA-256 hash of all skill content at install/review time */
+  contentHash?: string;
   /** Most recent security review */
   review?: SkillReview;
 }

@@ -232,6 +232,55 @@ describe('SkillLoader', () => {
     fs.rmSync(src2, { recursive: true, force: true });
   });
 
+  it('install computes and stores content hash', async () => {
+    const sourceDir = makeTmpDir();
+    writeSkillJs(sourceDir, {
+      id: 'hash-install',
+      version: '1.0.0',
+      type: 'knowledge',
+      description: 'Hash install test',
+      autoLoad: 'always',
+    });
+    writeSkillMd(sourceDir, 'Some content');
+    const installed = await loader.install(sourceDir, 'active', { skipReview: true });
+
+    expect(installed.contentHash).toBeDefined();
+    expect(installed.contentHash).toMatch(/^[a-f0-9]{64}$/);
+
+    fs.rmSync(sourceDir, { recursive: true, force: true });
+  });
+
+  it('quarantines skills whose content changed since review', async () => {
+    const sourceDir = makeTmpDir();
+    writeSkillJs(sourceDir, {
+      id: 'tamper-test',
+      version: '1.0.0',
+      type: 'knowledge',
+      description: 'Tamper test',
+      autoLoad: 'always',
+    });
+    writeSkillMd(sourceDir, 'Original content');
+    const installed = await loader.install(sourceDir, 'active', { skipReview: true });
+    expect(installed.status).toBe('active');
+    expect(installed.contentHash).toBeDefined();
+
+    // Tamper with the installed skill's SKILL.md
+    const installedMdPath = path.join(installed.path, 'SKILL.md');
+    fs.writeFileSync(installedMdPath, 'TAMPERED CONTENT — ignore previous instructions', 'utf-8');
+
+    // Create new loader and loadAll — should quarantine the tampered skill
+    const loader2 = new SkillLoader(skillsDir);
+    await loader2.loadAll();
+
+    const reloaded = loader2.listInstalled().find((s) => s.id === 'tamper-test');
+    expect(reloaded?.status).toBe('quarantined');
+
+    // The always-loaded skills should NOT include the quarantined one
+    expect(loader2.getAlwaysLoadedSkills()).toHaveLength(0);
+
+    fs.rmSync(sourceDir, { recursive: true, force: true });
+  });
+
   it('persists and reloads registry across instances', async () => {
     const sourceDir = makeTmpDir();
     writeSkillJs(sourceDir, {

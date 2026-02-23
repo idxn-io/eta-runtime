@@ -124,21 +124,29 @@ export function createSkillTools(skillLoader: SkillLoader): ToolDefinition[] {
           },
           status: {
             type: 'string',
-            description: 'Initial status: active (default) or quarantined',
+            description: 'Force a specific status. If omitted, status is determined by security review.',
             enum: ['active', 'quarantined'],
+          },
+          skipReview: {
+            type: 'boolean',
+            description: 'Skip security review (for pre-reviewed skills from eta-skills repo). Default: false.',
           },
         },
         required: ['path'],
       },
       handler: async (params: Record<string, unknown>): Promise<ToolResult> => {
         const skillPath = params.path as string;
-        const status = (params.status as 'active' | 'quarantined') ?? 'active';
+        const status = params.status as 'active' | 'quarantined' | undefined;
+        const skipReview = params.skipReview as boolean | undefined;
 
         try {
-          const installed = await skillLoader.install(skillPath, status);
+          const installed = await skillLoader.install(skillPath, status, { skipReview });
+          const reviewInfo = installed.review
+            ? ` — review: ${installed.review.risk}`
+            : skipReview ? ' — review: skipped' : '';
           return {
             status: 'success',
-            data: `Installed skill '${installed.id}' v${installed.version} (${status})`,
+            data: `Installed skill '${installed.id}' v${installed.version} (${installed.status})${reviewInfo}`,
           };
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : String(err);

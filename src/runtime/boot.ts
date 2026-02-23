@@ -284,6 +284,10 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
 
   const { SkillLoader, createSkillTools } = await import('../skills/index.js');
   const skillLoader = new SkillLoader(skillsDir);
+
+  // Wire sub-agent manager for LLM security reviews (Stage 2)
+  skillLoader.setSubAgentManager(subAgentManager);
+
   await skillLoader.loadAll(toolRegistry);
 
   // Wire skill loader into context builder for SKILL.md injection

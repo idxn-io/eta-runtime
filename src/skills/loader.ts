@@ -33,6 +33,9 @@ import type {
 } from './types.js';
 import type { ToolDefinition, ToolResult, ToolContext } from '../tools/types.js';
 import type { ToolRegistry } from '../tools/registry.js';
+import type { SubAgentManager } from '../subagents/manager.js';
+import { regexScan, fullReview } from './reviewer.js';
+import type { ReviewRisk } from './types.js';
 
 const SOURCE = 'skill-loader';
 
@@ -49,11 +52,21 @@ export class SkillLoader {
   private readonly skillContent = new Map<string, string>();
   /** Tool names registered by each skill (for cleanup on unload) */
   private readonly registeredTools = new Map<string, string[]>();
+  /** Sub-agent manager for LLM security reviews (optional — Stage 2 skipped if not set) */
+  private subAgentManager?: SubAgentManager;
 
   constructor(skillsDir: string) {
     this.skillsDir = skillsDir;
     this.manifestPath = path.join(skillsDir, 'manifest.json');
     this.registry = this.loadRegistry();
+  }
+
+  /**
+   * Set the sub-agent manager for LLM-based security reviews (Stage 2).
+   * If not set, only the regex scanner (Stage 1) runs during install.
+   */
+  setSubAgentManager(manager: SubAgentManager): void {
+    this.subAgentManager = manager;
   }
 
   // ─── Registry Persistence ─────────────────────────────────────────────────
@@ -80,14 +93,30 @@ export class SkillLoader {
   /**
    * Load all active skills from disk. Called once during boot.
    * Reads each skill's manifest and SKILL.md, registers tools.
+   * Verifies content hashes — quarantines skills whose files changed since review.
    */
   async loadAll(toolRegistry?: ToolRegistry): Promise<void> {
     const activeSkills = Object.values(this.registry.skills).filter(
       (s) => s.status === 'active',
     );
 
+    let quarantined = 0;
     for (const installed of activeSkills) {
       try {
+        // Verify content hash if one exists
+        if (installed.contentHash && fs.existsSync(installed.path)) {
+          const currentHash = this.computeContentHash(installed.path);
+          if (currentHash !== installed.contentHash) {
+            console.warn(
+              `[${SOURCE}] skill '${installed.id}' content changed since review — quarantining`,
+            );
+            installed.status = 'quarantined';
+            this.saveRegistry();
+            quarantined++;
+            continue;
+          }
+        }
+
         await this.loadSkill(installed, toolRegistry);
       } catch (err) {
         console.warn(`[${SOURCE}] failed to load skill '${installed.id}':`, err);
@@ -95,7 +124,8 @@ export class SkillLoader {
     }
 
     console.log(
-      `[${SOURCE}] loaded ${this.manifests.size}/${activeSkills.length} active skills`,
+      `[${SOURCE}] loaded ${this.manifests.size}/${activeSkills.length} active skills` +
+      (quarantined > 0 ? ` (${quarantined} quarantined for content change)` : ''),
     );
   }
 
@@ -290,11 +320,17 @@ export class SkillLoader {
   /**
    * Install a skill from a directory path.
    *
-   * Copies the skill to the skills directory, loads its manifest,
-   * and adds it to the registry. Does NOT run security review —
-   * that should be done before calling install().
+   * Copies the skill to the skills directory, computes a content hash,
+   * runs the security review pipeline, and registers in the manifest.
+   *
+   * If skipReview is true, skips the review pipeline (for pre-reviewed
+   * skills from the eta-skills repo with known-good hashes).
    */
-  async install(sourcePath: string, status: SkillStatus = 'active'): Promise<InstalledSkill> {
+  async install(
+    sourcePath: string,
+    status?: SkillStatus,
+    options?: { skipReview?: boolean },
+  ): Promise<InstalledSkill> {
     // Load manifest from source
     const manifestPath = path.join(sourcePath, 'skill.js');
     if (!fs.existsSync(manifestPath)) {
@@ -318,25 +354,114 @@ export class SkillLoader {
 
     this.copyDir(sourcePath, targetDir);
 
+    // Compute content hash
+    const contentHash = this.computeContentHash(targetDir);
+
+    // Run security review unless skipped
+    let review: SkillReview | undefined;
+    let finalStatus = status ?? 'active';
+
+    if (!options?.skipReview) {
+      // Gather all text content for review
+      const allContent = this.gatherSkillContent(targetDir);
+
+      if (this.subAgentManager) {
+        // Full two-stage review
+        const result = await fullReview(allContent, this.subAgentManager);
+        finalStatus = status ?? result.recommendation;
+
+        const regexFindings = result.regexResult.findings
+          .map((f) => `[${f.severity.toUpperCase()}] ${f.description}`)
+          .join('\n');
+
+        review = {
+          skillId: manifest.id,
+          version: manifest.version,
+          contentHash,
+          reviewedAt: new Date().toISOString(),
+          risk: result.finalRisk,
+          findings: `## Regex Scanner (Stage 1)\nRisk: ${result.regexResult.risk}\n${regexFindings || 'No findings.'}\n\n## LLM Review (Stage 2)\n${result.llmResult.findings}`,
+        };
+      } else {
+        // Stage 1 only (no subagent manager available)
+        const regexResult = regexScan(allContent);
+        console.log(`[${SOURCE}] Stage 1 only (no LLM): ${regexResult.risk} — ${regexResult.findings.length} findings`);
+
+        // Without LLM review, be more cautious: quarantine anything medium+
+        if (!status && (regexResult.risk === 'high' || regexResult.risk === 'critical')) {
+          finalStatus = 'quarantined';
+        }
+
+        const regexFindings = regexResult.findings
+          .map((f) => `[${f.severity.toUpperCase()}] ${f.description}`)
+          .join('\n');
+
+        review = {
+          skillId: manifest.id,
+          version: manifest.version,
+          contentHash,
+          reviewedAt: new Date().toISOString(),
+          risk: regexResult.risk,
+          findings: `## Regex Scanner (Stage 1 only — LLM review unavailable)\nRisk: ${regexResult.risk}\n${regexFindings || 'No findings.'}`,
+        };
+      }
+    }
+
     // Register in manifest
     const installed: InstalledSkill = {
       id: manifest.id,
       version: manifest.version,
       path: targetDir,
-      status,
+      status: finalStatus,
       installedAt: new Date().toISOString(),
+      contentHash,
+      review,
     };
 
     this.registry.skills[manifest.id] = installed;
     this.saveRegistry();
 
+    // Also persist review to .reviews/ if we have one
+    if (review) {
+      const reviewDir = path.join(this.skillsDir, '.reviews');
+      fs.mkdirSync(reviewDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(reviewDir, `${manifest.id}@${manifest.version}.json`),
+        JSON.stringify(review, null, 2),
+        'utf-8',
+      );
+    }
+
     // If active, load it
-    if (status === 'active') {
+    if (finalStatus === 'active') {
       await this.loadSkill(installed);
     }
 
-    console.log(`[${SOURCE}] installed skill '${manifest.id}' v${manifest.version} (${status})`);
+    console.log(`[${SOURCE}] installed skill '${manifest.id}' v${manifest.version} (${finalStatus})${review ? ` — review: ${review.risk}` : ''}`);
     return installed;
+  }
+
+  /**
+   * Gather all text content from a skill directory for review.
+   * Reads SKILL.md, skill.js, and any script files.
+   */
+  private gatherSkillContent(skillDir: string): string {
+    const parts: string[] = [];
+    const files = this.walkFiles(skillDir).sort();
+    for (const file of files) {
+      const ext = path.extname(file).toLowerCase();
+      // Only review text files
+      if (['.md', '.js', '.ts', '.sh', '.py', '.json', '.yaml', '.yml', '.txt'].includes(ext)) {
+        try {
+          const content = fs.readFileSync(file, 'utf-8');
+          const relPath = path.relative(skillDir, file);
+          parts.push(`--- ${relPath} ---\n${content}`);
+        } catch {
+          // Skip unreadable files
+        }
+      }
+    }
+    return parts.join('\n\n');
   }
 
   /**

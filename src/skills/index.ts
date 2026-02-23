@@ -7,6 +7,8 @@
 export { SkillLoader } from './loader.js';
 export type { SkillContextEntry } from './loader.js';
 export { createSkillTools } from './tools.js';
+export { regexScan, llmReview, fullReview } from './reviewer.js';
+export type { RegexScanResult, FullReviewResult } from './reviewer.js';
 export type {
   SkillManifest,
   SkillType,
