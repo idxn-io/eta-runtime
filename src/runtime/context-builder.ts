@@ -354,6 +354,12 @@ export class ContextBuilder {
       `Token budget: ${budget.used} used / ${budget.limit} total | system prompt budget: ${systemBudget} tokens`,
     ];
 
+    // ── Temporal context — session age, last activity, boot count ──────────
+    const temporal = this.buildTemporalContext(sessionKey, sessionManager, now);
+    if (temporal) {
+      lines.push(temporal);
+    }
+
     // Surface channel failures so the agent can investigate and recover
     if (this.failures.length > 0) {
       lines.push('');
@@ -484,6 +490,113 @@ export class ContextBuilder {
         .join('');
     }
     return '';
+  }
+
+  // ─── Temporal Context ────────────────────────────────────────────────────────
+
+  /** Path to the boot counter file (persists across sessions/restarts) */
+  private get bootCounterPath(): string {
+    return path.join(path.dirname(this.config.workspaceDir), 'sessions', '.boot-counter.json');
+  }
+
+  /**
+   * Read and increment the boot counter for a session key.
+   * Returns the current count (after increment).
+   *
+   * Counter file format: { "session:key": number, ... }
+   * Incremented once per process boot via a Set guard (not per prompt build).
+   */
+  private static readonly bootCountedSessions = new Set<string>();
+
+  private getBootCount(sessionKey: string): number {
+    const counterPath = this.bootCounterPath;
+    let counters: Record<string, number> = {};
+
+    try {
+      const raw = fs.readFileSync(counterPath, 'utf-8');
+      counters = JSON.parse(raw) as Record<string, number>;
+    } catch {
+      // File doesn't exist yet or is corrupt — start fresh
+    }
+
+    const current = counters[sessionKey] ?? 0;
+
+    // Increment once per process lifecycle (not per prompt build)
+    if (!ContextBuilder.bootCountedSessions.has(sessionKey)) {
+      ContextBuilder.bootCountedSessions.add(sessionKey);
+      counters[sessionKey] = current + 1;
+      try {
+        fs.writeFileSync(counterPath, JSON.stringify(counters, null, 2), 'utf-8');
+      } catch (err) {
+        console.warn(`[${SOURCE}] failed to write boot counter: ${String(err)}`);
+      }
+      return current + 1;
+    }
+
+    return counters[sessionKey] ?? current;
+  }
+
+  /**
+   * Format a duration in milliseconds to a human-friendly string.
+   * e.g. "2h 15m" or "3d 4h" or "45m" or "< 1m"
+   */
+  private formatDuration(ms: number): string {
+    if (ms < 60_000) return '< 1m';
+    const minutes = Math.floor(ms / 60_000);
+    const hours = Math.floor(minutes / 60);
+    const days = Math.floor(hours / 24);
+
+    if (days > 0) {
+      const remainHours = hours % 24;
+      return remainHours > 0 ? `${days}d ${remainHours}h` : `${days}d`;
+    }
+    if (hours > 0) {
+      const remainMin = minutes % 60;
+      return remainMin > 0 ? `${hours}h ${remainMin}m` : `${hours}h`;
+    }
+    return `${minutes}m`;
+  }
+
+  /**
+   * Build temporal context: session age, time since last activity, boot count.
+   * Returns a compact string for injection into the runtime block, or null.
+   */
+  private buildTemporalContext(
+    sessionKey: string,
+    sessionManager: SessionManager,
+    now: Date,
+  ): string | null {
+    // Read session history to get first and last message timestamps
+    const history = sessionManager.getHistory(sessionKey);
+    if (history.length === 0) {
+      // Brand new session — just show boot count
+      const bootCount = this.getBootCount(sessionKey);
+      return `Session: #${bootCount} (new session)`;
+    }
+
+    const firstMsg = history[0];
+    const lastMsg = history[history.length - 1];
+    const nowMs = now.getTime();
+
+    const sessionAge = nowMs - firstMsg.timestamp;
+    const sinceLastMessage = nowMs - lastMsg.timestamp;
+    const bootCount = this.getBootCount(sessionKey);
+    const messageCount = history.length;
+
+    const parts = [`Session: #${bootCount}`];
+
+    // Session age (how long since the first message in this session)
+    parts.push(`age=${this.formatDuration(sessionAge)}`);
+
+    // Time since last message (helps orient after gaps)
+    if (sinceLastMessage > 60_000) { // Only show if > 1 minute
+      parts.push(`last activity=${this.formatDuration(sinceLastMessage)} ago`);
+    }
+
+    // Message count in current session
+    parts.push(`${messageCount} messages`);
+
+    return parts.join(' | ');
   }
 
   // ─── Private Helpers ────────────────────────────────────────────────────────
