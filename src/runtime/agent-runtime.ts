@@ -153,6 +153,49 @@ export class AgentRuntime {
       // Fire-and-forget; errors handled inside handleMessage
       void this.handleMessage(event);
     });
+
+    // ── Record message-tool sends in target session ──────────────────────
+    // When a cron job or sub-agent uses the message tool to send to a chat,
+    // the sent message never enters the target chat's main session history.
+    // This means the main session loses context of what was said — and when
+    // someone replies, the agent has no idea what they're replying to.
+    //
+    // Fix: intercept MessageSendEvents from the message-tool and record them
+    // as assistant messages in the target chat's main session.
+    this.bus.subscribe(MessageSendEvent, (event) => {
+      if (event.source !== 'message-tool') return;
+
+      // Build the main session key for the target chat
+      const targetSessionKey = `main:${event.channel}:${event.userId}`;
+
+      // Only inject if this session already exists (don't create sessions
+      // just because a cron job sent a message to a chat we haven't opened)
+      if (!this.sessionExists(targetSessionKey)) return;
+
+      // Don't double-record: if the message tool was called from within the
+      // target session's own inference, the tool call is already in history
+      // (as a tool_use/tool_result pair). Only inject for cross-session sends
+      // (cron jobs, sub-agents, etc.).
+      const callerKey = (event as any).callerSessionKey as string | undefined;
+      const callerMainKey = callerKey
+        ? (callerKey.startsWith('main:') ? callerKey : `main:${callerKey}`)
+        : null;
+      if (callerMainKey === targetSessionKey) return;
+
+      // Record as an assistant message so the session has full context
+      try {
+        this.sessionManager.addMessage(targetSessionKey, {
+          role: 'assistant',
+          content: event.content,
+        });
+        console.log(
+          `[${SOURCE}] recorded message-tool send in ${targetSessionKey} (from ${callerMainKey ?? 'unknown session'})`,
+        );
+      } catch (err) {
+        // Non-fatal — session may have been cleaned up between the check and the write
+        console.error(`[${SOURCE}] failed to record message-tool send in ${targetSessionKey}:`, err);
+      }
+    });
   }
 
   // ─── Main Handler ───────────────────────────────────────────────────────────

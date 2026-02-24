@@ -182,6 +182,11 @@ export function createMessageTool(
             (evt as any).silent = silent;
             (evt as any).replyTo = replyTo;
             (evt as any).buttons = buttons;
+            // Attach the caller's session key so the runtime can determine
+            // whether this send came from the target session itself (in which
+            // case the tool call is already in history) or from an external
+            // session (cron, sub-agent) that needs cross-session injection.
+            (evt as any).callerSessionKey = context.sessionKey;
             context.bus.emit(evt);
 
             return {
