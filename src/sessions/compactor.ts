@@ -62,6 +62,19 @@ const ONE_LINER_WINDOW = 50;
 /** Model alias for cheap compaction calls (one-liners + narration) */
 const COMPACTION_MODEL = 'summary-default';
 
+/** Haiku 3.5 pricing (USD per token) — update if model changes */
+const PRICE_PER_INPUT_TOKEN = 0.80 / 1_000_000;   // $0.80/M
+const PRICE_PER_OUTPUT_TOKEN = 4.00 / 1_000_000;   // $4.00/M
+const PRICE_PER_CACHE_READ_TOKEN = 0.08 / 1_000_000; // $0.08/M
+
+/** Running cost tracker for a single compaction pass */
+interface CompactionCost {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  calls: number;
+}
+
 // ─── Compactor ────────────────────────────────────────────────────────────────
 
 export class Compactor {
@@ -119,7 +132,8 @@ export class Compactor {
     // This replaces the old "budget walk + summarize leftovers" for most cases.
     // The budget walk (Step 4) remains as a safety net.
 
-    const { narrative, oneLiners, fullFidelity } = await this.narrativeLayer(body, router);
+    const cost: CompactionCost = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, calls: 0 };
+    const { narrative, oneLiners, fullFidelity } = await this.narrativeLayer(body, router, cost);
 
     // ── Step 4: Budget walk (safety net) ────────────────────────────────────
     //
@@ -154,7 +168,7 @@ export class Compactor {
     const uncovered = fullFidelity.slice(0, fullFidelity.length - preserved.length);
     let fallbackSummary = '';
     if (uncovered.length > 0) {
-      fallbackSummary = await this.generateSummary(uncovered, router);
+      fallbackSummary = await this.generateSummary(uncovered, router, cost);
     }
 
     // ── Step 5: Reassemble ─────────────────────────────────────────────────
@@ -222,6 +236,24 @@ export class Compactor {
       ),
     );
 
+    // ── Cost logging ────────────────────────────────────────────────────────
+    if (cost.calls > 0) {
+      const inputCost = cost.inputTokens * PRICE_PER_INPUT_TOKEN;
+      const outputCost = cost.outputTokens * PRICE_PER_OUTPUT_TOKEN;
+      const cacheCost = cost.cacheReadTokens * PRICE_PER_CACHE_READ_TOKEN;
+      const totalCost = inputCost + outputCost + cacheCost;
+
+      console.log(
+        `[Compactor] session=${session.key} ` +
+        `calls=${cost.calls} ` +
+        `in=${cost.inputTokens} out=${cost.outputTokens} cache=${cost.cacheReadTokens} ` +
+        `cost=${totalCost.toFixed(4)} ` +
+        `(in=${inputCost.toFixed(4)} out=${outputCost.toFixed(4)}` +
+        `${cacheCost > 0 ? ` cache=${cacheCost.toFixed(4)}` : ''}) ` +
+        `removed=${result.removedCount} preserved=${result.preservedCount}`,
+      );
+    }
+
     return result;
   }
 
@@ -238,6 +270,7 @@ export class Compactor {
   private async narrativeLayer(
     body: SessionMessage[],
     router: ModelRouter,
+    cost: CompactionCost,
   ): Promise<{
     narrative: string | null;
     oneLiners: SessionMessage[];
@@ -254,7 +287,7 @@ export class Compactor {
     const fullFidelity = body.slice(recentStart);
 
     // Generate one-liners for the older messages
-    const oneLinerTexts = await this.generateOneLiners(olderMessages, router);
+    const oneLinerTexts = await this.generateOneLiners(olderMessages, router, cost);
 
     // Split one-liners: older ones get narrated, recent ones stay as-is
     let narrative: string | null = null;
@@ -264,7 +297,7 @@ export class Compactor {
       // Narrate the oldest one-liners into a story paragraph
       const toNarrate = oneLinerTexts.slice(0, oneLinerTexts.length - ONE_LINER_WINDOW);
       keptOneLiners = oneLinerTexts.slice(oneLinerTexts.length - ONE_LINER_WINDOW);
-      narrative = await this.generateNarrative(toNarrate, router);
+      narrative = await this.generateNarrative(toNarrate, router, cost);
     } else {
       keptOneLiners = oneLinerTexts;
     }
@@ -295,6 +328,7 @@ export class Compactor {
   private async generateOneLiners(
     messages: SessionMessage[],
     router: ModelRouter,
+    cost: CompactionCost,
   ): Promise<string[]> {
     // Build the conversation text for the model
     const conversationText = messages
@@ -314,6 +348,7 @@ export class Compactor {
         model: COMPACTION_MODEL,
         messages: [{ role: 'user', content: prompt }],
       });
+      this.trackCost(cost, result.usage);
       // Split into lines, filter empties
       return result.content.split('\n').filter((line: string) => line.trim().length > 0);
     } catch (err) {
@@ -339,6 +374,7 @@ export class Compactor {
   private async generateNarrative(
     oneLiners: string[],
     router: ModelRouter,
+    cost: CompactionCost,
   ): Promise<string> {
     const prompt =
       'Compose these conversation notes into a brief narrative paragraph.\n' +
@@ -352,6 +388,7 @@ export class Compactor {
         model: COMPACTION_MODEL,
         messages: [{ role: 'user', content: prompt }],
       });
+      this.trackCost(cost, result.usage);
       return result.content;
     } catch (err) {
       console.error('[Compactor] Narrative generation failed:', err);
@@ -446,6 +483,7 @@ export class Compactor {
   private async generateSummary(
     messages: SessionMessage[],
     router: ModelRouter,
+    cost: CompactionCost,
   ): Promise<string> {
     const conversationText = messages
       .map(m => `[${m.role.toUpperCase()}]: ${messageToText(m.content)}`)
@@ -461,10 +499,23 @@ export class Compactor {
         model: COMPACTION_MODEL,
         messages: [{ role: 'user', content: prompt }],
       });
+      this.trackCost(cost, result.usage);
       return result.content;
     } catch (err) {
       console.error('[Compactor] Summary generation failed:', err);
       return `[${messages.length} earlier messages — summary generation failed]`;
     }
+  }
+
+  // ─── Cost Tracking ────────────────────────────────────────────────────────────
+
+  private trackCost(
+    cost: CompactionCost,
+    usage: { inputTokens: number; outputTokens: number; cacheReadTokens?: number },
+  ): void {
+    cost.inputTokens += usage.inputTokens;
+    cost.outputTokens += usage.outputTokens;
+    cost.cacheReadTokens += usage.cacheReadTokens ?? 0;
+    cost.calls++;
   }
 }
