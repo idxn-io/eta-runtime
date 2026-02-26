@@ -148,10 +148,15 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
   }
 
   // Register summary-default → first configured provider's default model
-  const summaryModel = resolveSummaryModel(config);
-  if (summaryModel) {
-    modelRouter.registerAlias('summary-default', summaryModel.modelId, summaryModel.providerId);
-    console.log(`[boot] summary-default → ${summaryModel.modelId} (${summaryModel.providerId})`);
+  // Skip if explicitly defined in aliases config (user knows what they want)
+  if (!config.aliases?.['summary-default']) {
+    const summaryModel = resolveSummaryModel(config);
+    if (summaryModel) {
+      modelRouter.registerAlias('summary-default', summaryModel.modelId, summaryModel.providerId);
+      console.log(`[boot] summary-default → ${summaryModel.modelId} (${summaryModel.providerId})`);
+    }
+  } else {
+    console.log(`[boot] summary-default explicitly configured in aliases`);
   }
 
   // Register fallback chains from config.fallbacks

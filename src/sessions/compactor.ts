@@ -1,7 +1,7 @@
 /**
  * src/sessions/compactor.ts
  *
- * v3 compaction strategy for Eta sessions.
+ * v4 compaction strategy for Eta sessions.
  *
  * Key insight: In agent sessions, 90-95% of token usage is tool call/result
  * pairs (exec outputs, file reads, search results). The model processes these,
@@ -15,18 +15,28 @@
  * Fix: just drop the tool sequences. The model's text response that followed
  * already captured the meaningful output. No trace = no mimicry.
  *
+ * NEW (v4): Narrative layering — four-tier memory model inspired by how human
+ * memory actually works:
+ *   1. Full fidelity — recent window, complete messages
+ *   2. One-liners — "[Role] said X" attribution claims, cheap positional awareness
+ *   3. Narrative — one-liners composed into a story paragraph
+ *   4. Gone — dropped entirely
+ *
+ * Each layer compresses the one above it. Multi-party conversations that break
+ * flat compaction become one paragraph about what happened. The narrative tier
+ * captures *flow* — who influenced who, what changed — which flat summaries lose.
+ *
  * Strategy:
  * 1. Separate system prompt (first message if role=system)
  * 2. **Delete processed tool sequences** — once the model has responded
  *    with a text message after a tool sequence, the full tool I/O is removed.
  *    Only the model's text responses and user messages survive.
- * 3. Walk messages newest-to-oldest within the overhead-aware budget
- * 4. Summarise everything that didn't make the cut via a cheap model call
- * 5. Reassemble: [system?, summary, ...preserved]
- * 6. Emit SessionCompactedEvent
- *
- * Tool deletion is the primary compaction mechanism. The budget walk + summary
- * is a secondary safety net for long sessions.
+ * 3. **Narrative layering** — messages outside the recent window are reduced
+ *    to one-liners, then trailing one-liners are narrated into a story.
+ * 4. Walk messages newest-to-oldest within the overhead-aware budget
+ * 5. Summarise anything still over budget via a cheap model call (safety net)
+ * 6. Reassemble: [system?, narrative?, one-liners?, ...preserved]
+ * 7. Emit SessionCompactedEvent
  *
  * What NOT to do here:
  * - No significance scoring (M12)
@@ -40,6 +50,17 @@ import { SessionCompactedEvent } from './session-events.js';
 import { TokenEstimator } from './token-estimator.js';
 import type { Session, SessionMessage, SessionConfig, CompactionResult } from './types.js';
 import type { ModelRouter } from '../providers/index.js';
+
+// ─── Constants ────────────────────────────────────────────────────────────────
+
+/** How many messages to keep at full fidelity before one-lining the rest */
+const FULL_FIDELITY_WINDOW = 30;
+
+/** How many one-liners to keep before narrating them */
+const ONE_LINER_WINDOW = 50;
+
+/** Model alias for cheap compaction calls (one-liners + narration) */
+const COMPACTION_MODEL = 'summary-default';
 
 // ─── Compactor ────────────────────────────────────────────────────────────────
 
@@ -57,9 +78,9 @@ export class Compactor {
    * Compact a session in place.
    *
    * Mutates session.messages. After this call:
-   * - Processed tool pairs are replaced with lightweight stubs
-   * - Oldest messages beyond the budget are summarised
-   * - session.messages = [system?, summaryMsg?, ...preserved]
+   * - Processed tool pairs are deleted
+   * - Old messages are layered: narrative → one-liners → full fidelity
+   * - session.messages = [system?, narrative?, one-liners?, ...preserved]
    * - SessionCompactedEvent is emitted on the bus
    */
   async compact(session: Session, router: ModelRouter): Promise<CompactionResult> {
@@ -85,27 +106,25 @@ export class Compactor {
     const originalCount = body.length;
 
     // ── Step 2: Delete processed tool sequences ──────────────────────────────
-    //
-    // A "processed" tool sequence is:
-    //   assistant(toolCalls) → tool(toolResults) → ... → assistant(text, no toolCalls)
-    //                                                  or user (new turn)
-    //
-    // The final assistant text or next user message proves the model already
-    // consumed the tool results. The full tool I/O is DELETED — no stubs.
-    //
-    // v2 left stubs like "[Tool: exec(...) — N tokens compacted]" which the
-    // model learned to mimic, generating fake tool outputs as text instead of
-    // making real tool calls. Deleting entirely prevents this.
-    //
-    // We preserve the LAST tool sequence (the one the model might still be
-    // mid-processing) and all conversation messages.
 
     body = this.deleteProcessedTools(body);
 
-    // ── Step 3: Budget walk ─────────────────────────────────────────────────
+    // ── Step 3: Narrative layering ──────────────────────────────────────────
     //
-    // After tool collapsing, the message list is dramatically smaller.
-    // Now do the standard newest-to-oldest budget walk for any remaining excess.
+    // After tool deletion, what remains is mostly user/assistant text.
+    // Split into tiers:
+    //   - Recent window (last FULL_FIDELITY_WINDOW messages) → keep verbatim
+    //   - Everything before that → reduce to one-liners → narrate
+    //
+    // This replaces the old "budget walk + summarize leftovers" for most cases.
+    // The budget walk (Step 4) remains as a safety net.
+
+    const { narrative, oneLiners, fullFidelity } = await this.narrativeLayer(body, router);
+
+    // ── Step 4: Budget walk (safety net) ────────────────────────────────────
+    //
+    // If the full-fidelity window is still too large, trim it.
+    // This should rarely fire — narrative layering handles most cases.
 
     const overhead = session.metadata.systemPromptOverhead ?? 0;
     const availableForMessages = overhead > 0
@@ -113,23 +132,29 @@ export class Compactor {
       : this.config.contextWindow * 0.8;
     const recentBudget = Math.floor(availableForMessages * 0.5);
 
+    // Estimate tokens for narrative + one-liners prefix
+    const prefixTokens =
+      (narrative ? this.estimator.estimate(narrative) : 0) +
+      oneLiners.reduce((s, m) => s + m.tokenEstimate, 0);
+
+    const adjustedBudget = Math.max(recentBudget - prefixTokens, recentBudget * 0.3);
+
     const preserved: SessionMessage[] = [];
     let preservedTokens = 0;
 
-    for (let i = body.length - 1; i >= 0; i--) {
-      const msg = body[i];
-      if (preservedTokens + msg.tokenEstimate > recentBudget) break;
+    for (let i = fullFidelity.length - 1; i >= 0; i--) {
+      const msg = fullFidelity[i];
+      if (preservedTokens + msg.tokenEstimate > adjustedBudget) break;
       preserved.unshift(msg);
       preservedTokens += msg.tokenEstimate;
     }
 
-    const toSummarise = body.slice(0, body.length - preserved.length);
-
-    // ── Step 4: Generate summary if needed ──────────────────────────────────
-
-    let summaryText = '';
-    if (toSummarise.length > 0) {
-      summaryText = await this.generateSummary(toSummarise, router);
+    // Anything that didn't make the full-fidelity cut AND isn't already
+    // covered by narrative/one-liners gets a fallback summary
+    const uncovered = fullFidelity.slice(0, fullFidelity.length - preserved.length);
+    let fallbackSummary = '';
+    if (uncovered.length > 0) {
+      fallbackSummary = await this.generateSummary(uncovered, router);
     }
 
     // ── Step 5: Reassemble ─────────────────────────────────────────────────
@@ -137,17 +162,41 @@ export class Compactor {
     const rebuilt: SessionMessage[] = [];
     if (systemMessage !== undefined) rebuilt.push(systemMessage);
 
-    if (summaryText) {
-      const summaryMessage: SessionMessage = {
+    // Narrative layer — the "story so far"
+    if (narrative) {
+      rebuilt.push({
         id: crypto.randomUUID(),
         role: 'system',
-        content: `[Conversation summary — ${toSummarise.length} earlier messages compacted]\n\n${summaryText}`,
+        content: `[Conversation narrative — earlier messages]\n\n${narrative}`,
         timestamp: Date.now(),
-        tokenEstimate: this.estimator.estimate(summaryText),
-      };
-      rebuilt.push(summaryMessage);
+        tokenEstimate: this.estimator.estimate(narrative),
+      });
     }
 
+    // One-liner layer — recent positional awareness
+    if (oneLiners.length > 0) {
+      const oneLinerText = oneLiners.map(m => messageToText(m.content)).join('\n');
+      rebuilt.push({
+        id: crypto.randomUUID(),
+        role: 'system',
+        content: `[Recent conversation gist — ${oneLiners.length} messages]\n\n${oneLinerText}`,
+        timestamp: Date.now(),
+        tokenEstimate: this.estimator.estimate(oneLinerText),
+      });
+    }
+
+    // Fallback summary for anything that slipped through
+    if (fallbackSummary) {
+      rebuilt.push({
+        id: crypto.randomUUID(),
+        role: 'system',
+        content: `[Conversation summary — ${uncovered.length} messages compacted]\n\n${fallbackSummary}`,
+        timestamp: Date.now(),
+        tokenEstimate: this.estimator.estimate(fallbackSummary),
+      });
+    }
+
+    // Full fidelity — the recent window
     rebuilt.push(...preserved);
 
     // Mutate in place
@@ -156,6 +205,7 @@ export class Compactor {
     // ── Step 6: Emit event ──────────────────────────────────────────────────
 
     const removedCount = originalCount - preserved.length;
+    const summaryText = narrative || fallbackSummary || '';
     const result: CompactionResult = {
       summary: summaryText,
       removedCount,
@@ -173,6 +223,141 @@ export class Compactor {
     );
 
     return result;
+  }
+
+  // ─── Narrative Layering ──────────────────────────────────────────────────────
+
+  /**
+   * Split messages into three tiers and compress the older ones.
+   *
+   * Returns:
+   * - narrative: a story paragraph covering the oldest messages (or null)
+   * - oneLiners: system messages containing "[Role] said X" lines
+   * - fullFidelity: recent messages to keep verbatim
+   */
+  private async narrativeLayer(
+    body: SessionMessage[],
+    router: ModelRouter,
+  ): Promise<{
+    narrative: string | null;
+    oneLiners: SessionMessage[];
+    fullFidelity: SessionMessage[];
+  }> {
+    // Not enough messages to bother with layering
+    if (body.length <= FULL_FIDELITY_WINDOW) {
+      return { narrative: null, oneLiners: [], fullFidelity: body };
+    }
+
+    // Split: everything before the recent window needs compression
+    const recentStart = body.length - FULL_FIDELITY_WINDOW;
+    const olderMessages = body.slice(0, recentStart);
+    const fullFidelity = body.slice(recentStart);
+
+    // Generate one-liners for the older messages
+    const oneLinerTexts = await this.generateOneLiners(olderMessages, router);
+
+    // Split one-liners: older ones get narrated, recent ones stay as-is
+    let narrative: string | null = null;
+    let keptOneLiners: string[];
+
+    if (oneLinerTexts.length > ONE_LINER_WINDOW) {
+      // Narrate the oldest one-liners into a story paragraph
+      const toNarrate = oneLinerTexts.slice(0, oneLinerTexts.length - ONE_LINER_WINDOW);
+      keptOneLiners = oneLinerTexts.slice(oneLinerTexts.length - ONE_LINER_WINDOW);
+      narrative = await this.generateNarrative(toNarrate, router);
+    } else {
+      keptOneLiners = oneLinerTexts;
+    }
+
+    // Convert kept one-liners to SessionMessage format
+    const oneLinerMessages: SessionMessage[] = keptOneLiners.length > 0
+      ? [{
+          id: crypto.randomUUID(),
+          role: 'system' as const,
+          content: keptOneLiners.join('\n'),
+          timestamp: Date.now(),
+          tokenEstimate: this.estimator.estimate(keptOneLiners.join('\n')),
+        }]
+      : [];
+
+    return { narrative, oneLiners: oneLinerMessages, fullFidelity };
+  }
+
+  /**
+   * Reduce a batch of messages to one-liner attributions.
+   *
+   * Input:  Full messages
+   * Output: ["[User] Asked about the term sheet structure",
+   *          "[Assistant] Proposed 10% convertible note instead of revenue share", ...]
+   *
+   * Uses a cheap model (Haiku) for extraction.
+   */
+  private async generateOneLiners(
+    messages: SessionMessage[],
+    router: ModelRouter,
+  ): Promise<string[]> {
+    // Build the conversation text for the model
+    const conversationText = messages
+      .map(m => `[${m.role.toUpperCase()}]: ${messageToText(m.content)}`)
+      .join('\n\n');
+
+    const prompt =
+      'Reduce each message in this conversation to a single attribution line.\n' +
+      'Format: [Role] Core claim or action in one sentence.\n' +
+      'Preserve: who said what, key decisions, specific values/numbers, disagreements.\n' +
+      'Drop: filler, pleasantries, hedging, restated context.\n' +
+      'One line per message. No blank lines. No numbering.\n\n' +
+      conversationText;
+
+    try {
+      const result = await router.route({
+        model: COMPACTION_MODEL,
+        messages: [{ role: 'user', content: prompt }],
+      });
+      // Split into lines, filter empties
+      return result.content.split('\n').filter((line: string) => line.trim().length > 0);
+    } catch (err) {
+      console.error('[Compactor] One-liner generation failed:', err);
+      // Fallback: mechanical extraction (first 100 chars of each message)
+      return messages.map(m => {
+        const text = messageToText(m.content);
+        const truncated = text.length > 100 ? text.slice(0, 100) + '...' : text;
+        return `[${m.role.charAt(0).toUpperCase() + m.role.slice(1)}] ${truncated}`;
+      });
+    }
+  }
+
+  /**
+   * Compose a batch of one-liner attributions into a narrative paragraph.
+   *
+   * Input:  ["[User] Asked about X", "[Assistant] Proposed Y", ...]
+   * Output: "The conversation began with the user asking about X. The assistant
+   *          proposed Y, which led to a discussion about Z..."
+   *
+   * Uses a cheap model (Haiku) for composition.
+   */
+  private async generateNarrative(
+    oneLiners: string[],
+    router: ModelRouter,
+  ): Promise<string> {
+    const prompt =
+      'Compose these conversation notes into a brief narrative paragraph.\n' +
+      'Write it as a story of what happened — who said what, how the conversation flowed,\n' +
+      'what decisions were reached. Preserve specific values, names, and commitments.\n' +
+      'Keep it concise but complete. One or two paragraphs max.\n\n' +
+      oneLiners.join('\n');
+
+    try {
+      const result = await router.route({
+        model: COMPACTION_MODEL,
+        messages: [{ role: 'user', content: prompt }],
+      });
+      return result.content;
+    } catch (err) {
+      console.error('[Compactor] Narrative generation failed:', err);
+      // Fallback: just join the one-liners as-is
+      return oneLiners.join('\n');
+    }
   }
 
   // ─── Tool Deletion ───────────────────────────────────────────────────────────
@@ -199,16 +384,9 @@ export class Compactor {
    * Returns a new array — does not mutate the input.
    */
   private deleteProcessedTools(body: SessionMessage[]): SessionMessage[] {
-    // First pass: identify tool sequence boundaries.
-    // A sequence is: assistant(toolCalls) [→ tool]* → terminal
-    // where terminal = assistant(text, no toolCalls) or user message.
-
     interface ToolSequence {
-      /** Index of the assistant message that initiated tool calls */
       startIdx: number;
-      /** Index of the last tool result message in this sequence */
       endIdx: number;
-      /** Whether a text response or user message follows (= model consumed results) */
       processed: boolean;
     }
 
@@ -218,7 +396,6 @@ export class Compactor {
     while (i < body.length) {
       const msg = body[i];
 
-      // Look for assistant messages with tool calls
       if (msg.role === 'assistant' && msg.toolCalls && msg.toolCalls.length > 0) {
         const seq: ToolSequence = {
           startIdx: i,
@@ -226,39 +403,28 @@ export class Compactor {
           processed: false,
         };
 
-        // Consume subsequent tool result messages
         let j = i + 1;
         while (j < body.length && body[j].role === 'tool') {
           seq.endIdx = j;
           j++;
         }
 
-        // Check if the next message is a "terminal" — proof the model consumed results.
-        // Terminal = assistant with text (no tool calls), or a user message.
-        // Also terminal: another assistant with tool calls (the model saw results,
-        // decided to make MORE calls — still means the previous results were consumed).
         if (j < body.length) {
           const next = body[j];
-          if (next.role === 'user') {
-            seq.processed = true;
-          } else if (next.role === 'assistant') {
+          if (next.role === 'user' || next.role === 'assistant') {
             seq.processed = true;
           }
         }
-        // If j === body.length, this is the LAST sequence — no terminal yet.
-        // Leave it unprocessed (model might still need the raw results).
 
         sequences.push(seq);
-        i = j; // skip past the tool results
+        i = j;
       } else {
         i++;
       }
     }
 
-    // If no sequences found, nothing to delete
     if (sequences.length === 0) return body;
 
-    // Build a set of indices to delete
     const toDelete = new Set<number>();
     for (const seq of sequences) {
       if (seq.processed) {
@@ -268,20 +434,14 @@ export class Compactor {
       }
     }
 
-    // Rebuild the message list, skipping deleted indices
     return body.filter((_, idx) => !toDelete.has(idx));
   }
 
-  // ─── Summary Generation ───────────────────────────────────────────────────────
+  // ─── Summary Generation (safety net) ──────────────────────────────────────
 
   /**
-   * Call the model router to summarise a list of messages.
-   *
-   * Uses a simple, focused prompt that preserves high-signal content:
-   * decisions, commitments, unresolved questions, emotional context.
-   *
-   * The model used is whatever ModelRouter.route selects for 'summary-default'.
-   * Callers can configure the router to point this at a cheap/fast model.
+   * Fallback summary for messages that didn't fit in the budget walk
+   * even after narrative layering. Should rarely fire.
    */
   private async generateSummary(
     messages: SessionMessage[],
@@ -298,12 +458,11 @@ export class Compactor {
 
     try {
       const result = await router.route({
-        model: 'summary-default',
+        model: COMPACTION_MODEL,
         messages: [{ role: 'user', content: prompt }],
       });
       return result.content;
     } catch (err) {
-      // Compaction failure should not crash the session — emit a minimal summary
       console.error('[Compactor] Summary generation failed:', err);
       return `[${messages.length} earlier messages — summary generation failed]`;
     }
