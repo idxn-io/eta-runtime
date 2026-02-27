@@ -62,10 +62,10 @@ const ONE_LINER_WINDOW = 50;
 /** Model alias for cheap compaction calls (one-liners + narration) */
 const COMPACTION_MODEL = 'summary-default';
 
-/** Haiku 3.5 pricing (USD per token) — update if model changes */
-const PRICE_PER_INPUT_TOKEN = 0.80 / 1_000_000;   // $0.80/M
-const PRICE_PER_OUTPUT_TOKEN = 4.00 / 1_000_000;   // $4.00/M
-const PRICE_PER_CACHE_READ_TOKEN = 0.08 / 1_000_000; // $0.08/M
+/** Haiku 4.5 pricing (USD per token) — update if model changes */
+const PRICE_PER_INPUT_TOKEN = 1.00 / 1_000_000;   // $1.00/M
+const PRICE_PER_OUTPUT_TOKEN = 5.00 / 1_000_000;   // $5.00/M
+const PRICE_PER_CACHE_READ_TOKEN = 0.10 / 1_000_000; // $0.10/M
 
 /** Running cost tracker for a single compaction pass */
 interface CompactionCost {
