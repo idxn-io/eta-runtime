@@ -41,6 +41,23 @@ const DEFAULT_MAX_ITERATIONS = 50;
 const DEFAULT_CEILING_MAX_ITERATIONS = 5;
 const SOURCE = 'inference-loop';
 
+/**
+ * Thrown when the inference loop hits its iteration limit while still mid-tool-chain.
+ * Carries the last assistant content so the runtime can display it alongside a
+ * "Continue?" prompt with inline buttons.
+ */
+export class IterationLimitError extends Error {
+  constructor(
+    /** Last assistant text content (may be empty if model only made tool calls) */
+    readonly lastContent: string,
+    /** The iteration budget that was exhausted */
+    readonly iterationBudget: number,
+  ) {
+    super(`Iteration limit reached (${iterationBudget})`);
+    this.name = 'IterationLimitError';
+  }
+}
+
 /** Detect transient network/connection errors that are safe to retry. */
 function isTransientConnectionError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
@@ -551,19 +568,21 @@ export class InferenceLoop {
       iteration++;
     }
 
-    // Iteration limit hit — return last content or a sentinel
+    // Iteration limit hit — signal truncation so the runtime can offer a continue prompt.
+    // Throw a typed error that agent-runtime can catch and handle with buttons.
     console.warn(
       `[InferenceLoop] max iterations (${iterationBudget}) reached for session ${sessionKey}`,
     );
     const finalHistory = sessionManager.getHistory(sessionKey);
-    // Return last assistant message content as best-effort
+    let lastContent = '';
     for (let i = finalHistory.length - 1; i >= 0; i--) {
       const msg = finalHistory[i];
       if (msg && msg.role === 'assistant' && msg.content) {
-        return messageToText(msg.content);
+        lastContent = messageToText(msg.content);
+        break;
       }
     }
-    return '';
+    throw new IterationLimitError(lastContent, iterationBudget);
   }
 
   // ─── Streaming Inference ──────────────────────────────────────────────────

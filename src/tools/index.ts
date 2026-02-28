@@ -17,7 +17,7 @@ export type { ToolCall } from './types.js';
 export { ToolRegistry } from './registry.js';
 
 // ─── Inference Loop ───────────────────────────────────────────────────────────
-export { InferenceLoop } from './inference-loop.js';
+export { InferenceLoop, IterationLimitError } from './inference-loop.js';
 export type { ContextCeilingOptions } from './inference-loop.js';
 
 // ─── Core Tools (individual exports for selective registration) ───────────────

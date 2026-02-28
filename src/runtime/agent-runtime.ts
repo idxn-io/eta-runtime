@@ -34,7 +34,7 @@ import type { ModelRouter } from '../providers/index.js';
 import type { SessionManager } from '../sessions/index.js';
 import { SessionStateStore } from '../sessions/session-state.js';
 import type { ToolRegistry } from '../tools/index.js';
-import { InferenceLoop } from '../tools/index.js';
+import { InferenceLoop, IterationLimitError } from '../tools/index.js';
 import type { AgentConfig } from './types.js';
 import type { ContextBuilder } from './context-builder.js';
 /** Duck-typed transcriber — works with VoiceTranscriber or WhisperServiceClient */
@@ -590,6 +590,26 @@ export class AgentRuntime {
         console.log(`[${SOURCE}] model chose silence for ${sessionKey} — no response emitted`);
       }
     } catch (err) {
+      if (err instanceof IterationLimitError) {
+        console.warn(
+          `[${SOURCE}] iteration limit (${err.iterationBudget}) reached for group ${sessionKey} — sending continue prompt`,
+        );
+        this.repairSession(sessionKey);
+        const continueMsg = err.lastContent
+          ? `${err.lastContent}\n\n⚠️ _Turn limit reached — still more work to do._`
+          : `⚠️ _Turn limit reached mid-task. Continue?_`;
+        const sendEvent = new MessageSendEvent(
+          channel, userId, continueMsg, undefined, undefined, SOURCE, sessionKey,
+        );
+        (sendEvent as any).buttons = [
+          [
+            { text: '▶️ Continue', callbackData: 'Continue where you left off.' },
+            { text: '⏹️ Stop', callbackData: 'Stop, that\'s enough.' },
+          ],
+        ];
+        this.bus.emitSync(sendEvent);
+        return;
+      }
       // Let the parent handle it
       throw err;
     }
@@ -754,6 +774,35 @@ export class AgentRuntime {
       } else if (isSilent) {
         console.log(`[${SOURCE}] model chose silence for ${sessionKey} — no response emitted`);
       }
+    } catch (err) {
+      if (err instanceof IterationLimitError) {
+        // Iteration limit hit mid-tool-chain — send whatever content we have
+        // plus a "Continue?" button so the user can resume with one tap.
+        console.warn(
+          `[${SOURCE}] iteration limit (${err.iterationBudget}) reached for ${sessionKey} — sending continue prompt`,
+        );
+
+        // Repair orphaned tool_use blocks from the interrupted chain
+        this.repairSession(sessionKey);
+
+        const continueMsg = err.lastContent
+          ? `${err.lastContent}\n\n⚠️ _Turn limit reached — still more work to do._`
+          : `⚠️ _Turn limit reached mid-task. Continue?_`;
+
+        const sendEvent = new MessageSendEvent(
+          channel, userId, continueMsg, undefined, undefined, SOURCE, sessionKey,
+        );
+        // Attach inline buttons — TelegramPlugin reads these via TelegramSendExtras
+        (sendEvent as any).buttons = [
+          [
+            { text: '▶️ Continue', callbackData: 'Continue where you left off.' },
+            { text: '⏹️ Stop', callbackData: 'Stop, that\'s enough.' },
+          ],
+        ];
+        this.bus.emitSync(sendEvent);
+        return;
+      }
+      throw err; // Re-throw anything else
     } finally {
       // Inference cleanup handled by handleMessage's finally block
     }

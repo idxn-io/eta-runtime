@@ -12,7 +12,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { InferenceLoop } from '../inference-loop.js';
+import { InferenceLoop, IterationLimitError } from '../inference-loop.js';
 import { ToolRegistry } from '../registry.js';
 import { EventBus, ToolCallEvent, ToolResultEvent, InferenceChunkEvent } from '../../core/index.js';
 import type { ToolContext, ToolDefinition } from '../types.js';
@@ -335,7 +335,7 @@ describe('InferenceLoop', () => {
     // Suppress warning log
     vi.spyOn(console, 'warn').mockImplementation(() => {});
 
-    const result = await loop.run(
+    await expect(loop.run(
       'test-session',
       'test-model',
       sessionManager as unknown as SessionManager,
@@ -343,11 +343,9 @@ describe('InferenceLoop', () => {
       registry,
       ctx,
       3, // low max for test speed
-    );
+    )).rejects.toThrow(IterationLimitError);
 
     expect(router.route).toHaveBeenCalledTimes(3);
-    // Should return the last assistant content
-    expect(typeof result).toBe('string');
   });
 
   // ── Events emitted ────────────────────────────────────────────────────────
