@@ -59,6 +59,14 @@ export class AgentRuntime {
    */
   readonly sessionState: SessionStateStore;
 
+  /**
+   * Dedup tracker for bot messages in group chats.
+   * Tracks the last message from each bot per session to filter out
+   * summary/echo messages that follow the full response.
+   * Key: "{sessionKey}:{userId}", Value: { timestamp, contentLength }
+   */
+  private readonly botMessageDedup = new Map<string, { timestamp: number; contentLength: number }>();
+
   constructor(
     private readonly config: AgentConfig,
     private readonly bus: EventBus,
@@ -234,7 +242,44 @@ export class AgentRuntime {
     if (event.passive) {
       const state = this.sessionState.get(sessionKey);
 
-      // Always append to session so context is available
+      // ── Bot message dedup: filter summary echoes ──────────────────────────
+      // Some bots (e.g. Helix) send a full response followed by a condensed
+      // summary to the same group chat within seconds. The summary adds no
+      // information and wastes context tokens. Detect and skip it:
+      // same bot + same session + within 10s + new message significantly shorter.
+      const contentText = typeof event.content === 'string' ? event.content : '';
+      const dedupKey = `${sessionKey}:${event.userId}`;
+      const prev = this.botMessageDedup.get(dedupKey);
+      const now = Date.now();
+
+      if (prev && (now - prev.timestamp) < 10_000 && contentText.length > 0) {
+        // New message is a likely summary if it's less than 60% of the previous length
+        if (contentText.length < prev.contentLength * 0.6) {
+          console.log(
+            `[${SOURCE}] dedup: dropping likely summary from bot ${event.userId} in ${sessionKey} ` +
+            `(${contentText.length} chars < 60% of ${prev.contentLength} chars, ${now - prev.timestamp}ms apart)`,
+          );
+          // Update timestamp but keep the longer message's length as reference
+          prev.timestamp = now;
+          return;
+        }
+      }
+
+      // Track this message for future dedup checks
+      if (contentText.length > 0) {
+        this.botMessageDedup.set(dedupKey, { timestamp: now, contentLength: contentText.length });
+      }
+
+      // Clean up old entries periodically (purge entries older than 30s)
+      if (this.botMessageDedup.size > 50) {
+        const stale: string[] = [];
+        this.botMessageDedup.forEach((val, key) => {
+          if (now - val.timestamp > 30_000) stale.push(key);
+        });
+        stale.forEach(key => this.botMessageDedup.delete(key));
+      }
+
+      // Append to session so context is available
       await this.appendPassiveMessage(event, sessionKey);
 
       // In group chats: if inference is in-flight, trigger abort-and-restart
