@@ -433,6 +433,15 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       }
     }
 
+    // Text fallback: bot-sent messages may not have mention entities even when
+    // they contain @username text. Check for @botUsername as plain text.
+    if (this.botUsername) {
+      const text = (msg.text ?? msg.caption ?? '').toLowerCase();
+      if (text.includes(`@${this.botUsername}`)) {
+        return true;
+      }
+    }
+
     return false;
   }
 
