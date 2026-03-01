@@ -143,7 +143,8 @@ export class SkillLoader {
     }
 
     const manifestUrl = pathToFileURL(manifestPath).href;
-    const mod = await import(manifestUrl);
+    // Cache-bust: Node caches import() by URL — stale cache survives reinstalls
+    const mod = await import(manifestUrl + '?v=' + Date.now());
     const manifest: SkillManifest = mod.default ?? mod;
 
     // Validate manifest has required fields
@@ -338,7 +339,8 @@ export class SkillLoader {
     }
 
     const manifestUrl = pathToFileURL(manifestPath).href;
-    const mod = await import(manifestUrl);
+    // Cache-bust: source manifest may have been modified since last install attempt
+    const mod = await import(manifestUrl + '?v=' + Date.now());
     const manifest: SkillManifest = mod.default ?? mod;
 
     if (!manifest.id) {
@@ -354,7 +356,10 @@ export class SkillLoader {
 
     this.copyDir(sourcePath, targetDir);
 
-    // Compute content hash
+    // Ensure ESM module resolution and install dependencies
+    await this.ensureEsmAndDeps(targetDir, manifest.id);
+
+    // Compute content hash (after ESM patching, excludes node_modules)
     const contentHash = this.computeContentHash(targetDir);
 
     // Run security review unless skipped
@@ -543,6 +548,69 @@ export class SkillLoader {
     return id in this.registry.skills;
   }
 
+  // ─── Dependency Management ─────────────────────────────────────────────────
+
+  /**
+   * Ensure a skill directory has ESM module resolution and installed dependencies.
+   *
+   * If package.json exists:
+   *   - Ensures "type": "module" is set (skills are always ESM)
+   *   - Runs `npm install` if dependencies are declared
+   *
+   * If package.json does NOT exist but skill.js uses ESM syntax:
+   *   - Creates a minimal package.json with "type": "module"
+   *     (safety net — prevents CJS resolution from ancestor package.json files)
+   */
+  private async ensureEsmAndDeps(skillDir: string, skillId: string): Promise<void> {
+    const pkgPath = path.join(skillDir, 'package.json');
+    let hasDeps = false;
+
+    if (fs.existsSync(pkgPath)) {
+      // Patch existing package.json to ensure ESM
+      try {
+        const raw = fs.readFileSync(pkgPath, 'utf-8');
+        const pkg = JSON.parse(raw);
+        let changed = false;
+
+        if (pkg.type !== 'module') {
+          pkg.type = 'module';
+          changed = true;
+        }
+
+        if (changed) {
+          fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf-8');
+          console.log(`[${SOURCE}] skill '${skillId}' — patched package.json to type: module`);
+        }
+
+        hasDeps = !!(pkg.dependencies && Object.keys(pkg.dependencies).length > 0);
+      } catch (err) {
+        console.warn(`[${SOURCE}] skill '${skillId}' — failed to parse package.json:`, err);
+      }
+    } else {
+      // Create minimal package.json for ESM resolution safety
+      const minimal = { name: `eta-skill-${skillId}`, type: 'module', private: true };
+      fs.writeFileSync(pkgPath, JSON.stringify(minimal, null, 2) + '\n', 'utf-8');
+    }
+
+    // Install dependencies if declared
+    if (hasDeps) {
+      try {
+        const { execSync } = await import('node:child_process');
+        console.log(`[${SOURCE}] skill '${skillId}' — installing dependencies...`);
+        execSync('npm install --production', {
+          cwd: skillDir,
+          encoding: 'utf-8',
+          timeout: 60_000,
+          stdio: 'pipe',
+        });
+        console.log(`[${SOURCE}] skill '${skillId}' — dependencies installed`);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(`[${SOURCE}] skill '${skillId}' — npm install failed: ${msg}`);
+      }
+    }
+  }
+
   // ─── Content Hashing ─────────────────────────────────────────────────────
 
   /**
@@ -560,9 +628,13 @@ export class SkillLoader {
 
   // ─── Helpers ──────────────────────────────────────────────────────────────
 
+  /** Directories to skip when copying skills (deps are installed fresh via npm) */
+  private static readonly COPY_EXCLUDE = new Set(['node_modules', '.git']);
+
   private copyDir(src: string, dest: string): void {
     fs.mkdirSync(dest, { recursive: true });
     for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+      if (SkillLoader.COPY_EXCLUDE.has(entry.name)) continue;
       const srcPath = path.join(src, entry.name);
       const destPath = path.join(dest, entry.name);
       if (entry.isDirectory()) {
@@ -576,6 +648,7 @@ export class SkillLoader {
   private walkFiles(dir: string): string[] {
     const files: string[] = [];
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (SkillLoader.COPY_EXCLUDE.has(entry.name)) continue;
       const fullPath = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         files.push(...this.walkFiles(fullPath));
