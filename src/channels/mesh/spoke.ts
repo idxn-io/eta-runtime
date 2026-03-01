@@ -320,11 +320,17 @@ export class MeshSpokePlugin implements ChannelPlugin, MeshActions {
     const payload = msg.payload as unknown as TaskRequestPayload;
     const startTime = Date.now();
 
+    // Guard against malformed payloads (e.g. mesh_send with wrong field names)
+    if (!payload?.taskType || !payload?.taskId) {
+      console.warn(`[mesh-spoke] ignoring malformed task.request — missing taskType or taskId`);
+      return;
+    }
+
     console.log(`[mesh-spoke] task.request: ${payload.taskType} — "${payload.description}" (${payload.taskId})`);
 
     // Check if this is a streaming task (taskType ends with '-stream' or has streaming: true in params)
     const isStreamingTask = payload.taskType.endsWith('-stream') || 
-                           (payload.params.streaming === true);
+                           (payload.params?.streaming === true);
 
     if (isStreamingTask) {
       // Handle streaming task
