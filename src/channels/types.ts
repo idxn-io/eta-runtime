@@ -69,7 +69,7 @@ export interface ChannelActions {
  */
 export interface SendFileOptions {
   /** File type hint — determines how Telegram renders it */
-  type?: 'voice' | 'audio' | 'document';
+  type?: 'voice' | 'audio' | 'document' | 'photo';
   /** Caption text */
   caption?: string;
   /** Duration in seconds (for audio/voice) */

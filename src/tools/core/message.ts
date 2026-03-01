@@ -108,10 +108,10 @@ export function createMessageTool(
         },
         fileType: {
           type: 'string',
-          enum: ['voice', 'audio', 'document'],
+          enum: ['voice', 'audio', 'document', 'photo'],
           description:
             'How to send the file: "voice" (plays inline), "audio" (with metadata), ' +
-            '"document" (generic). Default: "audio". (for "sendFile" action)',
+            '"document" (generic), "photo" (inline image). Default: "audio". (for "sendFile" action)',
         },
         caption: {
           type: 'string',
@@ -319,7 +319,7 @@ export function createMessageTool(
             };
           }
 
-          const fileType = params['fileType'] as 'voice' | 'audio' | 'document' | undefined;
+          const fileType = params['fileType'] as 'voice' | 'audio' | 'document' | 'photo' | undefined;
           const caption = params['caption'] as string | undefined;
           const duration = params['duration'] as number | undefined;
           const silent = params['silent'] as boolean | undefined;

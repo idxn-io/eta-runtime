@@ -51,6 +51,7 @@ interface MockBotApi {
   sendVoice: Mock;
   sendAudio: Mock;
   sendDocument: Mock;
+  sendPhoto: Mock;
 }
 
 interface MockBot extends BotLike {
@@ -89,6 +90,9 @@ function createMockBot(): MockBot {
       Promise.resolve({ message_id: ++messageIdCounter }),
     ),
     sendDocument: vi.fn().mockImplementation(() =>
+      Promise.resolve({ message_id: ++messageIdCounter }),
+    ),
+    sendPhoto: vi.fn().mockImplementation(() =>
       Promise.resolve({ message_id: ++messageIdCounter }),
     ),
   };

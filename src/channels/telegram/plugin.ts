@@ -135,6 +135,11 @@ export interface BotLike {
       document: unknown,
       other?: Record<string, unknown>,
     ): Promise<{ message_id: number }>;
+    sendPhoto(
+      chatId: number,
+      photo: unknown,
+      other?: Record<string, unknown>,
+    ): Promise<{ message_id: number }>;
   };
   /** Register a typed message handler */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any

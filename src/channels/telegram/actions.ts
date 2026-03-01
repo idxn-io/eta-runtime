@@ -243,6 +243,9 @@ export class TelegramActions implements ChannelActions {
     let result: { message_id: number };
     try {
       switch (fileType) {
+        case 'photo':
+          result = await this.bot.api.sendPhoto(chatId, inputFile, other);
+          break;
         case 'voice':
           result = await this.bot.api.sendVoice(chatId, inputFile, other);
           break;
