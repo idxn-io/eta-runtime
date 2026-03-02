@@ -17,6 +17,7 @@ import type { EventBus } from '../core/event-bus.js';
 import type { ToolRegistry } from '../tools/index.js';
 import type { SessionManager } from '../sessions/index.js';
 import type { ResourceMeter } from './resource-meter.js';
+import type { TaskHandler, TaskResult } from '../channels/mesh/task-registry.js';
 
 // ─── Module Context ───────────────────────────────────────────────────────────
 
@@ -31,6 +32,28 @@ import type { ResourceMeter } from './resource-meter.js';
  * HTTP, messages) with fatigue-based throttling. Modules should prefer
  * ctx.resources.exec() over raw execSync(), etc.
  */
+/**
+ * Module-scoped task registration handle.
+ * Returned task registrations are auto-tracked for cleanup on dispose.
+ */
+export interface ModuleTaskRegistrar {
+  /**
+   * Register a handler for a mesh task type. Returns an unsubscribe function.
+   * The handler will be called when a peer sends task.execute with this taskType.
+   * Module handlers take priority over service handlers (boot-time config).
+   *
+   * Example:
+   * ```typescript
+   * ctx.tasks.register('steering-stats', async (taskType, params) => {
+   *   return { result: engine.stats(), durationMs: 0 };
+   * });
+   * ```
+   */
+  register(taskType: string, handler: TaskHandler): () => void;
+  /** Deregister a specific task type */
+  deregister(taskType: string): void;
+}
+
 export interface ModuleContext {
   bus: EventBus;
   tools: ToolRegistry;
@@ -39,7 +62,12 @@ export interface ModuleContext {
   moduleId: string;
   /** Resource meter — metered access to exec, HTTP, messages with fatigue tracking */
   resources: ResourceMeter;
+  /** Task registry — register handlers for cross-runtime mesh task dispatch */
+  tasks: ModuleTaskRegistrar;
 }
+
+// Re-export for module convenience
+export type { TaskHandler, TaskResult };
 
 // ─── Runtime Module ───────────────────────────────────────────────────────────
 

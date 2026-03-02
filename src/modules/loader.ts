@@ -39,9 +39,10 @@ import type { BaseEvent } from '../core/events.js';
 import { ModuleLoadedEvent, ModuleUnloadedEvent } from '../core/event-types.js';
 import type { ToolRegistry } from '../tools/index.js';
 import type { SessionManager } from '../sessions/index.js';
-import type { RuntimeModule, ModuleContext } from './types.js';
+import type { RuntimeModule, ModuleContext, ModuleTaskRegistrar } from './types.js';
 import { ResourceMeter } from './resource-meter.js';
 import type { ModuleLoadJournalEntry, ModuleManifest } from '../watchdog/types.js';
+import type { TaskRegistry } from '../channels/mesh/task-registry.js';
 import {
   readManifest,
   writeManifest,
@@ -75,6 +76,8 @@ export class ModuleLoader {
     private readonly journalPath: string,
     /** Path to the module manifest JSON file */
     private readonly manifestPath: string,
+    /** Optional task registry for cross-runtime task dispatch */
+    private readonly taskRegistry?: TaskRegistry,
   ) {}
 
   // ─── load() ─────────────────────────────────────────────────────────────────
@@ -130,12 +133,20 @@ export class ModuleLoader {
 
     const resourceMeter = new ResourceMeter(moduleId, undefined, this.bus);
 
+    // Build module-scoped task registrar. Registrations are tracked
+    // in unsubscribers so they get cleaned up on forced dispose.
+    const taskRegistrar: ModuleTaskRegistrar = this.createModuleTaskRegistrar(
+      moduleId,
+      unsubscribers,
+    );
+
     const ctx: ModuleContext = {
       bus: trackingBus,
       tools: this.tools,
       sessions: this.sessions,
       moduleId,
       resources: resourceMeter,
+      tasks: taskRegistrar,
     };
 
     // Step 6: Call init() with a 30-second timeout
@@ -212,9 +223,14 @@ export class ModuleLoader {
       console.error(`[ModuleLoader] dispose() error in module '${moduleId}' (continuing):`, err);
     }
 
-    // Step 3: Forcibly clean up any subscriptions the module left behind
+    // Step 3: Forcibly clean up any subscriptions and task handlers the module left behind
     for (const unsub of record.unsubscribers) {
       try { unsub(); } catch { /* ignore cleanup errors */ }
+    }
+    // Also clean up any task handlers (belt and suspenders — unsub above should cover it,
+    // but deregisterAllFromModule catches any handlers registered outside the tracking proxy)
+    if (this.taskRegistry) {
+      this.taskRegistry.deregisterAllFromModule(moduleId);
     }
 
     // Step 4: Append unload journal entry
@@ -381,6 +397,43 @@ export class ModuleLoader {
     }
 
     return def as RuntimeModule;
+  }
+
+  /**
+   * Create a module-scoped task registrar backed by the TaskRegistry.
+   * Task registrations are tracked in the unsubscribers array for forced cleanup.
+   * If no TaskRegistry is available (mesh not configured), returns a no-op registrar.
+   */
+  private createModuleTaskRegistrar(
+    moduleId: string,
+    unsubscribers: Unsubscribe[],
+  ): ModuleTaskRegistrar {
+    const registry = this.taskRegistry;
+
+    if (!registry) {
+      // No mesh / no task registry — provide a no-op registrar that warns
+      return {
+        register(taskType) {
+          console.warn(
+            `[ModuleLoader] Module '${moduleId}' tried to register task '${taskType}' ` +
+            `but no TaskRegistry is available (mesh not configured)`,
+          );
+          return () => {};
+        },
+        deregister() {},
+      };
+    }
+
+    return {
+      register(taskType, handler) {
+        const unsub = registry.registerModule(taskType, handler, moduleId);
+        unsubscribers.push(unsub);
+        return unsub;
+      },
+      deregister(taskType) {
+        registry.deregisterModule(taskType, moduleId);
+      },
+    };
   }
 
   /**

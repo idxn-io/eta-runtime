@@ -66,6 +66,7 @@ import { VoiceTranscriber, WhisperServiceClient } from '../voice/index.js';
 import { JobStore, Scheduler, createCronTools } from '../scheduler/index.js';
 import type { CronJobDefinition, SchedulerConfig } from '../scheduler/index.js';
 import { ModuleLoader, createModuleTools } from '../modules/index.js';
+import { TaskRegistry } from '../channels/mesh/task-registry.js';
 import { EmbeddingProvider, VectorStore, MemoryIndexer, createMemoryTools, MemoryServiceClient, createMemoryToolsWithService } from '../memory/index.js';
 import { SubAgentManager, createSubAgentTools } from '../subagents/index.js';
 import type { EtaConfig } from './config-types.js';
@@ -194,6 +195,9 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
   const moduleManifestPath = path.join(modulesDir, 'manifest.json');
   fs.mkdirSync(modulesDir, { recursive: true });
 
+  // Task registry for cross-runtime dispatch — shared between mesh and modules
+  const taskRegistry = new TaskRegistry();
+
   const moduleLoader = new ModuleLoader(
     modulesDir,
     bus,
@@ -201,6 +205,7 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
     sessionManager,
     moduleJournalPath,
     moduleManifestPath,
+    taskRegistry,
   );
 
   // Register module management tools so the agent can write/load/unload modules
@@ -464,6 +469,8 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
       for (const handler of serviceHandlers) {
         for (const tt of handler.taskTypes) {
           serviceTaskMap.set(tt, handler);
+          // Also register in the TaskRegistry so modules can query what's available
+          taskRegistry.registerService(tt, (t, p) => handler.handle(t, p), handler.id);
           console.log(`[boot] service "${handler.id}" registered for task type: ${tt}`);
         }
       }
@@ -471,10 +478,10 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
       meshChannel.setTaskHandler(async (taskType, params) => {
         const startTime = Date.now();
 
-        // Check service handlers first
-        const serviceHandler = serviceTaskMap.get(taskType);
-        if (serviceHandler) {
-          return serviceHandler.handle(taskType, params);
+        // Check TaskRegistry first — module handlers take priority over service handlers
+        const registration = taskRegistry.resolve(taskType);
+        if (registration) {
+          return registration.handler(taskType, params);
         }
 
         if (taskType === 'inference') {
@@ -508,6 +515,7 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
               peerId: config.id ?? 'spoke',
               model: config.model,
               services: serviceList,
+              registeredTasks: taskRegistry.list(),
               uptimeMs: Date.now() - startTime,
             },
             durationMs: Date.now() - startTime,
@@ -516,7 +524,7 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
 
         throw new Error(`unsupported task type: ${taskType}`);
       });
-      console.log(`[boot] mesh spoke task handler wired (${serviceHandlers.length} service handler(s))`);
+      console.log(`[boot] mesh spoke task handler wired (${serviceHandlers.length} service handler(s), ${taskRegistry.size} task type(s) in registry)`);
     }
   }
 

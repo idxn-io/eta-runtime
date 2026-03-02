@@ -11,6 +11,8 @@ export { MeshMessageEvent, MeshPeerEvent } from './events.js';
 export { createMeshTools } from './tools.js';
 export { createServiceHandlers, createVoiceboxHandler } from './service-handler.js';
 export type { ServiceHandler, ServiceResult } from './service-handler.js';
+export { TaskRegistry } from './task-registry.js';
+export type { TaskHandler, TaskResult } from './task-registry.js';
 export { generateKeyPair, loadOrGenerateKeyPair, signChallenge, verifyChallenge, generateChallenge } from './crypto.js';
 export type { MeshKeyPair } from './crypto.js';
 export { createStreamServer, type StreamServer } from './stream-server.js';
