@@ -93,8 +93,9 @@ export interface OperationDescriptor {
   /** Session setup strategy */
   session: SessionStrategy;
 
-  /** The message to inject as user content */
-  message: string | MessageContent;
+  /** The message to inject as user content. If omitted, no message is injected
+   *  (caller is responsible for adding messages to the session beforehand). */
+  message?: string | MessageContent;
 
   /** Model override (falls back to agent config default) */
   model?: string;

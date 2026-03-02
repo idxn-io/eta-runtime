@@ -8,20 +8,20 @@
  * - Resolve/create the session for the incoming message
  * - Inject the system prompt on first message in a new session
  * - Add the user message to session history
- * - Trigger compaction if approaching the context window limit
- * - Run the inference→tool loop via InferenceLoop
+ * - Submit inference operations to the OperationExecutor
+ * - Handle per-session concurrency (in-flight guards, queuing)
+ * - Handle group chat delays, passive messages, and restart logic
  * - Emit MessageSendEvent with the final response
  * - Isolate errors — handler failures emit ErrorEvent and return, never crash
  *
+ * Phase 4 migration: inference runs through OperationExecutor instead of
+ * direct InferenceLoop instantiation. The executor owns: tiered system prompts,
+ * overhead measurement, compaction, repair, context ceiling, and the inference
+ * loop. The runtime owns: message flow, concurrency, group chat logic,
+ * voice transcription, cancellation, rollback.
+ *
  * Session key format: "main:<channel>:<userId>"
  * e.g. "main:telegram:123456789"
- *
- * Design:
- * - One message at a time per session (no concurrent inference on same session)
- *   — enforced by a per-session in-flight Set
- * - Streaming is TODO (M6 uses non-streaming route() for correctness first)
- *   The channel plugin's InferenceChunkEvent support is available for M7+
- * - No sub-agents, no scheduler, no self-mod (those are M7-M10)
  */
 
 import type { EventBus } from '../core/event-bus.js';
@@ -30,11 +30,11 @@ import type { ContentPart } from '../core/event-types.js';
 import { parseSessionKey } from '../core/session-key.js';
 import { repairHistory } from '../sessions/repair.js';
 import { ContextOverflowError } from '../providers/index.js';
-import type { ModelRouter } from '../providers/index.js';
 import type { SessionManager } from '../sessions/index.js';
 import { SessionStateStore } from '../sessions/session-state.js';
-import type { ToolRegistry } from '../tools/index.js';
-import { InferenceLoop, IterationLimitError } from '../tools/index.js';
+import type { OperationExecutor } from '../operations/index.js';
+import { OperationPriority } from '../operations/index.js';
+import { IterationLimitError } from '../tools/index.js';
 import type { AgentConfig } from './types.js';
 import type { ContextBuilder } from './context-builder.js';
 /** Duck-typed transcriber — works with VoiceTranscriber or WhisperServiceClient */
@@ -63,8 +63,7 @@ export class AgentRuntime {
     private readonly config: AgentConfig,
     private readonly bus: EventBus,
     private readonly sessionManager: SessionManager,
-    private readonly modelRouter: ModelRouter,
-    private readonly toolRegistry: ToolRegistry,
+    private readonly executor: OperationExecutor,
     private readonly contextBuilder: ContextBuilder,
     private readonly voiceTranscriber?: Transcriber,
     sessionState?: SessionStateStore,
@@ -209,9 +208,8 @@ export class AgentRuntime {
    *   3. getOrCreate session
    *   4. If new session: build and inject system prompt
    *   5. Add user message to session history
-   *   6. Compact if threshold exceeded
-   *   7. Run inference loop
-   *   8. Emit MessageSendEvent with response
+   *   6. Submit inference operation to executor
+   *   7. Emit MessageSendEvent with response
    */
   async handleMessage(event: MessageReceivedEvent): Promise<void> {
     // Use event's sessionKey if provided (group chats set chat-scoped keys),
@@ -379,8 +377,6 @@ export class AgentRuntime {
 
   // ─── Group Chat Helpers ────────────────────────────────────────────────────
 
-  // isGroupSession and abortInference are now handled by SessionStateStore
-
   /**
    * Trigger a group chat inference restart after abort.
    * Waits briefly for the aborted inference to clean up, then starts a new
@@ -501,6 +497,8 @@ export class AgentRuntime {
 
   /**
    * Run inference for a group session where messages are already in the session.
+   * Messages were added by startGroupInference/restartGroupInference.
+   * Submits to executor with no message (messages already in session).
    */
   private async processGroupInference(
     event: MessageReceivedEvent,
@@ -519,53 +517,25 @@ export class AgentRuntime {
       this.sessionManager.addMessage(sessionKey, { role: 'system', content: systemPrompt });
     }
 
-    const systemPromptTiers = await this.contextBuilder.buildSystemPromptTiered(
-      sessionKey, channel, this.sessionManager, event.content,
-    );
-
-    {
-      let overheadEstimate = this.contextBuilder.estimateOverheadTokens(systemPromptTiers);
-      const schemas = this.toolRegistry.getSchemas();
-      const toolSchemaChars = JSON.stringify(schemas).length;
-      overheadEstimate += Math.ceil((toolSchemaChars / 4) * 1.4);
-      this.sessionManager.setSystemPromptOverhead(sessionKey, overheadEstimate);
-    }
-
-    this.repairSession(sessionKey);
-
-    if (this.sessionManager.shouldCompact(sessionKey)) {
-      console.log(`[${SOURCE}] compacting session ${sessionKey}`);
-      await this.sessionManager.compact(sessionKey, this.modelRouter);
-    }
-
     try {
-      const hardThreshold = Math.min(this.config.compactionThreshold + 0.1, 0.95);
-      const contextCeilingOptions: import('../tools/inference-loop.js').ContextCeilingOptions = {
-        ceiling: Math.floor(this.config.contextWindow * hardThreshold),
-        instructions: this.config.compactionInstructions,
-      };
+      // Submit to executor — no message (already in session), streaming enabled.
+      // The executor handles: tiered prompts, overhead, repair, compaction,
+      // context ceiling, and the inference loop.
+      const result = await this.executor.submit({
+        source: 'channel',
+        label: `group:${channel}:${userId}`,
+        session: { mode: 'existing', key: sessionKey },
+        // No message — messages already added to session by the group drain
+        priority: OperationPriority.GROUP_RESTART,
+        delivery: { mode: 'return' },
+        streaming: true,
+        cleanup: { mode: 'keep' },
+        isCancelled: () => inference.cancellationToken.cancelled,
+        abortSignal: inference.abortController?.signal,
+        checkPendingMessages: true,
+      });
 
-      const loop = new InferenceLoop();
-      const response = await loop.run(
-        sessionKey,
-        this.config.model,
-        this.sessionManager,
-        this.modelRouter,
-        this.toolRegistry,
-        {
-          sessionKey,
-          workspaceDir: this.config.workspaceDir,
-          bus: this.bus,
-        },
-        this.config.maxToolIterations,
-        true,
-        () => inference.cancellationToken.cancelled,
-        systemPromptTiers,
-        undefined,
-        contextCeilingOptions,
-        () => this.sessionState.hasQueuedMessages(sessionKey),
-        inference.abortController?.signal,
-      );
+      const response = result.response;
 
       if (inference.cancellationToken.cancelled) {
         console.log(`[${SOURCE}] group inference aborted for ${sessionKey} — cleaning up`);
@@ -660,32 +630,6 @@ export class AgentRuntime {
       });
     }
 
-    // ── 2b. Build tiered system prompt for cache-aware providers ──────────
-    // Built fresh each turn (volatile tier changes), but static/semi-static
-    // tiers will hit the provider's prompt cache on subsequent turns.
-    const systemPromptTiers = await this.contextBuilder.buildSystemPromptTiered(
-      sessionKey,
-      channel,
-      this.sessionManager,
-      event.content,
-    );
-
-    // ── 2c. Measure system prompt overhead for compaction budget ─────────
-    // This gives the compactor a direct measurement of the irreducible cost
-    // (system prompt + tool schemas) so it can set an overhead-aware
-    // preservation budget. Measured from the actual tiers + tool schemas,
-    // not derived from the gap between real and heuristic token counts
-    // (which drifts due to chars/4 underestimation).
-    {
-      let overheadEstimate = this.contextBuilder.estimateOverheadTokens(systemPromptTiers);
-      // Add tool schema overhead: JSON-serialized schemas are sent with every
-      // inference call. Estimate from the registry's schema list.
-      const schemas = this.toolRegistry.getSchemas();
-      const toolSchemaChars = JSON.stringify(schemas).length;
-      overheadEstimate += Math.ceil((toolSchemaChars / 4) * 1.4);
-      this.sessionManager.setSystemPromptOverhead(sessionKey, overheadEstimate);
-    }
-
     // ── 3. Add user message ──────────────────────────────────────────────
     // buildUserContent returns string for text-only, ContentPart[] for images, async for voice
     const userContent = await this.buildUserContent(event);
@@ -694,68 +638,38 @@ export class AgentRuntime {
       content: userContent,
     });
 
-    // ── 5. Pre-inference repair ─────────────────────────────────────────────
-    // Always repair before inference — catches orphaned tool_use from prior turns
-    // that formed while the session was in memory (not caught by cold-load repair).
-    this.repairSession(sessionKey);
-
-    // ── 6. Compact if needed ───────────────────────────────────────────────
-    if (this.sessionManager.shouldCompact(sessionKey)) {
-      console.log(`[${SOURCE}] compacting session ${sessionKey}`);
-      await this.sessionManager.compact(sessionKey, this.modelRouter);
-    }
-
-    // ── 7. Run inference loop (streaming enabled for progressive display) ──
-    // Get the inference component from session state (already created by handleMessage)
+    // ── 4. Get the inference component from session state ──────────────────
     const inference = this.sessionState.get(sessionKey).inference;
     const cancellationToken = inference?.cancellationToken ?? { cancelled: false };
 
     try {
-      // Context ceiling: hard threshold at which the inference loop forces a
-      // progress summary instead of continuing tool calls. This creates a clean
-      // compaction boundary mid-loop. Computed as compactionThreshold + 0.1
-      // (capped at 0.95) × contextWindow.
-      const hardThreshold = Math.min(this.config.compactionThreshold + 0.1, 0.95);
-      const contextCeilingOptions: import('../tools/inference-loop.js').ContextCeilingOptions = {
-        ceiling: Math.floor(this.config.contextWindow * hardThreshold),
-        instructions: this.config.compactionInstructions,
-      };
+      // ── 5. Submit to executor ──────────────────────────────────────────
+      // No message — we already added the user message above.
+      // The executor handles: tiered system prompts, overhead measurement,
+      // compaction, repair, context ceiling, and the inference loop.
+      const result = await this.executor.submit({
+        source: 'channel',
+        label: `dm:${channel}:${userId}`,
+        session: { mode: 'existing', key: sessionKey },
+        // No message — already added to session
+        priority: OperationPriority.INTERACTIVE,
+        delivery: { mode: 'return' },
+        streaming: true,
+        cleanup: { mode: 'keep' },
+        isCancelled: () => cancellationToken.cancelled,
+        checkPendingMessages: true,
+      });
 
-      const loop = new InferenceLoop();
-      const response = await loop.run(
-        sessionKey,
-        this.config.model,
-        this.sessionManager,
-        this.modelRouter,
-        this.toolRegistry,
-        {
-          sessionKey,
-          workspaceDir: this.config.workspaceDir,
-          bus: this.bus,
-        },
-        this.config.maxToolIterations,
-        true, // streaming=true: emit InferenceChunkEvent so channel plugins can stream
-        () => cancellationToken.cancelled,
-        systemPromptTiers,
-        undefined, // onProgress — not used in main agent
-        contextCeilingOptions,
-        // hasPendingMessage — check if user sent a message while we're mid-tool-chain
-        () => this.sessionState.hasQueuedMessages(sessionKey),
-      );
+      const response = result.response;
 
-      // ── 7b. Handle interrupted tool chain ─────────────────────────────────
-      // If the loop was interrupted by a pending message (returned empty string
-      // while not cancelled), repair orphaned tool_use blocks before the queued
-      // message gets processed in the while loop in handleMessage().
+      // ── 6. Handle interrupted tool chain ─────────────────────────────────
       if (response === '' && !cancellationToken.cancelled) {
         console.log(`[${SOURCE}] inference loop interrupted by pending message — repairing session`);
         this.repairSession(sessionKey);
-        // Don't emit a response — the queued message will trigger the next turn
         return;
       }
 
-      // ── 8. Emit response (skip if cancelled — /stop already sent confirmation) ──
-      // SILENT / HEARTBEAT_OK: model chose not to respond. Don't emit a message.
+      // ── 7. Emit response (skip if cancelled — /stop already sent confirmation) ──
       const trimmed = response.trim();
       const isSilent = trimmed === 'SILENT' || trimmed === 'HEARTBEAT_OK';
 

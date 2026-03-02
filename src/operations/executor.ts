@@ -322,9 +322,11 @@ export class OperationExecutor {
       // ── 2. Build tiered system prompt (every turn, cache-aware) ───────
       const channel = this.resolveChannel(operation);
       const messageText =
-        typeof operation.message === 'string'
-          ? operation.message
-          : messageToText(operation.message);
+        operation.message === undefined
+          ? undefined
+          : typeof operation.message === 'string'
+            ? operation.message
+            : messageToText(operation.message);
 
       const systemPromptTiers = await this.contextBuilder.buildSystemPromptTiered(
         sessionKey,
@@ -342,11 +344,16 @@ export class OperationExecutor {
         this.sessionManager.setSystemPromptOverhead(sessionKey, overheadEstimate);
       }
 
-      // ── 4. Inject user message ────────────────────────────────────────
-      this.sessionManager.addMessage(sessionKey, {
-        role: 'user',
-        content: operation.message,
-      });
+      // ── 4. Inject user message (if provided) ────────────────────────────
+      // When message is omitted, the caller is responsible for adding messages
+      // to the session before submit(). Used by AgentRuntime which manages its
+      // own message flow (voice transcription, image parts, group chat draining).
+      if (operation.message !== undefined) {
+        this.sessionManager.addMessage(sessionKey, {
+          role: 'user',
+          content: operation.message,
+        });
+      }
 
       // ── 5. Pre-inference repair ───────────────────────────────────────
       this.repairSession(sessionKey);

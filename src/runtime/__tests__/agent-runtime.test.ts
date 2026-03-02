@@ -3,17 +3,20 @@
  *
  * Tests for AgentRuntime.
  *
+ * Phase 4 migration: mocks OperationExecutor instead of ModelRouter/ToolRegistry.
+ * The runtime no longer creates InferenceLoop instances — it submits operations
+ * to the executor. Tests verify: session management, message flow, concurrency
+ * guards, response routing, error handling, and voice/image content building.
+ *
  * Coverage:
  *  ✓ resolveSessionKey returns "main:<channel>:<userId>"
  *  ✓ Creates session on first message (getOrCreate called)
  *  ✓ Injects system prompt on new session (first message is role=system)
  *  ✓ Adds user message to session after system prompt
- *  ✓ Runs inference loop and emits MessageSendEvent with response
- *  ✓ Triggers compaction when shouldCompact returns true
+ *  ✓ Submits operation to executor and emits MessageSendEvent with response
  *  ✓ Handles inference errors gracefully (emits ErrorEvent, doesn't crash)
- *  ✓ Drops concurrent messages for same session (in-flight guard)
- *
- * No real API calls — ModelRouter and ContextBuilder are mocked.
+ *  ✓ Queues concurrent messages for same session (in-flight guard)
+ *  ✓ Voice transcription pipeline
  */
 
 import {
@@ -28,15 +31,14 @@ import {
   MessageReceivedEvent,
   MessageSendEvent,
   ErrorEvent,
-  InferenceChunkEvent,
 } from '../../core/event-types.js';
 import { AgentRuntime } from '../agent-runtime.js';
 import type { AgentConfig } from '../types.js';
 import type { ContextBuilder } from '../context-builder.js';
 import type { VoiceTranscriber } from '../../voice/index.js';
+import type { OperationExecutor } from '../../operations/index.js';
+import type { OperationResult, OperationDescriptor } from '../../operations/types.js';
 import { SessionManager, SessionStore, TokenEstimator } from '../../sessions/index.js';
-import { ModelRouter } from '../../providers/index.js';
-import { ToolRegistry } from '../../tools/index.js';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -77,35 +79,6 @@ function makeSessionManager(sessionsDir: string, contextWindow = 8000): SessionM
   });
 }
 
-/**
- * Create a mock ModelRouter whose routeStream() yields the response as chunks
- * and route() also returns the same response for tool-call iterations.
- *
- * AgentRuntime passes streaming=true to InferenceLoop, so iteration 0 always
- * calls routeStream(). Subsequent tool-call iterations call route(). Both are
- * mocked here.
- */
-function makeMockRouter(response = 'hello from model'): ModelRouter {
-  const router = new ModelRouter();
-
-  // routeStream: yield the full response as a single text chunk + done sentinel
-  vi.spyOn(router, 'routeStream').mockImplementation(async function* () {
-    yield { delta: response, done: false };
-    yield { delta: '', done: true };
-  });
-
-  // route: for tool-call resubmission iterations (streaming=false path)
-  vi.spyOn(router, 'route').mockResolvedValue({
-    content: response,
-    model: 'test-model',
-    toolCalls: undefined,
-    stopReason: 'end',
-    usage: { inputTokens: 10, outputTokens: 5 },
-  });
-
-  return router;
-}
-
 /** Create a mock ContextBuilder whose buildSystemPrompt returns a fixed string */
 function makeMockContextBuilder(): ContextBuilder {
   return {
@@ -117,6 +90,33 @@ function makeMockContextBuilder(): ContextBuilder {
     buildRuntimeContext: vi.fn().mockReturnValue('## Runtime\nruntime context'),
     estimateOverheadTokens: vi.fn().mockReturnValue(5000),
   } as unknown as ContextBuilder;
+}
+
+/**
+ * Build a mock OperationExecutor.
+ * Default: submit() resolves with a successful result containing the given response.
+ */
+function makeMockExecutor(
+  response = 'hello from model',
+  submitImpl?: (desc: OperationDescriptor) => Promise<OperationResult>,
+): OperationExecutor {
+  const defaultSubmit = vi.fn().mockImplementation(
+    async (desc: OperationDescriptor): Promise<OperationResult> => ({
+      operationId: 'op-' + Math.random().toString(36).slice(2, 8),
+      sessionKey: typeof desc.session === 'object' && 'key' in desc.session
+        ? desc.session.key
+        : 'test-session',
+      response,
+      status: 'complete' as const,
+      durationMs: 50,
+    }),
+  );
+
+  return {
+    submit: submitImpl ? vi.fn().mockImplementation(submitImpl) : defaultSubmit,
+    submitChain: vi.fn(),
+    shutdown: vi.fn(),
+  } as unknown as OperationExecutor;
 }
 
 function makeIncomingEvent(channel = 'telegram', userId = '123'): MessageReceivedEvent {
@@ -131,11 +131,10 @@ describe('AgentRuntime.resolveSessionKey', () => {
     const sessionsDir = makeTmpDir();
     const config = makeConfig(sessionsDir);
     const sm = makeSessionManager(sessionsDir);
-    const router = makeMockRouter();
-    const registry = new ToolRegistry();
+    const executor = makeMockExecutor();
     const cb = makeMockContextBuilder();
 
-    const runtime = new AgentRuntime(config, bus, sm, router, registry, cb);
+    const runtime = new AgentRuntime(config, bus, sm, executor, cb);
 
     expect(runtime.resolveSessionKey('telegram', '123456789')).toBe(
       'main:telegram:123456789',
@@ -160,11 +159,10 @@ describe('AgentRuntime.handleMessage', () => {
     const config = makeConfig(workspaceDir);
     const sm = makeSessionManager(workspaceDir);
     const getOrCreateSpy = vi.spyOn(sm, 'getOrCreate');
-    const router = makeMockRouter();
-    const registry = new ToolRegistry();
+    const executor = makeMockExecutor();
     const cb = makeMockContextBuilder();
 
-    const runtime = new AgentRuntime(config, bus, sm, router, registry, cb);
+    const runtime = new AgentRuntime(config, bus, sm, executor, cb);
     runtime.subscribe();
 
     const event = makeIncomingEvent();
@@ -177,11 +175,10 @@ describe('AgentRuntime.handleMessage', () => {
     const bus = new EventBus();
     const config = makeConfig(workspaceDir);
     const sm = makeSessionManager(workspaceDir);
-    const router = makeMockRouter();
-    const registry = new ToolRegistry();
+    const executor = makeMockExecutor();
     const cb = makeMockContextBuilder();
 
-    const runtime = new AgentRuntime(config, bus, sm, router, registry, cb);
+    const runtime = new AgentRuntime(config, bus, sm, executor, cb);
     runtime.subscribe();
 
     await runtime.handleMessage(makeIncomingEvent());
@@ -195,11 +192,10 @@ describe('AgentRuntime.handleMessage', () => {
     const bus = new EventBus();
     const config = makeConfig(workspaceDir);
     const sm = makeSessionManager(workspaceDir);
-    const router = makeMockRouter();
-    const registry = new ToolRegistry();
+    const executor = makeMockExecutor();
     const cb = makeMockContextBuilder();
 
-    const runtime = new AgentRuntime(config, bus, sm, router, registry, cb);
+    const runtime = new AgentRuntime(config, bus, sm, executor, cb);
 
     const event = new MessageReceivedEvent('telegram', '123', 'user input', undefined, undefined, 'test');
     await runtime.handleMessage(event);
@@ -210,19 +206,26 @@ describe('AgentRuntime.handleMessage', () => {
     expect(userMsg?.content).toContain('user input');
   });
 
-  it('emits MessageSendEvent with the model response', async () => {
+  it('submits operation to executor and emits MessageSendEvent with response', async () => {
     const bus = new EventBus();
     const config = makeConfig(workspaceDir);
     const sm = makeSessionManager(workspaceDir);
-    const router = makeMockRouter('the model response');
-    const registry = new ToolRegistry();
+    const executor = makeMockExecutor('the model response');
     const cb = makeMockContextBuilder();
 
     const sentEvents: MessageSendEvent[] = [];
     bus.subscribe(MessageSendEvent, (e) => { sentEvents.push(e); });
 
-    const runtime = new AgentRuntime(config, bus, sm, router, registry, cb);
+    const runtime = new AgentRuntime(config, bus, sm, executor, cb);
     await runtime.handleMessage(makeIncomingEvent('telegram', '42'));
+
+    // Executor should have been called
+    expect(executor.submit).toHaveBeenCalledTimes(1);
+    const descriptor = (executor.submit as any).mock.calls[0][0];
+    expect(descriptor.source).toBe('channel');
+    expect(descriptor.session.mode).toBe('existing');
+    expect(descriptor.session.key).toBe('main:telegram:42');
+    expect(descriptor.streaming).toBe(true);
 
     const response = sentEvents.find((e) => e.channel === 'telegram' && e.userId === '42');
     expect(response).toBeDefined();
@@ -233,11 +236,10 @@ describe('AgentRuntime.handleMessage', () => {
     const bus = new EventBus();
     const config = makeConfig(workspaceDir);
     const sm = makeSessionManager(workspaceDir);
-    const router = makeMockRouter();
-    const registry = new ToolRegistry();
+    const executor = makeMockExecutor();
     const cb = makeMockContextBuilder();
 
-    const runtime = new AgentRuntime(config, bus, sm, router, registry, cb);
+    const runtime = new AgentRuntime(config, bus, sm, executor, cb);
 
     // First message — creates session
     await runtime.handleMessage(makeIncomingEvent());
@@ -252,39 +254,19 @@ describe('AgentRuntime.handleMessage', () => {
     expect(buildSpy.mock.calls.length).toBe(callsAfterFirst);
   });
 
-  it('triggers compaction when shouldCompact returns true', async () => {
-    const bus = new EventBus();
-    const config = makeConfig(workspaceDir);
-    const sm = makeSessionManager(workspaceDir);
-    const compactSpy = vi.spyOn(sm, 'compact').mockResolvedValue();
-    vi.spyOn(sm, 'shouldCompact').mockReturnValue(true);
-    const router = makeMockRouter();
-    const registry = new ToolRegistry();
-    const cb = makeMockContextBuilder();
-
-    const runtime = new AgentRuntime(config, bus, sm, router, registry, cb);
-    await runtime.handleMessage(makeIncomingEvent());
-
-    expect(compactSpy).toHaveBeenCalled();
-  });
-
   it('emits ErrorEvent on inference failure', async () => {
     const bus = new EventBus();
     const config = makeConfig(workspaceDir);
     const sm = makeSessionManager(workspaceDir);
-    const router = makeMockRouter();
-    // routeStream is called on iteration 0 — make it throw
-    vi.spyOn(router, 'routeStream').mockImplementation(async function* () {
+    const executor = makeMockExecutor('', async () => {
       throw new Error('provider exploded');
-      yield { delta: '', done: true }; // unreachable — satisfies generator type
     });
-    const registry = new ToolRegistry();
     const cb = makeMockContextBuilder();
 
     const errorEvents: ErrorEvent[] = [];
     bus.subscribe(ErrorEvent, (e) => { errorEvents.push(e); });
 
-    const runtime = new AgentRuntime(config, bus, sm, router, registry, cb);
+    const runtime = new AgentRuntime(config, bus, sm, executor, cb);
     // Should not throw
     await expect(runtime.handleMessage(makeIncomingEvent())).resolves.toBeUndefined();
 
@@ -298,19 +280,23 @@ describe('AgentRuntime.handleMessage', () => {
     const config = makeConfig(workspaceDir);
     const sm = makeSessionManager(workspaceDir);
 
-    // routeStream resolves after a brief delay so we can interleave
-    let routeCallCount = 0;
-    const router = makeMockRouter();
-    vi.spyOn(router, 'routeStream').mockImplementation(async function* () {
-      routeCallCount++;
+    // Executor that resolves after a brief delay so we can interleave
+    let submitCallCount = 0;
+    const executor = makeMockExecutor('', async (desc) => {
+      submitCallCount++;
       await new Promise((r) => setTimeout(r, 20));
-      yield { delta: 'delayed response', done: false };
-      yield { delta: '', done: true };
+      return {
+        operationId: 'op-' + submitCallCount,
+        sessionKey: typeof desc.session === 'object' && 'key' in desc.session
+          ? desc.session.key : 'test',
+        response: 'delayed response',
+        status: 'complete' as const,
+        durationMs: 20,
+      };
     });
 
-    const registry = new ToolRegistry();
     const cb = makeMockContextBuilder();
-    const runtime = new AgentRuntime(config, bus, sm, router, registry, cb);
+    const runtime = new AgentRuntime(config, bus, sm, executor, cb);
 
     const event = makeIncomingEvent();
 
@@ -321,122 +307,39 @@ describe('AgentRuntime.handleMessage', () => {
     ]);
 
     // Both should have run (queued, not dropped)
-    expect(routeCallCount).toBe(2);
-  });
-});
-
-// ─── Streaming ────────────────────────────────────────────────────────────────
-
-describe('AgentRuntime streaming', () => {
-  let workspaceDir: string;
-
-  beforeEach(() => {
-    workspaceDir = makeTmpDir();
+    expect(submitCallCount).toBe(2);
   });
 
-  it('emits InferenceChunkEvent for each streamed text delta', async () => {
+  it('does not emit response for SILENT/HEARTBEAT_OK', async () => {
     const bus = new EventBus();
     const config = makeConfig(workspaceDir);
     const sm = makeSessionManager(workspaceDir);
-    const router = makeMockRouter();
-
-    // Override routeStream to yield multiple distinct deltas
-    vi.spyOn(router, 'routeStream').mockImplementation(async function* () {
-      yield { delta: 'Hello', done: false };
-      yield { delta: ', world', done: false };
-      yield { delta: '!', done: false };
-      yield { delta: '', done: true };
-    });
-
-    const registry = new ToolRegistry();
-    const cb = makeMockContextBuilder();
-
-    const chunkEvents: InferenceChunkEvent[] = [];
-    bus.subscribe(InferenceChunkEvent, (e) => { chunkEvents.push(e); });
-
-    const runtime = new AgentRuntime(config, bus, sm, router, registry, cb);
-    await runtime.handleMessage(makeIncomingEvent('telegram', '99'));
-
-    // Three text deltas should have produced three chunk events
-    expect(chunkEvents).toHaveLength(3);
-    expect(chunkEvents[0]?.delta).toBe('Hello');
-    expect(chunkEvents[1]?.delta).toBe(', world');
-    expect(chunkEvents[2]?.delta).toBe('!');
-  });
-
-  it('final MessageSendEvent content matches accumulated stream', async () => {
-    const bus = new EventBus();
-    const config = makeConfig(workspaceDir);
-    const sm = makeSessionManager(workspaceDir);
-    const router = makeMockRouter();
-
-    vi.spyOn(router, 'routeStream').mockImplementation(async function* () {
-      yield { delta: 'Part1', done: false };
-      yield { delta: 'Part2', done: false };
-      yield { delta: '', done: true };
-    });
-
-    const registry = new ToolRegistry();
+    const executor = makeMockExecutor('HEARTBEAT_OK');
     const cb = makeMockContextBuilder();
 
     const sentEvents: MessageSendEvent[] = [];
     bus.subscribe(MessageSendEvent, (e) => { sentEvents.push(e); });
 
-    const runtime = new AgentRuntime(config, bus, sm, router, registry, cb);
+    const runtime = new AgentRuntime(config, bus, sm, executor, cb);
     await runtime.handleMessage(makeIncomingEvent('telegram', '77'));
 
     const response = sentEvents.find((e) => e.userId === '77');
-    expect(response?.content).toBe('Part1Part2');
+    expect(response).toBeUndefined();
   });
 
-  it('uses non-streaming route() for tool-call resubmissions', async () => {
+  it('submits with no message field (runtime manages message injection)', async () => {
     const bus = new EventBus();
     const config = makeConfig(workspaceDir);
     const sm = makeSessionManager(workspaceDir);
-    const router = makeMockRouter();
-
-    // Iteration 0 (streaming): return a tool call
-    vi.spyOn(router, 'routeStream').mockImplementation(async function* () {
-      yield {
-        delta: '',
-        done: false,
-        toolCall: { id: 'tc-1', name: 'session_status', arguments: {} },
-      };
-      yield { delta: '', done: true };
-    });
-
-    // Iteration 1 (non-streaming): final answer
-    vi.spyOn(router, 'route').mockResolvedValue({
-      content: 'status done',
-      model: 'test-model',
-      toolCalls: undefined,
-      stopReason: 'end',
-      usage: { inputTokens: 5, outputTokens: 5 },
-    });
-
-    // Register a stub tool so the loop can execute it
-    const registry = new ToolRegistry();
-    registry.register({
-      name: 'session_status',
-      description: 'Get status',
-      parameters: { type: 'object', required: [] },
-      handler: async () => ({ status: 'success' as const, data: { ok: true } }),
-    });
-
+    const executor = makeMockExecutor('ok');
     const cb = makeMockContextBuilder();
 
-    const sentEvents: MessageSendEvent[] = [];
-    bus.subscribe(MessageSendEvent, (e) => { sentEvents.push(e); });
+    const runtime = new AgentRuntime(config, bus, sm, executor, cb);
+    await runtime.handleMessage(makeIncomingEvent());
 
-    const runtime = new AgentRuntime(config, bus, sm, router, registry, cb);
-    await runtime.handleMessage(makeIncomingEvent('telegram', '55'));
-
-    // routeStream called once (iteration 0), route called once (iteration 1)
-    expect(router.routeStream).toHaveBeenCalledTimes(1);
-    expect(router.route).toHaveBeenCalledTimes(1);
-
-    const response = sentEvents.find((e) => e.userId === '55');
-    expect(response?.content).toBe('status done');
+    const descriptor = (executor.submit as any).mock.calls[0][0];
+    // Runtime manages messages itself — no message in descriptor
+    expect(descriptor.message).toBeUndefined();
   });
 });
 
@@ -448,14 +351,13 @@ describe('AgentRuntime.subscribe()', () => {
     const bus = new EventBus();
     const config = makeConfig(workspaceDir);
     const sm = makeSessionManager(workspaceDir);
-    const router = makeMockRouter('bus response');
-    const registry = new ToolRegistry();
+    const executor = makeMockExecutor('bus response');
     const cb = makeMockContextBuilder();
 
     const sentEvents: MessageSendEvent[] = [];
     bus.subscribe(MessageSendEvent, (e) => { sentEvents.push(e); });
 
-    const runtime = new AgentRuntime(config, bus, sm, router, registry, cb);
+    const runtime = new AgentRuntime(config, bus, sm, executor, cb);
     runtime.subscribe();
 
     // Emit via the bus (simulates a channel plugin emitting)
@@ -472,11 +374,6 @@ describe('AgentRuntime.subscribe()', () => {
 
 // ─── Voice Transcription (M14) ───────────────────────────────────────────────
 
-/**
- * Build a minimal mock VoiceTranscriber for use in AgentRuntime tests.
- * The real VoiceTranscriber is tested in voice/__tests__/transcriber.test.ts;
- * here we only need to verify AgentRuntime's integration behaviour.
- */
 function makeMockTranscriber(result: string | Error = 'hello from voice'): VoiceTranscriber {
   const mock = {
     transcribe: result instanceof Error
@@ -497,12 +394,11 @@ describe('AgentRuntime voice transcription (M14)', () => {
     const bus = new EventBus();
     const config = makeConfig(workspaceDir);
     const sm = makeSessionManager(workspaceDir);
-    const router = makeMockRouter();
-    const registry = new ToolRegistry();
+    const executor = makeMockExecutor();
     const cb = makeMockContextBuilder();
     const transcriber = makeMockTranscriber('this is a transcribed message');
 
-    const runtime = new AgentRuntime(config, bus, sm, router, registry, cb, transcriber);
+    const runtime = new AgentRuntime(config, bus, sm, executor, cb, transcriber);
 
     const event = new MessageReceivedEvent(
       'telegram', '123',
@@ -522,12 +418,11 @@ describe('AgentRuntime voice transcription (M14)', () => {
     const bus = new EventBus();
     const config = makeConfig(workspaceDir);
     const sm = makeSessionManager(workspaceDir);
-    const router = makeMockRouter();
-    const registry = new ToolRegistry();
+    const executor = makeMockExecutor();
     const cb = makeMockContextBuilder();
     const transcriber = makeMockTranscriber(new Error('ffmpeg not found'));
 
-    const runtime = new AgentRuntime(config, bus, sm, router, registry, cb, transcriber);
+    const runtime = new AgentRuntime(config, bus, sm, executor, cb, transcriber);
 
     const event = new MessageReceivedEvent(
       'telegram', '456',
@@ -548,12 +443,10 @@ describe('AgentRuntime voice transcription (M14)', () => {
     const bus = new EventBus();
     const config = makeConfig(workspaceDir);
     const sm = makeSessionManager(workspaceDir);
-    const router = makeMockRouter();
-    const registry = new ToolRegistry();
+    const executor = makeMockExecutor();
     const cb = makeMockContextBuilder();
-    // Deliberately omit the 7th argument — voice transcription disabled
 
-    const runtime = new AgentRuntime(config, bus, sm, router, registry, cb);
+    const runtime = new AgentRuntime(config, bus, sm, executor, cb);
 
     const event = new MessageReceivedEvent(
       'telegram', '789',
@@ -570,16 +463,15 @@ describe('AgentRuntime voice transcription (M14)', () => {
     expect(userMsg?.content).not.toContain('transcript');
   });
 
-  it('uses generic media placeholder for non-audio attachments', async () => {
+  it('builds image content as ContentPart array', async () => {
     const bus = new EventBus();
     const config = makeConfig(workspaceDir);
     const sm = makeSessionManager(workspaceDir);
-    const router = makeMockRouter();
-    const registry = new ToolRegistry();
+    const executor = makeMockExecutor();
     const cb = makeMockContextBuilder();
     const transcriber = makeMockTranscriber();
 
-    const runtime = new AgentRuntime(config, bus, sm, router, registry, cb, transcriber);
+    const runtime = new AgentRuntime(config, bus, sm, executor, cb, transcriber);
 
     const event = new MessageReceivedEvent(
       'telegram', '999',
@@ -592,24 +484,19 @@ describe('AgentRuntime voice transcription (M14)', () => {
 
     const history = sm.getHistory('main:telegram:999');
     const userMsg = history.find((m) => m.role === 'user');
-    // After inference completes, processed images are stripped from session
-    // history to prevent re-sending base64 data on every subsequent turn.
-    // The user message content is now a text stub (string), not ContentPart[].
-    expect(typeof userMsg?.content).toBe('string');
-    expect(userMsg?.content as string).toContain('[Image:');
-    expect(userMsg?.content as string).toContain('already analyzed');
+    // Images are stored as ContentPart[] with text + image parts
+    expect(Array.isArray(userMsg?.content)).toBe(true);
+    const parts = userMsg?.content as any[];
+    expect(parts.some((p: any) => p.type === 'image')).toBe(true);
     // transcribe() must NOT have been called for image media
     expect(vi.mocked((transcriber as unknown as { transcribe: ReturnType<typeof vi.fn> }).transcribe))
       .not.toHaveBeenCalled();
   });
 
   it('passes the transcriber configured model to VoiceTranscriber', () => {
-    // Verify AgentConfig.voice.model is surfaced to VoiceTranscriber at boot time.
-    // We test this at the types level — if AgentConfig accepts voice.model, this compiles.
     const config = makeConfig(workspaceDir);
     const voiceConfig = { enabled: true, model: 'Xenova/whisper-base' };
     const configWithVoice = { ...config, voice: voiceConfig };
-    // Type assertion: voice field is present and typed correctly
     expect(configWithVoice.voice?.model).toBe('Xenova/whisper-base');
     expect(configWithVoice.voice?.enabled).toBe(true);
   });
