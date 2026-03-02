@@ -57,6 +57,8 @@ import {
   OperationErrorEvent,
   BackpressureEvent,
 } from './events.js';
+import { MetricsCollector } from './metrics.js';
+import type { OperationMetrics, OperationSummary } from './metrics.js';
 
 const SOURCE = 'executor';
 
@@ -125,6 +127,9 @@ export class OperationExecutor {
 
   /** Session cleanup timers (for TTL-based cleanup) */
   private cleanupTimers = new Map<string, CleanupTimer>();
+
+  /** Metrics collector — tracks latency, throughput, error rates */
+  readonly metrics = new MetricsCollector();
 
   constructor(
     private readonly sessionManager: SessionManager,
@@ -427,9 +432,11 @@ export class OperationExecutor {
       };
 
       console.log(
-        `[${SOURCE}] op:${operation.id.slice(0, 8)} complete — ${durationMs}ms`,
+        `[${SOURCE}] op:${operation.id.slice(0, 8)} ${operation.source}:${operation.label} ` +
+          `session:${sessionKey} priority:${operation.priority} status:complete ${durationMs}ms`,
       );
       this.bus.emitSync(new OperationCompleteEvent(operation, result));
+      this.metrics.record(operation, result);
       return result;
     } catch (err) {
       const durationMs = Date.now() - startTime;
@@ -475,15 +482,26 @@ export class OperationExecutor {
           durationMs,
         };
         this.bus.emitSync(new OperationErrorEvent(operation, err, sessionKey));
+        this.metrics.record(operation, result);
         return result;
       }
 
       // ── All other errors ──────────────────────────────────────────────
+      const errResult: OperationResult = {
+        operationId: operation.id,
+        sessionKey,
+        response: '',
+        status: 'error',
+        error: err instanceof Error ? err.message : String(err),
+        durationMs,
+      };
       console.error(
-        `[${SOURCE}] op:${operation.id.slice(0, 8)} error — ${durationMs}ms:`,
-        err instanceof Error ? err.message : err,
+        `[${SOURCE}] op:${operation.id.slice(0, 8)} ${operation.source}:${operation.label} ` +
+          `session:${sessionKey} priority:${operation.priority} status:error ${durationMs}ms: ` +
+          `${err instanceof Error ? err.message : err}`,
       );
       this.bus.emitSync(new OperationErrorEvent(operation, err, sessionKey));
+      this.metrics.record(operation, errResult);
       throw err;
     }
   }
@@ -845,12 +863,13 @@ export class OperationExecutor {
       }));
   }
 
-  /** Get executor stats */
+  /** Get executor stats (live state + historical metrics) */
   getStats(): {
     activeCount: number;
     maxConcurrent: number;
     totalQueued: number;
     sessionCount: number;
+    metrics: OperationMetrics;
   } {
     let totalQueued = 0;
     for (const q of this.queues.values()) totalQueued += q.depth;
@@ -860,7 +879,15 @@ export class OperationExecutor {
       maxConcurrent: this.maxConcurrent,
       totalQueued,
       sessionCount: this.queues.size,
+      metrics: this.metrics.getMetrics(),
     };
+  }
+
+  /**
+   * Get recent operations (lightweight — no full metrics snapshot).
+   */
+  getRecentOps(limit?: number): OperationSummary[] {
+    return this.metrics.getRecent(limit);
   }
 
   /** Shutdown — reject all pending operations */

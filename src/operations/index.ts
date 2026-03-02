@@ -34,3 +34,11 @@ export {
   OperationErrorEvent,
   BackpressureEvent,
 } from './events.js';
+
+export { MetricsCollector } from './metrics.js';
+export type {
+  OperationMetrics,
+  OperationSummary,
+  LatencyStats,
+  SourceStats,
+} from './metrics.js';
