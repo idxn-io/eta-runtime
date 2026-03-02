@@ -3,20 +3,18 @@
  *
  * Tests for SubAgentManager — sub-agent lifecycle (spawn, list, kill, get, send).
  *
- * Strategy:
- * - Mock ModelRouter to return canned responses (no real API calls)
- * - Mock SessionManager, ToolRegistry, ContextBuilder with vi.fn()
- * - Test the lifecycle state machine, not inference quality
- * - Use vi.waitFor() to observe async completion of fire-and-forget spawns
+ * Phase 3 migration: mocks OperationExecutor instead of ModelRouter/ToolRegistry.
+ * The manager no longer creates InferenceLoop instances — it submits operations
+ * to the executor. Tests verify lifecycle state machine, not inference quality.
  */
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { EventBus } from '../../core/event-bus.js';
 import { SubAgentManager } from '../manager.js';
 import type { SessionManager } from '../../sessions/index.js';
-import type { ModelRouter } from '../../providers/index.js';
-import type { ToolRegistry } from '../../tools/index.js';
 import type { ContextBuilder } from '../../runtime/context-builder.js';
+import type { OperationExecutor } from '../../operations/index.js';
+import type { OperationResult, OperationDescriptor } from '../../operations/types.js';
 import type { AgentConfig } from '../../runtime/types.js';
 
 // ─── Mock Factories ────────────────────────────────────────────────────────────
@@ -45,41 +43,41 @@ function makeMockSessionManager(): SessionManager {
   } as unknown as SessionManager;
 }
 
-/** Build a mock ModelRouter that returns a final response with no tool calls */
-function makeMockModelRouter(responseContent = 'Sub-agent task complete.'): ModelRouter {
-  return {
-    route: vi.fn().mockResolvedValue({
-      content: responseContent,
-      toolCalls: undefined,
-      usage: { inputTokens: 10, outputTokens: 20 },
-      model: 'test-model',
-      stopReason: 'end',
-    }),
-    routeStream: vi.fn().mockImplementation(async function* () {
-      yield { delta: responseContent, done: false };
-      yield { done: true };
-    }),
-    setFallbacks: vi.fn(),
-    registerProvider: vi.fn(),
-    registerAlias: vi.fn(),
-  } as unknown as ModelRouter;
-}
-
-function makeMockToolRegistry(): ToolRegistry {
-  return {
-    list: vi.fn().mockReturnValue([]),
-    getSchemas: vi.fn().mockReturnValue([]),
-    execute: vi.fn().mockResolvedValue({ status: 'success', data: {} }),
-    register: vi.fn(),
-    get: vi.fn(),
-  } as unknown as ToolRegistry;
-}
-
 function makeMockContextBuilder(): ContextBuilder {
   return {
     buildSystemPrompt: vi.fn().mockResolvedValue('You are a sub-agent. Complete the task.'),
     buildRuntimeContext: vi.fn().mockReturnValue('Runtime context'),
   } as unknown as ContextBuilder;
+}
+
+/**
+ * Build a mock OperationExecutor.
+ *
+ * Default: submit() resolves immediately with a successful result.
+ * Override `submitImpl` to control timing (e.g. never-resolving for hanging tests).
+ */
+function makeMockExecutor(
+  submitImpl?: (desc: OperationDescriptor) => Promise<OperationResult>,
+): OperationExecutor {
+  const defaultSubmit = vi.fn().mockImplementation(
+    async (desc: OperationDescriptor): Promise<OperationResult> => {
+      return {
+        operationId: 'op-' + Math.random().toString(36).slice(2, 8),
+        sessionKey: typeof desc.session === 'object' && 'key' in desc.session
+          ? desc.session.key
+          : 'test-session',
+        response: 'Sub-agent task complete.',
+        status: 'complete' as const,
+        durationMs: 50,
+      };
+    },
+  );
+
+  return {
+    submit: submitImpl ? vi.fn().mockImplementation(submitImpl) : defaultSubmit,
+    submitChain: vi.fn(),
+    shutdown: vi.fn(),
+  } as unknown as OperationExecutor;
 }
 
 const baseAgentConfig: AgentConfig = {
@@ -105,28 +103,27 @@ const baseAgentConfig: AgentConfig = {
 function makeManager(
   overrides: {
     sessionManager?: SessionManager;
-    modelRouter?: ModelRouter;
-    toolRegistry?: ToolRegistry;
     contextBuilder?: ContextBuilder;
+    executor?: OperationExecutor;
   } = {},
 ) {
   const bus = new EventBus();
   const sessionManager = overrides.sessionManager ?? makeMockSessionManager();
-  const modelRouter = overrides.modelRouter ?? makeMockModelRouter();
-  const toolRegistry = overrides.toolRegistry ?? makeMockToolRegistry();
   const contextBuilder = overrides.contextBuilder ?? makeMockContextBuilder();
+  const executor = overrides.executor ?? makeMockExecutor();
 
   const manager = new SubAgentManager(
     bus,
     sessionManager,
-    modelRouter,
-    toolRegistry,
     contextBuilder,
-    baseAgentConfig,
+    { ...baseAgentConfig, workspaceDir: baseAgentConfig.workspaceDir },
     () => null,
   );
 
-  return { manager, bus, sessionManager, modelRouter, toolRegistry, contextBuilder };
+  // Late-bind executor (mirrors boot sequence)
+  manager.setExecutor(executor);
+
+  return { manager, bus, sessionManager, contextBuilder, executor };
 }
 
 // ─── Tests ────────────────────────────────────────────────────────────────────
@@ -265,14 +262,39 @@ describe('SubAgentManager', () => {
       expect(contextBuilder.buildSystemPrompt).toHaveBeenCalled();
     });
 
-    it('rejects spawn() when MAX_CONCURRENT (10) sub-agents are running', async () => {
-      // Create a router that never resolves (simulates long-running tasks)
-      const hangingRouter = {
-        ...makeMockModelRouter(),
-        route: vi.fn().mockReturnValue(new Promise(() => {})), // never resolves
-      } as unknown as ModelRouter;
+    it('submits operation to executor with correct descriptor shape', async () => {
+      const executor = makeMockExecutor();
+      const { manager } = makeManager({ executor });
 
-      const { manager } = makeManager({ modelRouter: hangingRouter });
+      const { runId } = await manager.spawn({
+        label: 'Descriptor test',
+        task: 'Check the descriptor.',
+        parentSessionKey: 'main:telegram:123',
+      });
+
+      await vi.waitFor(
+        () => expect(manager.get(runId)?.status).toBe('done'),
+        { timeout: 5000 },
+      );
+
+      expect(executor.submit).toHaveBeenCalledTimes(1);
+      const descriptor = (executor.submit as any).mock.calls[0][0];
+      expect(descriptor.source).toBe('subagent');
+      expect(descriptor.label).toContain('spawn:');
+      expect(descriptor.session.mode).toBe('existing');
+      expect(descriptor.session.key).toBe(`subagent:${runId}`);
+      expect(descriptor.message).toBe('Check the descriptor.');
+      expect(descriptor.delivery.mode).toBe('return');
+      expect(descriptor.cleanup.mode).toBe('keep');
+    });
+
+    it('rejects spawn() when MAX_CONCURRENT (10) sub-agents are running', async () => {
+      // Create an executor that never resolves (simulates long-running tasks)
+      const hangingExecutor = makeMockExecutor(
+        () => new Promise(() => {}), // never resolves
+      );
+
+      const { manager } = makeManager({ executor: hangingExecutor });
 
       // Spawn 10 sub-agents
       for (let i = 0; i < 10; i++) {
@@ -293,13 +315,12 @@ describe('SubAgentManager', () => {
       ).rejects.toThrow(/concurrency limit/i);
     });
 
-    it('marks run as failed on inference error', async () => {
-      const errorRouter = {
-        ...makeMockModelRouter(),
-        route: vi.fn().mockRejectedValue(new Error('API rate limit exceeded')),
-      } as unknown as ModelRouter;
+    it('marks run as failed on executor error', async () => {
+      const errorExecutor = makeMockExecutor(
+        async () => { throw new Error('API rate limit exceeded'); },
+      );
 
-      const { manager } = makeManager({ modelRouter: errorRouter });
+      const { manager } = makeManager({ executor: errorExecutor });
 
       const { runId } = await manager.spawn({
         label: 'Failing task',
@@ -321,12 +342,11 @@ describe('SubAgentManager', () => {
     });
 
     it('marks run as timeout when timeoutSeconds is exceeded', async () => {
-      const slowRouter = {
-        ...makeMockModelRouter(),
-        route: vi.fn().mockReturnValue(new Promise(() => {})), // never resolves
-      } as unknown as ModelRouter;
+      const hangingExecutor = makeMockExecutor(
+        () => new Promise(() => {}), // never resolves
+      );
 
-      const { manager } = makeManager({ modelRouter: slowRouter });
+      const { manager } = makeManager({ executor: hangingExecutor });
 
       const { runId } = await manager.spawn({
         label: 'Timeout task',
@@ -346,6 +366,26 @@ describe('SubAgentManager', () => {
       const run = manager.get(runId);
       expect(run!.status).toBe('timeout');
     });
+
+    it('passes noTools as tools:false to the executor descriptor', async () => {
+      const executor = makeMockExecutor();
+      const { manager } = makeManager({ executor });
+
+      const { runId } = await manager.spawn({
+        label: 'No tools test',
+        task: 'Pure inference.',
+        parentSessionKey: 'main:telegram:123',
+        noTools: true,
+      });
+
+      await vi.waitFor(
+        () => expect(manager.get(runId)?.status).toBe('done'),
+        { timeout: 5000 },
+      );
+
+      const descriptor = (executor.submit as any).mock.calls[0][0];
+      expect(descriptor.tools).toBe(false);
+    });
   });
 
   // ── list() ────────────────────────────────────────────────────────────────
@@ -357,12 +397,11 @@ describe('SubAgentManager', () => {
     });
 
     it('lists runs by parent session key', async () => {
-      const hangingRouter = {
-        ...makeMockModelRouter(),
-        route: vi.fn().mockReturnValue(new Promise(() => {})),
-      } as unknown as ModelRouter;
+      const hangingExecutor = makeMockExecutor(
+        () => new Promise(() => {}),
+      );
 
-      const { manager } = makeManager({ modelRouter: hangingRouter });
+      const { manager } = makeManager({ executor: hangingExecutor });
 
       await manager.spawn({
         label: 'Task A',
@@ -441,12 +480,11 @@ describe('SubAgentManager', () => {
 
   describe('kill()', () => {
     it('returns true and sets status to "killed" for a running sub-agent', async () => {
-      const hangingRouter = {
-        ...makeMockModelRouter(),
-        route: vi.fn().mockReturnValue(new Promise(() => {})),
-      } as unknown as ModelRouter;
+      const hangingExecutor = makeMockExecutor(
+        () => new Promise(() => {}),
+      );
 
-      const { manager } = makeManager({ modelRouter: hangingRouter });
+      const { manager } = makeManager({ executor: hangingExecutor });
 
       const { runId } = await manager.spawn({
         label: 'Kill target',
@@ -486,12 +524,11 @@ describe('SubAgentManager', () => {
     });
 
     it('can kill by sessionKey', async () => {
-      const hangingRouter = {
-        ...makeMockModelRouter(),
-        route: vi.fn().mockReturnValue(new Promise(() => {})),
-      } as unknown as ModelRouter;
+      const hangingExecutor = makeMockExecutor(
+        () => new Promise(() => {}),
+      );
 
-      const { manager } = makeManager({ modelRouter: hangingRouter });
+      const { manager } = makeManager({ executor: hangingExecutor });
 
       const { sessionKey } = await manager.spawn({
         label: 'Kill by SK',
@@ -534,25 +571,111 @@ describe('SubAgentManager', () => {
       ).rejects.toThrow(/not running/i);
     });
 
-    it('returns the sub-agent response when run is active', async () => {
-      // Use a router that allows one inference turn for send()
-      const modelRouter = makeMockModelRouter('Correction acknowledged.');
-      const { manager } = makeManager({ modelRouter });
+    it('submits send operation to executor with existing mode', async () => {
+      // Use a hanging executor for spawn so the agent stays "running"
+      let sendResolve: ((v: OperationResult) => void) | null = null;
+      let callCount = 0;
+
+      const executor = makeMockExecutor(async (desc) => {
+        callCount++;
+        if (callCount === 1) {
+          // spawn() call — hang forever
+          return new Promise(() => {});
+        }
+        // send() call — resolve with response
+        return new Promise<OperationResult>((resolve) => {
+          sendResolve = resolve;
+          // Resolve immediately for test
+          resolve({
+            operationId: 'op-send',
+            sessionKey: typeof desc.session === 'object' && 'key' in desc.session
+              ? desc.session.key
+              : 'test',
+            response: 'Correction acknowledged.',
+            status: 'complete',
+            durationMs: 30,
+          });
+        });
+      });
+
+      const { manager } = makeManager({ executor });
 
       const { runId } = await manager.spawn({
-        label: 'Correction target',
-        task: 'Doing something.',
+        label: 'Send target',
+        task: 'Initial task.',
         parentSessionKey: 'main:telegram:123',
       });
 
-      // Wait for initial task to complete first
+      // Small delay to let spawn's runAgent start
+      await new Promise((r) => setTimeout(r, 50));
+
+      // Agent is still "running" because spawn's executor call hangs
+      const response = await manager.send(runId, 'Please correct this.');
+
+      expect(response).toBe('Correction acknowledged.');
+
+      // Verify the send descriptor
+      const sendCall = (executor.submit as any).mock.calls[1];
+      expect(sendCall).toBeDefined();
+      const sendDesc = sendCall[0];
+      expect(sendDesc.source).toBe('subagent');
+      expect(sendDesc.session.mode).toBe('existing');
+      expect(sendDesc.message).toBe('Please correct this.');
+    });
+
+    it('marks run as failed when executor is not set', async () => {
+      const bus = new EventBus();
+      const sessionManager = makeMockSessionManager();
+      const contextBuilder = makeMockContextBuilder();
+
+      const manager = new SubAgentManager(
+        bus,
+        sessionManager,
+        contextBuilder,
+        { ...baseAgentConfig, workspaceDir: baseAgentConfig.workspaceDir },
+        () => null,
+      );
+
+      // Don't call setExecutor() — runAgent() should fail internally
+      const { runId } = await manager.spawn({
+        label: 'No executor',
+        task: 'Fail.',
+        parentSessionKey: 'main:telegram:123',
+      });
+
+      // Wait for the fire-and-forget runAgent() to fail
       await vi.waitFor(
-        () => expect(manager.get(runId)?.status).toBe('done'),
+        () => {
+          const run = manager.get(runId);
+          expect(run?.status).not.toBe('running');
+        },
         { timeout: 5000 },
       );
 
-      // Can't send to a done run — that's expected. This test verifies the error.
-      await expect(manager.send(runId, 'correction')).rejects.toThrow(/not running/i);
+      const run = manager.get(runId);
+      expect(run!.status).toBe('failed');
+      expect(run!.error).toMatch(/executor not set/i);
+    });
+  });
+
+  // ── setExecutor() ─────────────────────────────────────────────────────────
+
+  describe('setExecutor()', () => {
+    it('allows executor to be set after construction', () => {
+      const bus = new EventBus();
+      const sessionManager = makeMockSessionManager();
+      const contextBuilder = makeMockContextBuilder();
+
+      const manager = new SubAgentManager(
+        bus,
+        sessionManager,
+        contextBuilder,
+        { ...baseAgentConfig, workspaceDir: baseAgentConfig.workspaceDir },
+        () => null,
+      );
+
+      const executor = makeMockExecutor();
+      expect(() => manager.setExecutor(executor)).not.toThrow();
     });
   });
 });

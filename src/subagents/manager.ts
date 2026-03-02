@@ -5,7 +5,7 @@
  *
  * Each sub-agent is an isolated inference session that:
  *   1. Gets its own session key ("subagent:<runId>") and conversation history
- *   2. Shares the same EventBus, ToolRegistry, and ModelRouter as the parent
+ *   2. Shares the host agent's context (persona, tools, model preferences)
  *   3. Receives the same system prompt as the main agent (via ContextBuilder)
  *   4. Runs its task then announces the result back to the parent session
  *
@@ -15,23 +15,27 @@
  * Cancellation:
  *   kill() and timeout both add the runId to `cancelledRuns`.
  *   They also signal the AbortController so in-flight API requests are killed.
- *   InferenceLoop checks `isCancelled()` at the start of each iteration
- *   (between tool calls) and exits early. The AbortSignal cancels any
- *   in-flight HTTP request immediately.
+ *   The executor's isCancelled callback checks `cancelledRuns` between tool
+ *   call iterations. The AbortSignal cancels any in-flight HTTP request.
  *
  * Announcement:
  *   On completion (any terminal status), a MessageSendEvent is emitted on
  *   the bus so channel plugins deliver it AND the relay fires for cross-bot
  *   communication. Falls back to session injection if bus delivery fails.
+ *
+ * Phase 3 migration: inference runs through OperationExecutor instead of
+ * direct InferenceLoop instantiation. The executor owns context setup,
+ * compaction, repair, tiered system prompts, and the inference loop.
+ * The manager owns lifecycle: spawn, kill, timeout, announcement.
  */
 
 import { randomUUID } from 'node:crypto';
 import type { EventBus } from '../core/event-bus.js';
-import type { ModelRouter } from '../providers/index.js';
 import type { SessionManager } from '../sessions/index.js';
-import { ToolRegistry, InferenceLoop } from '../tools/index.js';
 import type { ContextBuilder } from '../runtime/context-builder.js';
 import type { AgentConfig } from '../runtime/types.js';
+import type { OperationExecutor } from '../operations/index.js';
+import { OperationPriority } from '../operations/index.js';
 import type { SubAgentConfig, SubAgentRun } from './types.js';
 import type { ChannelActions } from '../channels/types.js';
 import { MessageSendEvent } from '../core/event-types.js';
@@ -78,15 +82,35 @@ export class SubAgentManager {
    */
   private readonly timeoutHandles = new Map<string, ReturnType<typeof setTimeout>>();
 
+  /**
+   * Operation executor — late-bound because the executor is created after
+   * SubAgentManager in the boot sequence (executor needs fully-populated
+   * ToolRegistry which depends on sub-agent tools being registered first).
+   */
+  private executor: OperationExecutor | null = null;
+
   constructor(
     private readonly bus: EventBus,
     private readonly sessionManager: SessionManager,
-    private readonly modelRouter: ModelRouter,
-    private readonly toolRegistry: ToolRegistry,
     private readonly contextBuilder: ContextBuilder,
     private readonly agentConfig: AgentConfig,
     private readonly getChannelActions: (channelId: string) => ChannelActions | null,
   ) {}
+
+  /**
+   * Set the operation executor (called after boot creates the executor).
+   * Must be called before any spawn() or send() calls.
+   */
+  setExecutor(executor: OperationExecutor): void {
+    this.executor = executor;
+  }
+
+  private requireExecutor(): OperationExecutor {
+    if (!this.executor) {
+      throw new Error('SubAgentManager: executor not set — call setExecutor() before spawn/send');
+    }
+    return this.executor;
+  }
 
   // ─── spawn() ────────────────────────────────────────────────────────────────
 
@@ -143,8 +167,9 @@ export class SubAgentManager {
    * Send a correction message into a running sub-agent's session and wait
    * for the sub-agent's response.
    *
-   * Injects the message as a user turn and runs one inference cycle.
-   * Uses its own AbortController tied to the run's cancellation state.
+   * Submits an operation to the executor targeting the existing sub-agent session.
+   * The executor handles: tiered system prompts, compaction, repair, context
+   * ceiling, and the inference loop.
    *
    * @throws If the target sub-agent is not found or not running.
    */
@@ -153,6 +178,7 @@ export class SubAgentManager {
     message: string,
     timeoutSeconds: number = 300,
   ): Promise<string> {
+    const executor = this.requireExecutor();
     const run = this.get(target);
     if (!run) {
       throw new Error(`Sub-agent not found: ${target}`);
@@ -161,16 +187,8 @@ export class SubAgentManager {
       throw new Error(`Sub-agent '${target}' is not running (status: ${run.status})`);
     }
 
-    // Inject the correction as a user message
-    this.sessionManager.addMessage(run.sessionKey, { role: 'user', content: message });
-
     // Use the run's existing AbortController so kill() cancels send() too
     const abortController = this.abortControllers.get(run.runId);
-    const abortSignal = abortController?.signal;
-
-    // Run one inference turn
-    const loop = new InferenceLoop();
-    const isCancelled = () => this.cancelledRuns.has(run.runId);
 
     // Progress detection: reset iteration budget when subagent reports to parent
     const onProgress = (toolName: string, args: any): boolean => {
@@ -183,33 +201,21 @@ export class SubAgentManager {
       return false;
     };
 
-    // Context ceiling for subagents — same hard threshold as main agent
-    const sendHardThreshold = Math.min(this.agentConfig.compactionThreshold + 0.1, 0.95);
-    const sendContextCeiling: import('../tools/inference-loop.js').ContextCeilingOptions = {
-      ceiling: Math.floor(this.agentConfig.contextWindow * sendHardThreshold),
-      instructions: this.agentConfig.compactionInstructions,
-    };
-
-    const inferencePromise = loop.run(
-      run.sessionKey,
-      run.model,
-      this.sessionManager,
-      this.modelRouter,
-      this.toolRegistry,
-      {
-        sessionKey: run.sessionKey,
-        workspaceDir: this.agentConfig.workspaceDir,
-        bus: this.bus,
-      },
-      this.agentConfig.maxToolIterations,
-      false, // no streaming
-      isCancelled,
-      undefined, // systemPromptTiers
+    const operationPromise = executor.submit({
+      source: 'subagent',
+      label: `send:${run.label}`,
+      session: { mode: 'existing', key: run.sessionKey },
+      message,
+      model: run.model,
+      priority: OperationPriority.SUBAGENT_SEND,
+      delivery: { mode: 'return' },
+      streaming: false,
+      cleanup: { mode: 'keep' }, // sub-agent session persists across sends
+      isCancelled: () => this.cancelledRuns.has(run.runId),
+      abortSignal: abortController?.signal,
       onProgress,
-      sendContextCeiling,
-      undefined, // hasPendingMessage
-      abortSignal,
-    );
+      timeoutSeconds,
+    }).then(result => result.response);
 
     if (timeoutSeconds > 0) {
       const timeoutPromise = new Promise<never>((_, reject) =>
@@ -218,10 +224,10 @@ export class SubAgentManager {
           timeoutSeconds * 1000,
         ),
       );
-      return Promise.race([inferencePromise, timeoutPromise]);
+      return Promise.race([operationPromise, timeoutPromise]);
     }
 
-    return inferencePromise;
+    return operationPromise;
   }
 
   // ─── list() ─────────────────────────────────────────────────────────────────
@@ -391,10 +397,15 @@ export class SubAgentManager {
     }
 
     try {
-      // ── 1. Create session ──────────────────────────────────────────────────
-      this.sessionManager.getOrCreate(run.sessionKey, this.agentConfig.id);
+      const executor = this.requireExecutor();
 
-      // ── 2. Build system prompt (same persona as main agent) ────────────────
+      // ── 1. Pre-create session with system prompt ─────────────────────────
+      // The session key must be known at spawn time (returned to caller for
+      // send/history). We create the session and inject the system prompt here,
+      // then use 'existing' mode so the executor targets the known session key.
+      // The executor handles: tiered prompts, overhead, compaction, repair,
+      // context ceiling, and the inference loop.
+      this.sessionManager.getOrCreate(run.sessionKey, this.agentConfig.id);
       const systemPrompt = await this.contextBuilder.buildSystemPrompt(
         run.sessionKey,
         'subagent',
@@ -405,17 +416,7 @@ export class SubAgentManager {
         content: systemPrompt,
       });
 
-      // ── 3. Inject task as the first user message ───────────────────────────
-      this.sessionManager.addMessage(run.sessionKey, {
-        role: 'user',
-        content: run.task,
-      });
-
-      // ── 4. Run inference loop ──────────────────────────────────────────────
-      const loop = new InferenceLoop();
-      const isCancelled = () => this.cancelledRuns.has(run.runId);
-
-      // Progress callback with hard cap to prevent infinite loops
+      // ── 2. Progress callback with hard cap ─────────────────────────────────
       const hardCap = this.agentConfig.maxToolIterations * PROGRESS_HARD_CAP_MULTIPLIER;
       let totalIterations = 0;
       const onProgress = (toolName: string, args: any): boolean => {
@@ -438,39 +439,29 @@ export class SubAgentManager {
         return false;
       };
 
-      // Context ceiling for subagents
-      const spawnHardThreshold = Math.min(this.agentConfig.compactionThreshold + 0.1, 0.95);
-      const spawnContextCeiling: import('../tools/inference-loop.js').ContextCeilingOptions = {
-        ceiling: Math.floor(this.agentConfig.contextWindow * spawnHardThreshold),
-        instructions: this.agentConfig.compactionInstructions,
-      };
-
-      // When noTools is set, use an empty registry — structural guarantee
-      // that the sub-agent cannot execute any tools, regardless of prompt.
-      const effectiveRegistry = config.noTools
-        ? new ToolRegistry()
-        : this.toolRegistry;
-
-      const result = await loop.run(
-        run.sessionKey,
-        run.model,
-        this.sessionManager,
-        this.modelRouter,
-        effectiveRegistry,
-        {
-          sessionKey: run.sessionKey,
-          workspaceDir: this.agentConfig.workspaceDir,
-          bus: this.bus,
-        },
-        this.agentConfig.maxToolIterations,
-        false, // no streaming for sub-agents
-        isCancelled,
-        undefined, // systemPromptTiers
+      // ── 3. Submit to executor ──────────────────────────────────────────────
+      // Uses 'existing' mode targeting the pre-created session above.
+      // The executor handles: tiered system prompts, overhead measurement,
+      // compaction, repair, context ceiling, and the inference loop.
+      const opResult = await executor.submit({
+        source: 'subagent',
+        label: `spawn:${run.label}`,
+        session: { mode: 'existing', key: run.sessionKey },
+        message: run.task,
+        model: run.model,
+        priority: OperationPriority.SUBAGENT_SPAWN,
+        delivery: { mode: 'return' },
+        streaming: false,
+        // noTools: structural guarantee — executor uses empty tool registry
+        tools: config.noTools ? false : undefined,
+        cleanup: { mode: 'keep' }, // manager handles session cleanup in finally block
+        isCancelled: () => this.cancelledRuns.has(run.runId),
+        abortSignal: abortController.signal,
         onProgress,
-        spawnContextCeiling,
-        undefined, // hasPendingMessage
-        abortController.signal,
-      );
+        metadata: { runId: run.runId },
+      });
+
+      const result = opResult.response;
 
       // ── 5. Handle cancellation that occurred mid-loop ──────────────────────
       if (this.cancelledRuns.has(run.runId)) {

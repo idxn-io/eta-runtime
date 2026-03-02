@@ -253,15 +253,12 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
   const contextBuilder = new ContextBuilder({ ...config, workspaceDir });
 
   // ── 7b. Sub-agent manager ─────────────────────────────────────────────
-  //   Needs bus, sessions, modelRouter, toolRegistry, contextBuilder, agentConfig.
-  //   Created before memory tools so sub-agents can access ALL registered tools
-  //   (the toolRegistry reference is live — tools registered after this point
-  //    are visible to sub-agents because InferenceLoop reads getSchemas() lazily).
+  //   Needs bus, sessions, contextBuilder, agentConfig.
+  //   Created before memory tools so sub-agent tools are registered early.
+  //   Executor is late-bound via setExecutor() after it's created (step 7e).
   const subAgentManager = new SubAgentManager(
     bus,
     sessionManager,
-    modelRouter,
-    toolRegistry,
     contextBuilder,
     { ...config, workspaceDir },
     (channelId: string) => null, // TODO: implement channel actions lookup
@@ -360,6 +357,9 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
     },
   );
   console.log('[boot] operation executor ready');
+
+  // Late-bind executor to SubAgentManager (created at step 7b before executor existed)
+  subAgentManager.setExecutor(executor);
 
   // ── 8. Scheduler (optional) ───────────────────────────────────────────────
   let scheduler: Scheduler | null = null;
