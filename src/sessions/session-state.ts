@@ -79,6 +79,12 @@ export interface TelegramToolProgressComponent {
   timer: ReturnType<typeof setTimeout> | null;
 }
 
+/** Buffered passive messages — held during active tool sequences to prevent interleaving */
+export interface PassiveBufferComponent {
+  /** Messages waiting to be flushed to the session after the current tool sequence completes */
+  messages: Array<{ role: 'user'; content: string | import('../providers/types.js').ContentPart[] }>;
+}
+
 /** Telegram typing indicator state */
 export interface TelegramTypingComponent {
   /** Chat ID where typing action is being sent */
@@ -114,6 +120,9 @@ export interface SessionState {
 
   /** Telegram streaming */
   telegramStream?: TelegramStreamComponent;
+
+  /** Buffered passive messages (held during tool sequences) */
+  passiveBuffer?: PassiveBufferComponent;
 
   /** Telegram tool progress */
   telegramToolProgress?: TelegramToolProgressComponent;
@@ -470,6 +479,46 @@ export class SessionStateStore {
       clearInterval(state.telegramTyping.timer);
       state.telegramTyping = undefined;
     }
+  }
+
+  // ─── Passive Message Buffer ──────────────────────────────────────────────────
+
+  /**
+   * Buffer a passive message for later insertion into the session.
+   * Used when a passive message arrives during an active tool sequence to
+   * prevent tool_use/tool_result pair interleaving.
+   */
+  bufferPassiveMessage(
+    sessionKey: string,
+    message: { role: 'user'; content: string | import('../providers/types.js').ContentPart[] },
+  ): void {
+    const state = this.get(sessionKey);
+    if (!state.passiveBuffer) {
+      state.passiveBuffer = { messages: [] };
+    }
+    state.passiveBuffer.messages.push(message);
+  }
+
+  /**
+   * Drain all buffered passive messages for a session. Returns them in order.
+   * Clears the buffer.
+   */
+  drainPassiveBuffer(
+    sessionKey: string,
+  ): Array<{ role: 'user'; content: string | import('../providers/types.js').ContentPart[] }> {
+    const state = this.states.get(sessionKey);
+    if (!state?.passiveBuffer || state.passiveBuffer.messages.length === 0) return [];
+    const messages = state.passiveBuffer.messages;
+    state.passiveBuffer = undefined;
+    return messages;
+  }
+
+  /**
+   * Check if there are buffered passive messages.
+   */
+  hasBufferedPassive(sessionKey: string): boolean {
+    const state = this.states.get(sessionKey);
+    return (state?.passiveBuffer?.messages.length ?? 0) > 0;
   }
 
   // ─── Chat ID ────────────────────────────────────────────────────────────────

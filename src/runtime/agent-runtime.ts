@@ -360,6 +360,11 @@ export class AgentRuntime {
         );
       }
     } finally {
+      // Flush any passive messages that were buffered during tool sequences.
+      // These must be appended AFTER the tool_use/tool_result pairs are complete,
+      // not interleaved between them.
+      this.flushPassiveBuffer(sessionKey);
+
       this.sessionState.endInference(sessionKey);
       this.sessionState.drainQueue(sessionKey);
     }
@@ -447,6 +452,7 @@ export class AgentRuntime {
       console.error(`[${SOURCE}] error in group restart inference for ${sessionKey}:`, error);
       this.bus.emitSync(new ErrorEvent(SOURCE, error, 'error', SOURCE, sessionKey));
     } finally {
+      this.flushPassiveBuffer(sessionKey);
       this.sessionState.endInference(sessionKey);
       this.sessionState.setWaitingForSubstance(sessionKey, false);
     }
@@ -490,6 +496,7 @@ export class AgentRuntime {
       console.error(`[${SOURCE}] error in group inference for ${sessionKey}:`, error);
       this.bus.emitSync(new ErrorEvent(SOURCE, error, 'error', SOURCE, sessionKey));
     } finally {
+      this.flushPassiveBuffer(sessionKey);
       this.sessionState.endInference(sessionKey);
       this.sessionState.setWaitingForSubstance(sessionKey, false);
     }
@@ -726,6 +733,12 @@ export class AgentRuntime {
    * Append a passive message to session history without triggering inference.
    * Used for bot-to-bot messages in group chats — the content is visible in
    * context for future turns but no response is generated.
+   *
+   * When inference is in-flight, the message is BUFFERED instead of immediately
+   * appended. This prevents passive messages from interleaving with tool_use/
+   * tool_result pairs — a structural invariant violation that causes Anthropic
+   * 400 errors. Buffered messages are flushed by the inference loop after each
+   * tool result is persisted, or by the finally block when inference ends.
    */
   private async appendPassiveMessage(
     event: MessageReceivedEvent,
@@ -743,6 +756,20 @@ export class AgentRuntime {
       ? `${label} ${content}`
       : content; // ContentPart[] — can't easily prefix, leave as-is
 
+    // If inference is in-flight, buffer the message to prevent interleaving
+    // with tool_use/tool_result pairs. The inference loop or finally block
+    // will flush buffered messages at a safe point.
+    if (this.sessionState.isInFlight(sessionKey)) {
+      this.sessionState.bufferPassiveMessage(sessionKey, {
+        role: 'user',
+        content: labeledContent,
+      });
+      console.log(
+        `[${SOURCE}] passive message from ${event.userId} BUFFERED for ${sessionKey} — inference in-flight`,
+      );
+      return;
+    }
+
     this.sessionManager.addMessage(sessionKey, {
       role: 'user',
       content: labeledContent,
@@ -750,6 +777,27 @@ export class AgentRuntime {
 
     console.log(
       `[${SOURCE}] passive message from ${event.userId} appended to ${sessionKey} — no inference`,
+    );
+  }
+
+  /**
+   * Flush any passive messages that were buffered during tool execution.
+   * Appends them to the session in order, at a point where the tool_use/
+   * tool_result invariant is satisfied.
+   */
+  private flushPassiveBuffer(sessionKey: string): void {
+    const buffered = this.sessionState.drainPassiveBuffer(sessionKey);
+    if (buffered.length === 0) return;
+
+    for (const msg of buffered) {
+      this.sessionManager.addMessage(sessionKey, {
+        role: msg.role,
+        content: msg.content,
+      });
+    }
+
+    console.log(
+      `[${SOURCE}] flushed ${buffered.length} buffered passive message(s) to ${sessionKey}`,
     );
   }
 
