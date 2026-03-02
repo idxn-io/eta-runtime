@@ -361,6 +361,9 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
   // Late-bind executor to SubAgentManager (created at step 7b before executor existed)
   subAgentManager.setExecutor(executor);
 
+  // Late-bind executor to ModuleLoader (created at step 7d before executor existed)
+  moduleLoader.setExecutor(executor);
+
   // ── 8. Scheduler (optional) ───────────────────────────────────────────────
   let scheduler: Scheduler | null = null;
   let jobStore: JobStore | null = null;

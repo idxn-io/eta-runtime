@@ -21,6 +21,9 @@ import { ToolRegistry } from '../../tools/registry.js';
 import type { SessionManager } from '../../sessions/index.js';
 import { ModuleLoader } from '../loader.js';
 import { readManifest, writeManifest } from '../../watchdog/manifest.js';
+import type { OperationExecutor } from '../../operations/index.js';
+import type { OperationDescriptor, OperationResult } from '../../operations/types.js';
+import { OperationPriority } from '../../operations/index.js';
 
 // ─── Stub SessionManager ──────────────────────────────────────────────────────
 
@@ -681,5 +684,184 @@ describe('ModuleLoader.list()', () => {
       description: 'Test module listed',
     });
     expect(list[0]?.loadedAt).toBeGreaterThan(0);
+  });
+});
+
+// ─── setExecutor + ctx.submit ─────────────────────────────────────────────────
+
+describe('ModuleLoader ctx.submit()', () => {
+  /** Create a mock executor */
+  function makeMockExecutor(
+    submitImpl?: (desc: OperationDescriptor) => Promise<OperationResult>,
+  ): OperationExecutor {
+    const defaultSubmit = vi.fn().mockImplementation(
+      async (desc: OperationDescriptor): Promise<OperationResult> => ({
+        operationId: 'op-test',
+        sessionKey: 'test-session',
+        response: 'Module task complete.',
+        status: 'complete' as const,
+        durationMs: 50,
+      }),
+    );
+
+    return {
+      submit: submitImpl ? vi.fn().mockImplementation(submitImpl) : defaultSubmit,
+      submitChain: vi.fn(),
+      shutdown: vi.fn(),
+    } as unknown as OperationExecutor;
+  }
+
+  it('ctx.submit() throws when executor has not been set', async () => {
+    // Write a module that captures ctx.submit and exposes it
+    const compiledPath = writeModule('no-executor.mjs', `
+let _submit;
+export default {
+  id: 'no-executor',
+  async init(ctx) { _submit = ctx.submit; },
+  async dispose() {},
+};
+globalThis.__noExecutorSubmit = () => _submit;
+`);
+
+    const { loader } = makeLoader();
+    await loader.load('no-executor', compiledPath);
+
+    // Access the captured submit function
+    const submit = (globalThis as any).__noExecutorSubmit?.();
+    expect(submit).toBeDefined();
+
+    await expect(
+      submit({
+        label: 'test',
+        session: { mode: 'isolated', prefix: 'test' },
+        message: 'hello',
+        priority: OperationPriority.SCHEDULED,
+        delivery: { mode: 'return' },
+      }),
+    ).rejects.toThrow(/executor.*not available/i);
+
+    // Cleanup
+    delete (globalThis as any).__noExecutorSubmit;
+  });
+
+  it('ctx.submit() works after setExecutor() is called', async () => {
+    // Write a module that captures ctx.submit
+    const compiledPath = writeModule('with-executor.mjs', `
+let _submit;
+export default {
+  id: 'with-executor',
+  async init(ctx) { _submit = ctx.submit; },
+  async dispose() {},
+};
+globalThis.__withExecutorSubmit = () => _submit;
+`);
+
+    const { loader } = makeLoader();
+    const executor = makeMockExecutor();
+
+    // Load module BEFORE setting executor (tests late-binding)
+    await loader.load('with-executor', compiledPath);
+
+    // Now set the executor
+    loader.setExecutor(executor);
+
+    const submit = (globalThis as any).__withExecutorSubmit?.();
+    const result = await submit({
+      label: 'test-op',
+      session: { mode: 'isolated', prefix: 'test' },
+      message: 'Do something.',
+      priority: OperationPriority.MESH_TASK,
+      delivery: { mode: 'return' },
+    });
+
+    expect(result.response).toBe('Module task complete.');
+    expect(result.status).toBe('complete');
+
+    // Verify the executor received the right descriptor
+    expect(executor.submit).toHaveBeenCalledTimes(1);
+    const desc = (executor.submit as any).mock.calls[0][0];
+    expect(desc.source).toBe('module');
+    expect(desc.label).toBe('with-executor:test-op');
+    expect(desc.session.mode).toBe('isolated');
+    expect(desc.message).toBe('Do something.');
+    expect(desc.metadata?.moduleId).toBe('with-executor');
+    expect(desc.streaming).toBe(false);
+
+    // Cleanup
+    delete (globalThis as any).__withExecutorSubmit;
+  });
+
+  it('ctx.submit() uses seeded session strategy correctly', async () => {
+    const compiledPath = writeModule('seeded-test.mjs', `
+let _submit;
+export default {
+  id: 'seeded-test',
+  async init(ctx) { _submit = ctx.submit; },
+  async dispose() {},
+};
+globalThis.__seededSubmit = () => _submit;
+`);
+
+    const { loader } = makeLoader();
+    const executor = makeMockExecutor();
+    loader.setExecutor(executor);
+
+    await loader.load('seeded-test', compiledPath);
+
+    const submit = (globalThis as any).__seededSubmit?.();
+    await submit({
+      label: 'review-task',
+      session: {
+        mode: 'seeded',
+        prefix: 'review',
+        seedFrom: 'main:telegram:123',
+        anchorMessageId: 'msg-abc',
+      },
+      message: 'Review the conversation for contradictions.',
+      priority: OperationPriority.MESH_TASK,
+      delivery: { mode: 'return' },
+      timeoutSeconds: 60,
+    });
+
+    const desc = (executor.submit as any).mock.calls[0][0];
+    expect(desc.session.mode).toBe('seeded');
+    expect(desc.session.seedFrom).toBe('main:telegram:123');
+    expect(desc.session.anchorMessageId).toBe('msg-abc');
+    expect(desc.timeoutSeconds).toBe(60);
+
+    // Cleanup
+    delete (globalThis as any).__seededSubmit;
+  });
+
+  it('ctx.submit() defaults timeoutSeconds to 300 when not specified', async () => {
+    const compiledPath = writeModule('timeout-default.mjs', `
+let _submit;
+export default {
+  id: 'timeout-default',
+  async init(ctx) { _submit = ctx.submit; },
+  async dispose() {},
+};
+globalThis.__timeoutSubmit = () => _submit;
+`);
+
+    const { loader } = makeLoader();
+    const executor = makeMockExecutor();
+    loader.setExecutor(executor);
+
+    await loader.load('timeout-default', compiledPath);
+
+    const submit = (globalThis as any).__timeoutSubmit?.();
+    await submit({
+      label: 'default-timeout',
+      session: { mode: 'isolated', prefix: 'test' },
+      priority: OperationPriority.SCHEDULED,
+      delivery: { mode: 'return' },
+    });
+
+    const desc = (executor.submit as any).mock.calls[0][0];
+    expect(desc.timeoutSeconds).toBe(300);
+
+    // Cleanup
+    delete (globalThis as any).__timeoutSubmit;
   });
 });

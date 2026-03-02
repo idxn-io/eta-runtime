@@ -39,10 +39,12 @@ import type { BaseEvent } from '../core/events.js';
 import { ModuleLoadedEvent, ModuleUnloadedEvent } from '../core/event-types.js';
 import type { ToolRegistry } from '../tools/index.js';
 import type { SessionManager } from '../sessions/index.js';
-import type { RuntimeModule, ModuleContext, ModuleTaskRegistrar, ModuleInferenceRequest, ModuleInferenceResult } from './types.js';
+import type { RuntimeModule, ModuleContext, ModuleTaskRegistrar, ModuleInferenceRequest, ModuleInferenceResult, ModuleOperationRequest } from './types.js';
 import { ResourceMeter } from './resource-meter.js';
 import type { ModuleLoadJournalEntry, ModuleManifest } from '../watchdog/types.js';
 import type { TaskRegistry } from '../channels/mesh/task-registry.js';
+import type { OperationExecutor } from '../operations/index.js';
+import type { OperationResult } from '../operations/types.js';
 
 /**
  * Inference function signature matching ModuleContext.infer.
@@ -72,6 +74,13 @@ interface LoadedModuleRecord {
 export class ModuleLoader {
   private readonly loaded = new Map<string, LoadedModuleRecord>();
 
+  /**
+   * Operation executor — late-bound because the executor is created after
+   * the ModuleLoader in the boot sequence. Modules loaded before setExecutor()
+   * get a ctx.submit() that throws with a helpful error.
+   */
+  private executor: OperationExecutor | null = null;
+
   constructor(
     /** Base directory for module source/dist subdirectories */
     private readonly modulesDir: string,
@@ -87,6 +96,16 @@ export class ModuleLoader {
     /** Optional inference function for subjective task handlers */
     private readonly inferFn?: ModuleInferFn,
   ) {}
+
+  /**
+   * Set the operation executor (called after boot creates the executor).
+   * Modules loaded after this call get a working ctx.submit().
+   * Modules loaded before still work — their submit() closure captures
+   * `this.executor` by reference, so it becomes available once set.
+   */
+  setExecutor(executor: OperationExecutor): void {
+    this.executor = executor;
+  }
 
   // ─── load() ─────────────────────────────────────────────────────────────────
 
@@ -161,6 +180,31 @@ export class ModuleLoader {
           `This usually means the ModelRouter was not passed to the ModuleLoader at boot time.`,
         );
       }),
+      // Late-bound: closure captures `this.executor` by reference.
+      // If setExecutor() hasn't been called yet, the closure reads null and throws.
+      // Once set, all modules get a working submit() even if loaded before the executor.
+      submit: async (request: ModuleOperationRequest): Promise<OperationResult> => {
+        if (!this.executor) {
+          throw new Error(
+            `Module '${moduleId}' called ctx.submit() but the executor is not available yet. ` +
+            `This usually means the executor hasn't been created during boot.`,
+          );
+        }
+        return this.executor.submit({
+          source: 'module',
+          label: `${moduleId}:${request.label}`,
+          session: request.session,
+          message: request.message,
+          model: request.model,
+          tools: request.tools,
+          priority: request.priority,
+          delivery: request.delivery,
+          cleanup: request.cleanup,
+          timeoutSeconds: request.timeoutSeconds ?? 300,
+          streaming: false, // Modules don't stream
+          metadata: { ...request.metadata, moduleId },
+        });
+      },
     };
 
     // Step 6: Call init() with a 30-second timeout

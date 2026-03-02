@@ -18,6 +18,7 @@ import type { ToolRegistry } from '../tools/index.js';
 import type { SessionManager } from '../sessions/index.js';
 import type { ResourceMeter } from './resource-meter.js';
 import type { TaskHandler, TaskResult } from '../channels/mesh/task-registry.js';
+import type { OperationResult, SessionStrategy, DeliveryStrategy, OperationPriority, SessionCleanup } from '../operations/types.js';
 
 // ─── Module Inference ─────────────────────────────────────────────────────────
 
@@ -54,6 +55,51 @@ export interface ModuleInferenceResult {
     inputTokens: number;
     outputTokens: number;
   };
+}
+
+// ─── Module Operation Request ─────────────────────────────────────────────────
+
+/**
+ * Constrained operation submission for module use.
+ *
+ * Exposes session strategy, model selection, and delivery — but NOT
+ * cancellation, abort signals, or progress callbacks (those are runtime
+ * concerns). Source is always 'module', set by the wrapper.
+ *
+ * This is the module's path to the Operation Executor — for submitting
+ * full agentic tasks (with tools, system prompts, compaction) rather than
+ * the bare-model `ctx.infer()` which is tool-less prompt completion.
+ */
+export interface ModuleOperationRequest {
+  /** Human-readable label for logging/observability */
+  label: string;
+
+  /** Session setup strategy (existing, isolated, or seeded) */
+  session: SessionStrategy;
+
+  /** The message to inject as user content */
+  message?: string;
+
+  /** Model override (falls back to agent config default) */
+  model?: string;
+
+  /** Whether tools are available (default: true) */
+  tools?: boolean;
+
+  /** Execution priority */
+  priority: OperationPriority;
+
+  /** How to deliver the result */
+  delivery: DeliveryStrategy;
+
+  /** Session cleanup (default: ttl for isolated/seeded, keep for existing) */
+  cleanup?: SessionCleanup;
+
+  /** Timeout in seconds (0 = no timeout, default: 300) */
+  timeoutSeconds?: number;
+
+  /** Metadata — passed through to events */
+  metadata?: Record<string, unknown>;
 }
 
 // ─── Module Context ───────────────────────────────────────────────────────────
@@ -108,6 +154,24 @@ export interface ModuleContext {
    * The handler controls the prompt, model choice, and scope.
    */
   infer: (request: ModuleInferenceRequest) => Promise<ModuleInferenceResult>;
+
+  /**
+   * Submit an operation to the executor — full agentic inference with tools,
+   * system prompts, compaction, and session management.
+   *
+   * Unlike `infer()` (bare model call), `submit()` runs the complete inference
+   * pipeline: tiered system prompts, overhead measurement, compaction, repair,
+   * context ceiling, and the tool-use loop.
+   *
+   * Use cases:
+   * - Mesh task handlers that need to reason with tools (seeded from source session)
+   * - Module-initiated background work (isolated sessions)
+   * - Consequence framework: module reviews group chat → submits corrective operation
+   *
+   * Source is always 'module'. The executor handles all lifecycle concerns.
+   * Late-bound: throws if the executor hasn't been set yet (pre-boot).
+   */
+  submit: (request: ModuleOperationRequest) => Promise<OperationResult>;
 }
 
 // Re-export task-registry types for module convenience

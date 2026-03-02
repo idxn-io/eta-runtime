@@ -5,7 +5,7 @@
  */
 
 // ─── Types ────────────────────────────────────────────────────────────────────
-export type { RuntimeModule, ModuleContext, ModuleInferenceRequest, ModuleInferenceResult, ModuleTaskRegistrar, TaskHandler, TaskResult } from './types.js';
+export type { RuntimeModule, ModuleContext, ModuleInferenceRequest, ModuleInferenceResult, ModuleOperationRequest, ModuleTaskRegistrar, TaskHandler, TaskResult } from './types.js';
 export type { ResourceLimits, ResourceSnapshot, ResourceCategory } from './resource-meter.js';
 
 // ─── Resource Meter ───────────────────────────────────────────────────────────
