@@ -198,6 +198,29 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
   // Task registry for cross-runtime dispatch — shared between mesh and modules
   const taskRegistry = new TaskRegistry();
 
+  // Constrained inference wrapper for modules — translates ModuleInferenceRequest
+  // to full InferenceRequest, strips runtime internals from the result.
+  const moduleInferFn: import('../modules/loader.js').ModuleInferFn = async (request) => {
+    const result = await modelRouter.route({
+      model: request.model,
+      messages: request.messages.map((m) => ({
+        role: m.role as 'user' | 'assistant' | 'system',
+        content: m.content,
+      })),
+      systemPrompt: request.systemPrompt,
+      maxTokens: request.maxTokens ?? 4096,
+      temperature: request.temperature,
+    });
+    return {
+      content: result.content,
+      model: result.model,
+      usage: {
+        inputTokens: result.usage.inputTokens,
+        outputTokens: result.usage.outputTokens,
+      },
+    };
+  };
+
   const moduleLoader = new ModuleLoader(
     modulesDir,
     bus,
@@ -206,6 +229,7 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
     moduleJournalPath,
     moduleManifestPath,
     taskRegistry,
+    moduleInferFn,
   );
 
   // Register module management tools so the agent can write/load/unload modules

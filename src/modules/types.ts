@@ -19,6 +19,43 @@ import type { SessionManager } from '../sessions/index.js';
 import type { ResourceMeter } from './resource-meter.js';
 import type { TaskHandler, TaskResult } from '../channels/mesh/task-registry.js';
 
+// ─── Module Inference ─────────────────────────────────────────────────────────
+
+/**
+ * Constrained inference request for module use.
+ * Exposes model selection, messages, and tuning knobs — but NOT
+ * runtime internals (signal, systemPromptTiers, tools).
+ * Modules that need tool-calling should use the full agent loop, not direct inference.
+ */
+export interface ModuleInferenceRequest {
+  /** Model identifier or alias (e.g. 'sonnet', 'haiku', 'opus') */
+  model: string;
+  /** Conversation messages */
+  messages: Array<{ role: 'user' | 'assistant' | 'system'; content: string }>;
+  /** System prompt */
+  systemPrompt?: string;
+  /** Max tokens to generate (default: 4096) */
+  maxTokens?: number;
+  /** Temperature (default: provider default) */
+  temperature?: number;
+}
+
+/**
+ * Inference result returned to modules.
+ * Content + usage for cost awareness.
+ */
+export interface ModuleInferenceResult {
+  /** Generated text */
+  content: string;
+  /** Actual model used (resolved from alias) */
+  model: string;
+  /** Token usage */
+  usage: {
+    inputTokens: number;
+    outputTokens: number;
+  };
+}
+
 // ─── Module Context ───────────────────────────────────────────────────────────
 
 /**
@@ -64,9 +101,16 @@ export interface ModuleContext {
   resources: ResourceMeter;
   /** Task registry — register handlers for cross-runtime mesh task dispatch */
   tasks: ModuleTaskRegistrar;
+  /**
+   * Targeted inference — invoke the model router directly.
+   * For subjective task handlers that need judgment/reasoning.
+   * Constrained API surface: no tool-calling, no streaming, no abort signals.
+   * The handler controls the prompt, model choice, and scope.
+   */
+  infer: (request: ModuleInferenceRequest) => Promise<ModuleInferenceResult>;
 }
 
-// Re-export for module convenience
+// Re-export task-registry types for module convenience
 export type { TaskHandler, TaskResult };
 
 // ─── Runtime Module ───────────────────────────────────────────────────────────

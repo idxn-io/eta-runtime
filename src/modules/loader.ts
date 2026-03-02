@@ -39,10 +39,16 @@ import type { BaseEvent } from '../core/events.js';
 import { ModuleLoadedEvent, ModuleUnloadedEvent } from '../core/event-types.js';
 import type { ToolRegistry } from '../tools/index.js';
 import type { SessionManager } from '../sessions/index.js';
-import type { RuntimeModule, ModuleContext, ModuleTaskRegistrar } from './types.js';
+import type { RuntimeModule, ModuleContext, ModuleTaskRegistrar, ModuleInferenceRequest, ModuleInferenceResult } from './types.js';
 import { ResourceMeter } from './resource-meter.js';
 import type { ModuleLoadJournalEntry, ModuleManifest } from '../watchdog/types.js';
 import type { TaskRegistry } from '../channels/mesh/task-registry.js';
+
+/**
+ * Inference function signature matching ModuleContext.infer.
+ * Provided by boot.ts as a wrapper around ModelRouter.route().
+ */
+export type ModuleInferFn = (request: ModuleInferenceRequest) => Promise<ModuleInferenceResult>;
 import {
   readManifest,
   writeManifest,
@@ -78,6 +84,8 @@ export class ModuleLoader {
     private readonly manifestPath: string,
     /** Optional task registry for cross-runtime task dispatch */
     private readonly taskRegistry?: TaskRegistry,
+    /** Optional inference function for subjective task handlers */
+    private readonly inferFn?: ModuleInferFn,
   ) {}
 
   // ─── load() ─────────────────────────────────────────────────────────────────
@@ -147,6 +155,12 @@ export class ModuleLoader {
       moduleId,
       resources: resourceMeter,
       tasks: taskRegistrar,
+      infer: this.inferFn ?? (async () => {
+        throw new Error(
+          `Module '${moduleId}' called ctx.infer() but no inference function is available. ` +
+          `This usually means the ModelRouter was not passed to the ModuleLoader at boot time.`,
+        );
+      }),
     };
 
     // Step 6: Call init() with a 30-second timeout
