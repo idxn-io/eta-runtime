@@ -109,7 +109,7 @@ describe('exec_read tool', () => {
 
   it('supports offset-based sequential reads', async () => {
     const spawn = await execTool.handler(
-      { command: 'echo -n AAABBBCCC', name: 'offset-test' },
+      { command: "printf 'AAABBBCCC'", name: 'offset-test' },
       makeContext(),
     );
     const { taskId } = spawn.data as { taskId: string };
@@ -132,7 +132,7 @@ describe('exec_read tool', () => {
 
   it('supports negative offset (read from end)', async () => {
     const spawn = await execTool.handler(
-      { command: 'echo -n AAABBBCCC', name: 'neg-offset-test' },
+      { command: "printf 'AAABBBCCC'", name: 'neg-offset-test' },
       makeContext(),
     );
     const { taskId } = spawn.data as { taskId: string };
@@ -148,7 +148,7 @@ describe('exec_read tool', () => {
 
   it('clamps negative offset that exceeds buffer length', async () => {
     const spawn = await execTool.handler(
-      { command: 'echo -n ABC', name: 'neg-clamp-test' },
+      { command: "printf 'ABC'", name: 'neg-clamp-test' },
       makeContext(),
     );
     const { taskId } = spawn.data as { taskId: string };

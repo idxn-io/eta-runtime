@@ -300,8 +300,8 @@ describe('BrowserChannelPlugin', () => {
 
     const p = collectMessages(ws, 2);
 
-    await bus.emit(new InferenceChunkEvent('session-1', 'Hello', 'test'));
-    await bus.emit(new InferenceChunkEvent('session-1', ' world', 'test'));
+    await bus.emit(new InferenceChunkEvent('main:browser:test-user', 'Hello', 'test'));
+    await bus.emit(new InferenceChunkEvent('main:browser:test-user', ' world', 'test'));
 
     const msgs = await p;
     expect(msgs[0]).toEqual({ type: 'chunk', delta: 'Hello' });
