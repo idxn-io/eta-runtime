@@ -82,6 +82,7 @@ export interface BootResult {
   scheduler: Scheduler | null;
   moduleLoader: ModuleLoader;
   subAgentManager: SubAgentManager;
+  executor: import('../operations/index.js').OperationExecutor;
   shutdown: (reason?: string, wake?: string) => Promise<void>;
 }
 
@@ -334,6 +335,32 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
   }
   console.log(`[boot] skills: ${skillLoader.listInstalled().filter(s => s.status === 'active').length} active, ${skillTools.length} management tools registered`);
 
+  // ── 7e. Operation Executor ───────────────────────────────────────────────
+  //   Unified inference management layer. Every inference request flows through
+  //   the executor: channel messages, scheduled jobs, sub-agent turns, mesh tasks.
+  //   The executor handles: session setup, tiered system prompts, compaction,
+  //   repair, context ceiling, inference loop dispatch, and result delivery.
+  //   Created before the scheduler so scheduled jobs can submit operations.
+  const { OperationExecutor } = await import('../operations/index.js');
+  const executor = new OperationExecutor(
+    sessionManager,
+    contextBuilder,
+    modelRouter,
+    toolRegistry,
+    bus,
+    {
+      agentId: config.id ?? config.name ?? 'unknown',
+      model: config.model,
+      workspaceDir,
+      maxToolIterations: config.maxToolIterations ?? 25,
+      contextWindow: config.contextWindow,
+      compactionThreshold: config.compactionThreshold ?? 0.75,
+      compactionInstructions: config.compactionInstructions,
+      maxConcurrent: 4,
+    },
+  );
+  console.log('[boot] operation executor ready');
+
   // ── 8. Scheduler (optional) ───────────────────────────────────────────────
   let scheduler: Scheduler | null = null;
   let jobStore: JobStore | null = null;
@@ -349,11 +376,10 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
       jobStore,
       bus,
       sessionManager,
-      modelRouter,
-      toolRegistry,
       contextBuilder,
       { ...config, workspaceDir },
       schedulerConfig,
+      executor,
     );
 
     // Register cron tools — agent can now manage its own schedule
@@ -818,6 +844,10 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
       console.log('[boot] scheduler stopped');
     }
 
+    // Shutdown executor — reject all pending operations
+    executor.shutdown(reason ?? 'runtime shutting down');
+    console.log('[boot] operation executor shut down');
+
     await channelManager.stopAll();
 
     // Dispose all loaded modules (calls dispose() on each, unsubscribes tracked handlers)
@@ -925,7 +955,7 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
     wakeTimer.unref();
   }
 
-  return { bus, runtime, channels, channelManager, scheduler, moduleLoader, subAgentManager, shutdown };
+  return { bus, runtime, channels, channelManager, scheduler, moduleLoader, subAgentManager, executor, shutdown };
 }
 
 // ─── Heartbeat ────────────────────────────────────────────────────────────────

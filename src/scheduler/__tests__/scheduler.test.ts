@@ -19,10 +19,9 @@ import { SchedulerFiredEvent, MessageSendEvent } from '../../core/event-types.js
 import { JobStore } from '../job-store.js';
 import { Scheduler } from '../scheduler.js';
 import type { SessionManager } from '../../sessions/index.js';
-import type { ModelRouter } from '../../providers/index.js';
-import type { ToolRegistry } from '../../tools/index.js';
 import type { ContextBuilder } from '../../runtime/context-builder.js';
 import type { AgentConfig } from '../../runtime/types.js';
+import type { OperationExecutor } from '../../operations/index.js';
 import type { CronJobDefinition, SchedulerConfig } from '../types.js';
 
 // ─── Minimal mocks ─────────────────────────────────────────────────────────────
@@ -36,28 +35,6 @@ function makeMocks() {
     compact: vi.fn().mockResolvedValue(undefined),
     getTokenBudget: vi.fn().mockReturnValue({ used: 0, limit: 200000, remaining: 200000 }),
     updateTokenUsage: vi.fn(),
-  };
-
-  const modelRouter = {
-    route: vi.fn().mockResolvedValue({
-      content: 'Agent response.',
-      toolCalls: undefined,
-      usage: { inputTokens: 10, outputTokens: 5 },
-      model: 'test-model',
-      stopReason: 'end',
-    }),
-    routeStream: vi.fn(),
-    setFallbacks: vi.fn(),
-    registerProvider: vi.fn(),
-    registerAlias: vi.fn(),
-  };
-
-  const toolRegistry = {
-    list: vi.fn().mockReturnValue([]),
-    getSchemas: vi.fn().mockReturnValue([]),
-    execute: vi.fn().mockResolvedValue({ status: 'success', data: {} }),
-    register: vi.fn(),
-    get: vi.fn(),
   };
 
   const contextBuilder = {
@@ -85,7 +62,25 @@ function makeMocks() {
     aliases: {},
   };
 
-  return { sessionManager, modelRouter, toolRegistry, contextBuilder, agentConfig };
+  /** Mock executor — submit returns a canned OperationResult */
+  const executor = {
+    submit: vi.fn().mockResolvedValue({
+      operationId: 'op-test-001',
+      sessionKey: 'test:session',
+      response: 'Agent response.',
+      status: 'complete',
+      durationMs: 100,
+    }),
+    submitChain: vi.fn().mockResolvedValue({
+      chainId: 'chain-001',
+      steps: [],
+      status: 'complete',
+    }),
+    shutdown: vi.fn(),
+    getStats: vi.fn().mockReturnValue({ activeCount: 0, maxConcurrent: 4, totalQueued: 0, sessionCount: 0 }),
+  };
+
+  return { sessionManager, contextBuilder, agentConfig, executor };
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -119,8 +114,6 @@ function makeScheduler(
     store,
     bus,
     mocks.sessionManager as unknown as SessionManager,
-    mocks.modelRouter as unknown as ModelRouter,
-    mocks.toolRegistry as unknown as ToolRegistry,
     mocks.contextBuilder as unknown as ContextBuilder,
     mocks.agentConfig as unknown as AgentConfig,
     {
@@ -129,6 +122,7 @@ function makeScheduler(
       mainSessionKey: 'main:telegram:12345',
       ...config,
     },
+    mocks.executor as unknown as OperationExecutor,
   );
 }
 
@@ -259,12 +253,11 @@ describe('Scheduler', () => {
 
   // ─── systemEvent payload ─────────────────────────────────────────────────
 
-  it('systemEvent injects text into main session', async () => {
+  it('systemEvent submits operation with existing session mode', async () => {
     const mocks = makeMocks();
     const scheduler = makeScheduler(store, bus, mocks);
     // Session exists with messages
     mocks.sessionManager.getOrCreate.mockReturnValue({ messages: [{ role: 'system', content: 'sys' }] });
-    mocks.sessionManager.getHistory.mockReturnValue([{ role: 'system', content: 'sys' }]);
 
     const job = makeJob({
       payload: { kind: 'systemEvent', text: 'check in' },
@@ -274,21 +267,19 @@ describe('Scheduler', () => {
     const run = await scheduler.forceRun('test-job');
 
     expect(run.status).toBe('success');
-    // Should have added the user message
-    const addMessageCalls = mocks.sessionManager.addMessage.mock.calls;
-    const userMessages = addMessageCalls.filter(
-      (c: unknown[]) => (c[1] as { role: string }).role === 'user',
-    );
-    expect(userMessages.length).toBeGreaterThan(0);
-    expect((userMessages[0]![1] as { content: string }).content).toBe('check in');
+    // Verify executor.submit was called with the right descriptor
+    expect(mocks.executor.submit).toHaveBeenCalledTimes(1);
+    const descriptor = mocks.executor.submit.mock.calls[0]![0];
+    expect(descriptor.source).toBe('scheduler');
+    expect(descriptor.session).toEqual({ mode: 'existing', key: 'main:telegram:12345' });
+    expect(descriptor.message).toBe('check in');
   });
 
   // ─── agentTurn payload ───────────────────────────────────────────────────
 
-  it('agentTurn creates isolated session key cron:<jobId>:<runId>', async () => {
+  it('agentTurn submits isolated operation with cron prefix', async () => {
     const mocks = makeMocks();
     const scheduler = makeScheduler(store, bus, mocks);
-    mocks.sessionManager.getOrCreate.mockReturnValue({ messages: [] });
 
     const job = makeJob({
       id: 'at-job',
@@ -301,12 +292,13 @@ describe('Scheduler', () => {
 
     expect(run.status).toBe('success');
 
-    // Session key should start with 'cron:at-job:'
-    const getOrCreateCalls = mocks.sessionManager.getOrCreate.mock.calls;
-    const cronSession = getOrCreateCalls.find((c: unknown[]) =>
-      (c[0] as string).startsWith('cron:at-job:'),
-    );
-    expect(cronSession).toBeDefined();
+    // Verify executor.submit was called with isolated mode and cron prefix
+    expect(mocks.executor.submit).toHaveBeenCalledTimes(1);
+    const descriptor = mocks.executor.submit.mock.calls[0]![0];
+    expect(descriptor.source).toBe('scheduler');
+    expect(descriptor.session.mode).toBe('isolated');
+    expect(descriptor.session.prefix).toBe('cron:at-job');
+    expect(descriptor.message).toBe('Do a task');
   });
 
   // ─── Delivery ─────────────────────────────────────────────────────────────
@@ -360,7 +352,7 @@ describe('Scheduler', () => {
 
   it('records failed run when inference throws', async () => {
     const mocks = makeMocks();
-    mocks.modelRouter.route.mockRejectedValue(new Error('provider down'));
+    mocks.executor.submit.mockRejectedValue(new Error('provider down'));
     const scheduler = makeScheduler(store, bus, mocks);
 
     const job = makeJob({

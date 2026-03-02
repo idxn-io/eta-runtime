@@ -8,11 +8,11 @@
  * and executes them according to their payload type.
  *
  * Execution modes:
- *   systemEvent  — Inject text into an existing main session. Triggers a full
- *                  inference turn on that session (same as if the user sent a message).
- *   agentTurn    — Create an isolated session keyed "cron:<jobId>:<runId>",
- *                  inject a system prompt + task message, run the inference loop,
- *                  collect the result, and optionally deliver it via MessageSendEvent.
+ *   systemEvent  — Inject text into an existing main session via the Operation
+ *                  Executor. Gets full context: tiered system prompts, compaction,
+ *                  repair, context ceiling — same quality as a channel message.
+ *   agentTurn    — Submit an isolated operation via the executor. The executor
+ *                  handles session creation, system prompt, and full inference lifecycle.
  *
  * Design:
  * - setInterval tick loop — no external scheduler dependency
@@ -21,17 +21,21 @@
  * - One-shot (kind: 'at') jobs are auto-disabled after firing
  * - SchedulerFiredEvent is emitted at the start of each job execution
  * - forceRun() allows manual triggering regardless of schedule
+ *
+ * Phase 2 migration: inference runs through OperationExecutor instead of
+ * direct InferenceLoop instantiation. The executor owns context setup,
+ * compaction, repair, and the inference loop. The scheduler just creates
+ * operation descriptors and submits them.
  */
 
 import { randomUUID } from 'node:crypto';
 import type { EventBus } from '../core/event-bus.js';
 import { SchedulerFiredEvent, MessageSendEvent } from '../core/event-types.js';
-import type { ModelRouter } from '../providers/index.js';
 import type { SessionManager } from '../sessions/index.js';
-import type { ToolRegistry } from '../tools/index.js';
-import { InferenceLoop } from '../tools/index.js';
 import type { ContextBuilder } from '../runtime/context-builder.js';
 import type { AgentConfig } from '../runtime/types.js';
+import type { OperationExecutor } from '../operations/index.js';
+import { OperationPriority } from '../operations/index.js';
 import { JobStore } from './job-store.js';
 import type { CronJobDefinition, JobRun, SchedulerConfig } from './types.js';
 import { nextOccurrence } from './schedule-parser.js';
@@ -52,11 +56,10 @@ export class Scheduler {
     private readonly store: JobStore,
     private readonly bus: EventBus,
     private readonly sessionManager: SessionManager,
-    private readonly modelRouter: ModelRouter,
-    private readonly toolRegistry: ToolRegistry,
     private readonly contextBuilder: ContextBuilder,
     private readonly agentConfig: AgentConfig,
     private readonly config: SchedulerConfig,
+    private readonly executor: OperationExecutor,
   ) {}
 
   // ─── Lifecycle ─────────────────────────────────────────────────────────────
@@ -229,8 +232,15 @@ export class Scheduler {
   }
 
   /**
-   * systemEvent — inject text into the main session as a user message,
-   * then run the inference loop to get a response.
+   * systemEvent — inject text into the main session via the Operation Executor.
+   *
+   * Pre-flight: ensures the main session exists and has a system prompt.
+   * This is necessary because the executor's 'existing' mode correctly errors
+   * if the session doesn't exist, but systemEvent jobs may fire before any
+   * user message has created the session.
+   *
+   * The executor handles: tiered system prompts, overhead measurement,
+   * compaction, repair, context ceiling, and the inference loop.
    */
   private async runSystemEvent(
     job: CronJobDefinition,
@@ -244,10 +254,9 @@ export class Scheduler {
       return { text: '' };
     }
 
-    // Ensure the session exists (may already have a system prompt from channel boot)
+    // Pre-flight: ensure session exists with system prompt.
+    // The executor's 'existing' mode requires the session to already exist.
     const session = this.sessionManager.getOrCreate(mainSessionKey, this.agentConfig.id);
-
-    // If brand new session, inject system prompt
     if (session.messages.length === 0) {
       const systemPrompt = await this.contextBuilder.buildSystemPrompt(
         mainSessionKey,
@@ -260,82 +269,49 @@ export class Scheduler {
       });
     }
 
-    // Inject the system event text as a user message
-    this.sessionManager.addMessage(mainSessionKey, {
-      role: 'user',
-      content: text,
+    // Submit to executor — it handles everything from here
+    const result = await this.executor.submit({
+      source: 'scheduler',
+      label: `systemEvent:${job.name}`,
+      session: { mode: 'existing', key: mainSessionKey },
+      message: text,
+      priority: OperationPriority.HEARTBEAT,
+      delivery: { mode: 'none' }, // scheduler handles delivery itself
+      streaming: false,
+      cleanup: { mode: 'keep' }, // main session persists
     });
 
-    // Run inference
-    const loop = new InferenceLoop();
-    const response = await loop.run(
-      mainSessionKey,
-      this.agentConfig.model,
-      this.sessionManager,
-      this.modelRouter,
-      this.toolRegistry,
-      {
-        sessionKey: mainSessionKey,
-        workspaceDir: this.agentConfig.workspaceDir,
-        bus: this.bus,
-      },
-      this.agentConfig.maxToolIterations,
-      false, // no streaming for scheduled jobs
-    );
-
-    return { text: response };
+    return { text: result.response };
   }
 
   /**
-   * agentTurn — create an isolated session, inject system prompt + task message,
-   * run inference loop, return the result.
+   * agentTurn — submit an isolated operation via the executor.
+   *
+   * The executor handles: session creation, system prompt injection,
+   * tiered prompts, overhead measurement, compaction, repair,
+   * context ceiling, and the inference loop.
    */
   private async runAgentTurn(
     job: CronJobDefinition,
     payload: { kind: 'agentTurn'; message: string; model?: string; timeoutSeconds?: number },
-    runId: string,
+    _runId: string,
   ): Promise<{ text: string; tokensUsed?: number }> {
-    const sessionKey = `cron:${job.id}:${runId}`;
-
-    // Create isolated session
-    this.sessionManager.getOrCreate(sessionKey, this.agentConfig.id);
-
-    // Inject system prompt (isolated sessions get their own persona context)
-    const systemPrompt = await this.contextBuilder.buildSystemPrompt(
-      sessionKey,
-      'scheduler',
-      this.sessionManager,
-    );
-    this.sessionManager.addMessage(sessionKey, {
-      role: 'system',
-      content: systemPrompt,
-    });
-
-    // Inject the task message as a user turn
-    this.sessionManager.addMessage(sessionKey, {
-      role: 'user',
-      content: payload.message,
-    });
-
     const model = payload.model ?? this.agentConfig.model;
 
-    const loop = new InferenceLoop();
-    const response = await loop.run(
-      sessionKey,
+    const result = await this.executor.submit({
+      source: 'scheduler',
+      label: `agentTurn:${job.name}`,
+      session: { mode: 'isolated', prefix: `cron:${job.id}` },
+      message: payload.message,
       model,
-      this.sessionManager,
-      this.modelRouter,
-      this.toolRegistry,
-      {
-        sessionKey,
-        workspaceDir: this.agentConfig.workspaceDir,
-        bus: this.bus,
-      },
-      this.agentConfig.maxToolIterations,
-      false,
-    );
+      priority: OperationPriority.SCHEDULED,
+      delivery: { mode: 'none' }, // scheduler handles delivery itself
+      streaming: false,
+      cleanup: { mode: 'ttl', minutes: 5 }, // isolated sessions expire
+      timeoutSeconds: payload.timeoutSeconds,
+    });
 
-    return { text: response };
+    return { text: result.response };
   }
 
   // ─── Delivery ──────────────────────────────────────────────────────────────
