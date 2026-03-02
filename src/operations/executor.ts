@@ -396,9 +396,11 @@ export class OperationExecutor {
         systemPromptTiers,
         operation.onProgress,
         contextCeiling,
-        operation.checkPendingMessages
-          ? () => this.hasQueuedMessages(sessionKey)
-          : undefined,
+        typeof operation.checkPendingMessages === 'function'
+          ? operation.checkPendingMessages
+          : operation.checkPendingMessages
+            ? () => this.hasQueuedMessages(sessionKey)
+            : undefined,
         operation.abortSignal,
       );
 
@@ -446,6 +448,7 @@ export class OperationExecutor {
         this.repairSession(sessionKey);
 
         if (operation.delivery.mode === 'channel') {
+          // Executor owns button delivery for channel-mode operations
           const continueMsg = err.lastContent
             ? `${err.lastContent}\n\n⚠️ _Turn limit reached — still more work to do._`
             : `⚠️ _Turn limit reached mid-task. Continue?_`;
@@ -459,11 +462,6 @@ export class OperationExecutor {
             SOURCE,
             sessionKey,
           );
-          // Button callback behavior (channel plugin responsibility):
-          // - Continue: edit message to replace buttons with "▶️ Continuing...",
-          //   then inject continuation prompt as new user message
-          // - Stop: edit message to replace buttons with "⏹️ Stopped."
-          // Buttons must not persist after tap — stale UI is bad UX.
           (sendEvent as any).buttons = [
             [
               { text: '▶️ Continue', callbackData: 'continue_iteration' },
@@ -471,19 +469,23 @@ export class OperationExecutor {
             ],
           ];
           this.bus.emitSync(sendEvent);
+
+          const result: OperationResult = {
+            operationId: operation.id,
+            sessionKey,
+            response: err.lastContent,
+            status: 'error',
+            error: 'iteration_limit',
+            durationMs,
+          };
+          this.bus.emitSync(new OperationErrorEvent(operation, err, sessionKey));
+          this.metrics.record(operation, result);
+          return result;
         }
 
-        const result: OperationResult = {
-          operationId: operation.id,
-          sessionKey,
-          response: err.lastContent,
-          status: 'error',
-          error: 'iteration_limit',
-          durationMs,
-        };
-        this.bus.emitSync(new OperationErrorEvent(operation, err, sessionKey));
-        this.metrics.record(operation, result);
-        return result;
+        // For return-mode operations, re-throw so the caller's catch block
+        // can handle buttons/UX directly (e.g. AgentRuntime DM/group paths)
+        throw err;
       }
 
       // ── All other errors ──────────────────────────────────────────────

@@ -539,7 +539,7 @@ export class AgentRuntime {
         cleanup: { mode: 'keep' },
         isCancelled: () => inference.cancellationToken.cancelled,
         abortSignal: inference.abortController?.signal,
-        checkPendingMessages: true,
+        checkPendingMessages: () => this.sessionState.hasQueuedMessages(sessionKey),
       });
 
       const response = result.response;
@@ -664,7 +664,7 @@ export class AgentRuntime {
         streaming: true,
         cleanup: { mode: 'keep' },
         isCancelled: () => cancellationToken.cancelled,
-        checkPendingMessages: true,
+        checkPendingMessages: () => this.sessionState.hasQueuedMessages(sessionKey),
       });
 
       const response = result.response;
