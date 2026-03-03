@@ -18,6 +18,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { execSync } from 'node:child_process';
 import type { EventBus } from '../core/event-bus.js';
 import { MessageReceivedEvent, MessageSendEvent } from '../core/event-types.js';
@@ -38,6 +39,7 @@ const KNOWN_COMMANDS = new Set([
   '/model',
   '/reload',
   '/restart',
+  '/update',
 ]);
 
 // ─── CommandRouter ────────────────────────────────────────────────────────────
@@ -116,6 +118,9 @@ export class CommandRouter {
         break;
       case '/restart':
         responseText = await this.handleRestart(args);
+        break;
+      case '/update':
+        responseText = await this.handleUpdate(sessionKey);
         break;
       default:
         return false;
@@ -222,6 +227,7 @@ export class CommandRouter {
       '/stop — cancel current inference',
       '/reset — clear conversation and start fresh',
       '/model — show model info, or /model <alias> to resolve',
+      '/update — git pull + build + restart',
       '/help — this message',
       '',
       `Model: ${this.config.model} | Context: ${this.config.contextWindow.toLocaleString()} tokens`,
@@ -352,6 +358,105 @@ export class CommandRouter {
     }, 45_000);
 
     return '🔄 Config backed up. Restart requested — watchdog will restart the process shortly.';
+  }
+
+  // ─── /update — git pull + build + restart ───────────────────────────────────
+
+  private async handleUpdate(sessionKey: string): Promise<string> {
+    const repoDir = this.resolveRepoDir();
+    if (!repoDir) {
+      return '⚠️ Cannot locate runtime source directory.';
+    }
+
+    const name = this.config.name ?? this.config.id;
+    const lines: string[] = [`🔄 ${name} updating...`, ''];
+
+    // Step 1: git pull
+    try {
+      const pullOutput = execSync('git pull origin main 2>&1', {
+        cwd: repoDir,
+        timeout: 30_000,
+        encoding: 'utf-8',
+      }).trim();
+      lines.push(`📥 git pull: ${pullOutput.split('\n').pop() ?? pullOutput}`);
+
+      if (pullOutput.includes('Already up to date')) {
+        lines.push('', '✅ Already on latest. No restart needed.');
+        return lines.join('\n');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      lines.push(`❌ git pull failed: ${msg.slice(0, 300)}`);
+      return lines.join('\n');
+    }
+
+    // Step 2: npm run build
+    try {
+      const buildOutput = execSync('npm run build 2>&1', {
+        cwd: repoDir,
+        timeout: 60_000,
+        encoding: 'utf-8',
+      }).trim();
+      const lastLine = buildOutput.split('\n').pop() ?? '';
+      lines.push(`🔨 build: ${lastLine}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      lines.push(`❌ build failed: ${msg.slice(0, 300)}`);
+      lines.push('', '⚠️ Not restarting — build failed. Previous version still running.');
+      return lines.join('\n');
+    }
+
+    // Step 3: trigger restart (same as /restart confirm)
+    const sentinelPath = path.join(this.config.sessionsDir, '.restart-requested');
+    try {
+      fs.writeFileSync(sentinelPath, Date.now().toString());
+    } catch {
+      // Non-fatal — fallback SIGTERM will handle it
+    }
+
+    setTimeout(() => {
+      console.log(`[${SOURCE}] /update watchdog fallback — sending SIGTERM to self (pid ${process.pid})`);
+      process.kill(process.pid, 'SIGTERM');
+    }, 45_000);
+
+    lines.push('', '🚀 Restarting with new code...');
+    return lines.join('\n');
+  }
+
+  // ─── Source directory resolution ────────────────────────────────────────────
+
+  /**
+   * Resolve the runtime source repository directory.
+   * Uses import.meta.url to find the dist/ directory, then goes up to repo root.
+   * Falls back to finding package.json up from the running script.
+   */
+  private resolveRepoDir(): string | null {
+    try {
+      // This file lives at dist/runtime/command-router.js → repo root is ../../
+      const thisFile = fileURLToPath(import.meta.url);
+      const distDir = path.resolve(path.dirname(thisFile), '..');
+      const repoDir = path.resolve(distDir, '..');
+
+      // Verify it's actually a repo root
+      if (fs.existsSync(path.join(repoDir, 'package.json')) &&
+          fs.existsSync(path.join(repoDir, '.git'))) {
+        return repoDir;
+      }
+    } catch {
+      // import.meta.url might not resolve cleanly in all environments
+    }
+
+    // Fallback: walk up from process.argv[1]
+    let dir = path.dirname(process.argv[1] ?? '');
+    for (let i = 0; i < 5; i++) {
+      if (fs.existsSync(path.join(dir, 'package.json')) &&
+          fs.existsSync(path.join(dir, '.git'))) {
+        return dir;
+      }
+      dir = path.dirname(dir);
+    }
+
+    return null;
   }
 
   // ─── Config path resolution ─────────────────────────────────────────────────

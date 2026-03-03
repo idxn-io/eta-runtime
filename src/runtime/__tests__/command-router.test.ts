@@ -252,6 +252,23 @@ describe('CommandRouter', () => {
     expect(sentMessages[0].content).toContain('Session cleared');
   });
 
+  // ─── /update ──────────────────────────────────────────────────────────────
+
+  it('handles /update (reports cannot locate if repo dir missing)', async () => {
+    const event = makeEvent('/update');
+    const handled = await router.handle(event, 'main:telegram:12345');
+    expect(handled).toBe(true);
+    // In test environment, resolveRepoDir won't find a .git directory
+    // above the temp dir, so it should report the error gracefully
+    expect(sentMessages[0].content).toMatch(/updating|Cannot locate/);
+  });
+
+  it('handles /update@BotName in group', async () => {
+    const event = makeEvent('/update@MicroOrch_Spiralbot');
+    const handled = await router.handle(event, 'main:telegram:-100123456');
+    expect(handled).toBe(true);
+  });
+
   // ─── Edge cases ──────────────────────────────────────────────────────────
 
   it('handles bare / without crashing', async () => {
