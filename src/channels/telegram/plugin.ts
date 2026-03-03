@@ -388,6 +388,16 @@ export class TelegramChannelPlugin implements ChannelPlugin {
   private botUsername: string | null = null;
 
   /**
+   * Consecutive bot-to-bot @mention turns per group chat.
+   * Tracks how many times bots have @mentioned this bot in a row without
+   * a human message intervening. After MAX_BOT_TURNS consecutive bot triggers,
+   * further bot @mentions are forced passive to prevent infinite loops.
+   * Human messages reset the counter.
+   */
+  private consecutiveBotTurns = new Map<number, number>();
+  private static readonly MAX_BOT_TURNS = 8;
+
+  /**
    * Check if a message @mentions or replies to this bot.
    * Used to decide if a bot message in a group should trigger inference.
    */
@@ -574,10 +584,32 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     // - Human messages with @mentions that DON'T target this bot are also passive
     //   (e.g. "@Helix do X" should not wake Spiral)
     // - Human messages with no mentions wake all bots (normal group behavior)
-    const passive = isGroup && (
+    // - Bot-to-bot @mention loop breaker: after MAX_BOT_TURNS consecutive bot
+    //   triggers without a human message, force passive to prevent runaway loops.
+    let passive = isGroup && (
       (isBot && !mentionsSelf) ||
       (!isBot && hasMentions && !mentionsSelf)
     );
+
+    // Bot-to-bot turn limiter for group chats
+    if (isGroup) {
+      if (!isBot) {
+        // Human message — reset the bot turn counter
+        this.consecutiveBotTurns.set(chatId, 0);
+      } else if (!passive && mentionsSelf) {
+        // Bot message that would trigger inference — check turn limit
+        const turns = this.consecutiveBotTurns.get(chatId) ?? 0;
+        if (turns >= TelegramChannelPlugin.MAX_BOT_TURNS) {
+          console.log(
+            `[telegram] bot-to-bot turn limit reached (${turns}/${TelegramChannelPlugin.MAX_BOT_TURNS}) ` +
+            `in group ${chatId} — forcing passive to break potential loop`,
+          );
+          passive = true;
+        } else {
+          this.consecutiveBotTurns.set(chatId, turns + 1);
+        }
+      }
+    }
 
     // In group chats, session key is scoped to the chat, not the user
     const sessionKey = isGroup
