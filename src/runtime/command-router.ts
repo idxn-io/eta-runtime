@@ -78,8 +78,12 @@ export class CommandRouter {
     if (!text.startsWith('/')) return false;
 
     // Parse: /command arg1 arg2 ...
+    // In Telegram group chats, commands include @botname suffix: /status@MyBot
+    // Strip the @suffix to normalize before matching.
     const spaceIdx = text.indexOf(' ');
-    const command = (spaceIdx === -1 ? text : text.slice(0, spaceIdx)).toLowerCase();
+    const rawCommand = (spaceIdx === -1 ? text : text.slice(0, spaceIdx)).toLowerCase();
+    const atIdx = rawCommand.indexOf('@');
+    const command = atIdx === -1 ? rawCommand : rawCommand.slice(0, atIdx);
     const args = spaceIdx === -1 ? '' : text.slice(spaceIdx + 1).trim();
 
     if (!KNOWN_COMMANDS.has(command)) return false;
