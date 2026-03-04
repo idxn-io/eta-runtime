@@ -7,6 +7,7 @@
  *   - skill_list:     List installed skills and their status
  *   - skill_search:   Search installed skills by keyword
  *   - skill_install:  Install a skill from a local path
+ *   - skill_import:   Import a skill from a GitHub repo (Vercel or Eta-native format)
  *   - skill_uninstall: Remove a skill
  *   - skill_enable:   Enable a disabled/quarantined skill
  *   - skill_disable:  Disable an active skill
@@ -15,6 +16,7 @@
 
 import type { ToolDefinition, ToolResult, ToolContext } from '../tools/types.js';
 import type { SkillLoader } from './loader.js';
+import { importSkill, listRemoteSkills, parseSource } from './importer.js';
 
 export function createSkillTools(skillLoader: SkillLoader): ToolDefinition[] {
   return [
@@ -148,6 +150,99 @@ export function createSkillTools(skillLoader: SkillLoader): ToolDefinition[] {
             status: 'success',
             data: `Installed skill '${installed.id}' v${installed.version} (${installed.status})${reviewInfo}`,
           };
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return { status: 'error', error: msg };
+        }
+      },
+    },
+
+    // ─── skill_import ─────────────────────────────────────────────────────────
+    {
+      name: 'skill_import',
+      description:
+        'Import a skill from a GitHub repository. Supports Vercel-style (SKILL.md with YAML frontmatter) ' +
+        'and Eta-native (skill.js + SKILL.md) formats. Fetches the skill, converts if needed, ' +
+        'and installs it through the normal pipeline (security review included). ' +
+        'Use action "list" to see available skills in a repo, or "import" to fetch and install one.',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            description: 'Action to perform: "list" to list available skills, "import" to fetch and install.',
+            enum: ['list', 'import'],
+          },
+          source: {
+            type: 'string',
+            description:
+              'GitHub repo in "owner/repo" format, optionally with branch: "owner/repo@branch". ' +
+              'Also accepts full GitHub URLs.',
+          },
+          skill: {
+            type: 'string',
+            description: 'Skill name (directory name in the repo). Required for action "import".',
+          },
+          skipReview: {
+            type: 'boolean',
+            description: 'Skip security review (for pre-reviewed/trusted repos). Default: false.',
+          },
+          status: {
+            type: 'string',
+            description: 'Force a specific status on install. If omitted, determined by security review.',
+            enum: ['active', 'quarantined'],
+          },
+        },
+        required: ['action', 'source'],
+      },
+      handler: async (params: Record<string, unknown>): Promise<ToolResult> => {
+        const action = params.action as string;
+        const source = params.source as string;
+
+        try {
+          if (action === 'list') {
+            const result = await listRemoteSkills(source);
+            if (result.skills.length === 0) {
+              return {
+                status: 'success',
+                data: `No skills found in ${result.repo}. Looked for directories containing SKILL.md or skill.js.`,
+              };
+            }
+            return {
+              status: 'success',
+              data: `Skills in ${result.repo}:\n${result.skills.map((s) => `  - ${s}`).join('\n')}`,
+            };
+          }
+
+          if (action === 'import') {
+            const skillName = params.skill as string;
+            if (!skillName) {
+              return { status: 'error', error: 'skill parameter is required for action "import"' };
+            }
+
+            // Phase 1: Fetch and stage
+            const importResult = await importSkill(source, skillName);
+
+            // Phase 2: Install through normal pipeline
+            const skipReview = params.skipReview as boolean | undefined;
+            const forceStatus = params.status as 'active' | 'quarantined' | undefined;
+            const installed = await skillLoader.install(importResult.stagedPath, forceStatus, { skipReview });
+
+            const reviewInfo = installed.review
+              ? ` — review: ${installed.review.risk}`
+              : skipReview ? ' — review: skipped' : '';
+
+            return {
+              status: 'success',
+              data:
+                `Imported and installed skill '${installed.id}' v${installed.version} (${installed.status})${reviewInfo}\n` +
+                `Format: ${importResult.format}\n` +
+                `Source: ${source}/${skillName}\n` +
+                `Files: ${importResult.files.join(', ')}`,
+            };
+          }
+
+          return { status: 'error', error: `Unknown action: "${action}". Use "list" or "import".` };
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : String(err);
           return { status: 'error', error: msg };
