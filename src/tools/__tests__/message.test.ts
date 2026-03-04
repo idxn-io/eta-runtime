@@ -197,6 +197,52 @@ describe('message tool', () => {
       expect(result.error).toMatch(/message/i);
     });
 
+    it('returns error when sending to the same session (main: prefix)', async () => {
+      const sameSessionCtx = makeContext();
+      sameSessionCtx.sessionKey = 'main:telegram:123456';
+      const tool = createMessageTool(getChannelActions);
+      const result = await tool.handler(
+        { action: 'send', target: '123456', message: 'Hello!' },
+        sameSessionCtx,
+      );
+      expect(result.status).toBe('error');
+      expect(result.error).toMatch(/same session/i);
+    });
+
+    it('returns error when sending to the same session (agent: prefix)', async () => {
+      const sameSessionCtx = makeContext();
+      sameSessionCtx.sessionKey = 'agent:telegram:123456';
+      const tool = createMessageTool(getChannelActions);
+      const result = await tool.handler(
+        { action: 'send', target: '123456', message: 'Hello!' },
+        sameSessionCtx,
+      );
+      expect(result.status).toBe('error');
+      expect(result.error).toMatch(/same session/i);
+    });
+
+    it('allows sending to a different session', async () => {
+      const crossSessionCtx = makeContext();
+      crossSessionCtx.sessionKey = 'main:telegram:999999';
+      const tool = createMessageTool(getChannelActions);
+      const result = await tool.handler(
+        { action: 'send', target: '123456', message: 'Cross-session!' },
+        crossSessionCtx,
+      );
+      expect(result.status).toBe('success');
+    });
+
+    it('allows sending when sessionKey is undefined (sub-agent/system context)', async () => {
+      const noKeyCtx = makeContext();
+      noKeyCtx.sessionKey = undefined as any;
+      const tool = createMessageTool(getChannelActions);
+      const result = await tool.handler(
+        { action: 'send', target: '123456', message: 'From system' },
+        noKeyCtx,
+      );
+      expect(result.status).toBe('success');
+    });
+
     it('still requires a valid channel (returns error for null channelActions)', async () => {
       const tool = createMessageTool(() => null);
       const result = await tool.handler(

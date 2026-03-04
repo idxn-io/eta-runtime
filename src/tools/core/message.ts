@@ -166,6 +166,25 @@ export function createMessageTool(
             return { status: 'error', error: '"send" action requires "message" content' };
           }
 
+          // Guard: prevent sending to the same session the tool was invoked from.
+          // The caller's sessionKey is "main:telegram:CHATID" or "agent:telegram:CHATID";
+          // the target session is "telegram:TARGET" (or with main: prefix).
+          // Compare the channel:target suffix to catch same-session sends.
+          {
+            const targetSessionSuffix = `${channel}:${target}`;
+            const callerKey = context.sessionKey ?? '';
+            const callerSuffix = callerKey.replace(/^[^:]+:/, ''); // strip domain prefix (main:, agent:, etc.)
+            if (callerSuffix === targetSessionSuffix) {
+              return {
+                status: 'error',
+                error:
+                  'Cannot send to the same session this tool was invoked from. ' +
+                  'Your prose response already arrives in this chat — just respond directly. ' +
+                  'The message tool is for cross-session communication (sending to a different chat/user).',
+              };
+            }
+          }
+
           const silent = params['silent'] as boolean | undefined;
           const replyTo = params['replyTo'] as string | undefined;
           const buttons = params['buttons'] as
