@@ -168,9 +168,12 @@ export class AgentRuntime {
       // Build the main session key for the target chat
       const targetSessionKey = `main:${event.channel}:${event.userId}`;
 
-      // Only inject if this session already exists (don't create sessions
-      // just because a cron job sent a message to a chat we haven't opened)
+      // Only inject if this session already exists on disk (don't create
+      // brand-new sessions just because a cron job sent a message).
+      // Use getOrCreate to ensure the session is loaded into the in-memory
+      // cache — sessionExists checks disk but addMessage requires cache.
       if (!this.sessionExists(targetSessionKey)) return;
+      this.sessionManager.getOrCreate(targetSessionKey, 'agent');
 
       // Don't double-record: if the message tool was called from within the
       // target session's own inference, the tool call is already in history
