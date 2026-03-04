@@ -38,6 +38,7 @@ import type { ContextBuilder } from '../runtime/context-builder.js';
 import type { SystemPromptTier } from '../providers/types.js';
 import { ToolRegistry, InferenceLoop, IterationLimitError } from '../tools/index.js';
 import type { ContextCeilingOptions } from '../tools/inference-loop.js';
+import { timestampMessage } from '../runtime/timestamp.js';
 
 import type {
   Operation,
@@ -93,6 +94,9 @@ export interface ExecutorConfig {
 
   /** Maximum concurrent operations across all sessions */
   maxConcurrent?: number;
+
+  /** IANA timezone for message timestamps. Default: 'America/New_York' */
+  timezone?: string;
 }
 
 // ─── Running Operation ────────────────────────────────────────────────────────
@@ -354,9 +358,10 @@ export class OperationExecutor {
       // to the session before submit(). Used by AgentRuntime which manages its
       // own message flow (voice transcription, image parts, group chat draining).
       if (operation.message !== undefined) {
+        const tz = this.config.timezone ?? 'America/New_York';
         this.sessionManager.addMessage(sessionKey, {
           role: 'user',
-          content: operation.message,
+          content: timestampMessage(operation.message, tz),
         });
       }
 

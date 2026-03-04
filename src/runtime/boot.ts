@@ -354,6 +354,7 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
       compactionThreshold: config.compactionThreshold ?? 0.75,
       compactionInstructions: config.compactionInstructions,
       maxConcurrent: 4,
+      timezone: config.timezone,
     },
   );
   console.log('[boot] operation executor ready');

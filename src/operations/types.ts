@@ -130,8 +130,12 @@ export interface OperationDescriptor {
   /** Progress callback (resets iteration budget when returns true) */
   onProgress?: (toolName: string, args: any) => boolean;
 
-  /** Whether to check for pending messages mid-tool-chain */
-  checkPendingMessages?: boolean;
+  /**
+   * Check for pending messages mid-tool-chain.
+   * - `true`: executor uses its own operation-queue check
+   * - `() => boolean`: custom check function (e.g. session state message queue)
+   */
+  checkPendingMessages?: boolean | (() => boolean);
 
   /** Metadata — passed through to events, available to delivery routing */
   metadata?: Record<string, unknown>;

@@ -219,4 +219,12 @@ export interface AgentConfig {
 
   /** Group chat behavior tuning */
   groupChat?: import('./config-types.js').GroupChatConfig;
+
+  /**
+   * IANA timezone for message timestamps (e.g. 'America/New_York').
+   * User messages are prefixed with a human-readable timestamp so the model
+   * can track temporal context across long-lived sessions.
+   * Default: 'America/New_York'
+   */
+  timezone?: string;
 }

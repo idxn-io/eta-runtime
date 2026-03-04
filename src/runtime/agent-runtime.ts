@@ -43,6 +43,7 @@ interface Transcriber {
 }
 
 import type { CommandRouter } from './command-router.js';
+import { timestampMessage } from './timestamp.js';
 
 const SOURCE = 'agent-runtime';
 
@@ -825,9 +826,10 @@ export class AgentRuntime {
    */
   private async buildUserContent(event: MessageReceivedEvent): Promise<string | ContentPart[]> {
     const { media } = event;
+    const tz = this.config.timezone ?? 'America/New_York';
 
     if (!media) {
-      return event.content;
+      return timestampMessage(event.content, tz);
     }
 
     // Images → multi-modal ContentPart[] for vision-capable models
@@ -841,7 +843,7 @@ export class AgentRuntime {
         imageBase64: media.data.toString('base64'),
         mimeType: media.type,
       });
-      return parts;
+      return timestampMessage(parts, tz);
     }
 
     // Audio → transcription via Whisper if configured
@@ -849,17 +851,29 @@ export class AgentRuntime {
       if (this.voiceTranscriber !== undefined) {
         try {
           const transcript = await this.voiceTranscriber.transcribe(media.data);
-          return `${event.content}\n[Voice message transcript: "${transcript}"]`.trim();
+          return timestampMessage(
+            `${event.content}\n[Voice message transcript: "${transcript}"]`.trim(),
+            tz,
+          );
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           console.warn(`[${SOURCE}] voice transcription failed: ${msg}`);
-          return `${event.content}\n[Voice message: ${media.data.length} bytes, ${media.type} — transcription failed]`.trim();
+          return timestampMessage(
+            `${event.content}\n[Voice message: ${media.data.length} bytes, ${media.type} — transcription failed]`.trim(),
+            tz,
+          );
         }
       }
-      return `${event.content}\n[Voice message: ${media.data.length} bytes, ${media.type}]`.trim();
+      return timestampMessage(
+        `${event.content}\n[Voice message: ${media.data.length} bytes, ${media.type}]`.trim(),
+        tz,
+      );
     }
 
     // Documents and other attachments: text placeholder
-    return `${event.content}\n[Attachment: ${media.type}, ${media.data.length} bytes]`.trim();
+    return timestampMessage(
+      `${event.content}\n[Attachment: ${media.type}, ${media.data.length} bytes]`.trim(),
+      tz,
+    );
   }
 }
