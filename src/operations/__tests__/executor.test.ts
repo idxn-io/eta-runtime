@@ -179,7 +179,8 @@ describe('OperationExecutor', () => {
       ([, msg]: any) => msg.role === 'user',
     );
     expect(userCall).toBeDefined();
-    expect(userCall![1].content).toBe('my task message');
+    // Content may be prefixed with a timestamp like "[2026-03-04 08:19 EST] "
+    expect(userCall![1].content).toMatch(/(?:\[\d{4}-\d{2}-\d{2} \d{2}:\d{2} \w+\] )?my task message/);
   });
 
   // ── Session Strategies ────────────────────────────────────────────────────

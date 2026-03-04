@@ -569,3 +569,216 @@ describe('Compactor — error resilience', () => {
     errorOutput.mockRestore();
   });
 });
+
+// ─── Lock-aware compaction (v4.1) ─────────────────────────────────────────────
+
+describe('Compactor — lock-aware tool preservation', () => {
+  let bus: EventBus;
+
+  beforeEach(() => {
+    bus = new EventBus();
+  });
+
+  it('preserves tool sequences within an active lock zone', async () => {
+    const compactor = new Compactor(bus, makeConfig({ contextWindow: 10000 }));
+
+    const messages = [
+      makeMessage('user', 'Fix the compactor', 10),
+      // lock_claim → starts a lock zone
+      makeToolCallMessage(
+        [{ id: 'tc-lock', name: 'lock_claim', arguments: { repoDir: '/repo', paths: ['src/'] } }],
+        'Let me claim the files.',
+        15,
+      ),
+      makeToolResultMessage(
+        [{ toolCallId: 'tc-lock', content: '{"status":"success"}' }],
+        20,
+      ),
+      // Tool work inside the lock zone
+      makeToolCallMessage(
+        [{ id: 'tc1', name: 'read', arguments: { path: 'compactor.ts' } }],
+        'Reading the file...',
+        15,
+      ),
+      makeToolResultMessage(
+        [{ toolCallId: 'tc1', content: '{"content": "... 500 lines of code ..."}' }],
+        2000,
+      ),
+      makeMessage('assistant', 'I see the issue in the compactor.', 20),
+      // More tool work — still inside lock zone (no release yet)
+      makeToolCallMessage(
+        [{ id: 'tc2', name: 'edit', arguments: { path: 'compactor.ts' } }],
+        'Fixing it now...',
+        15,
+      ),
+      makeToolResultMessage(
+        [{ toolCallId: 'tc2', content: '{"success": true}' }],
+        50,
+      ),
+      makeMessage('assistant', 'Fixed the bug.', 10),
+    ];
+
+    const session = makeSession(messages);
+    const router = makeMockRouter();
+
+    await compactor.compact(session, router);
+
+    // Tool messages should still be present — lock zone is active
+    const toolMsgs = session.messages.filter(m => m.role === 'tool');
+    expect(toolMsgs.length).toBeGreaterThan(0);
+
+    // The read result with the big payload should survive
+    const allText = session.messages.map(m => messageToText(m.content)).join(' ');
+    expect(allText).toContain('500 lines of code');
+  });
+
+  it('deletes tool sequences in released (closed) lock zones', async () => {
+    const compactor = new Compactor(bus, makeConfig({ contextWindow: 10000 }));
+
+    const messages = [
+      makeMessage('user', 'Fix the compactor', 10),
+      // lock_claim
+      makeToolCallMessage(
+        [{ id: 'tc-lock', name: 'lock_claim', arguments: { repoDir: '/repo', paths: ['src/'] } }],
+        'Claiming files.',
+        15,
+      ),
+      makeToolResultMessage(
+        [{ toolCallId: 'tc-lock', content: '{"status":"success"}' }],
+        20,
+      ),
+      // Tool work
+      makeToolCallMessage(
+        [{ id: 'tc1', name: 'read', arguments: { path: 'compactor.ts' } }],
+        '',
+        15,
+      ),
+      makeToolResultMessage(
+        [{ toolCallId: 'tc1', content: '{"content": "... big file ..."}' }],
+        2000,
+      ),
+      makeMessage('assistant', 'Done reading.', 10),
+      // lock_release → closes the zone
+      makeToolCallMessage(
+        [{ id: 'tc-release', name: 'lock_release', arguments: { repoDir: '/repo' } }],
+        'Releasing lock.',
+        15,
+      ),
+      makeToolResultMessage(
+        [{ toolCallId: 'tc-release', content: '{"released": true}' }],
+        20,
+      ),
+      makeMessage('assistant', 'All done, lock released.', 10),
+    ];
+
+    const session = makeSession(messages);
+    const router = makeMockRouter();
+
+    await compactor.compact(session, router);
+
+    // Tool sequences should be deleted — lock zone was released
+    const toolMsgs = session.messages.filter(m => m.role === 'tool');
+    expect(toolMsgs).toHaveLength(0);
+
+    // The big file content should be gone
+    const allText = session.messages.map(m => messageToText(m.content)).join(' ');
+    expect(allText).not.toContain('big file');
+  });
+
+  it('preserves only the active zone when mixed with released zones', async () => {
+    const compactor = new Compactor(bus, makeConfig({ contextWindow: 10000 }));
+
+    const messages = [
+      makeMessage('user', 'First task', 10),
+      // First lock zone (released)
+      makeToolCallMessage(
+        [{ id: 'tc-lock1', name: 'lock_claim', arguments: { repoDir: '/repo', paths: ['a.ts'] } }],
+        '',
+        10,
+      ),
+      makeToolResultMessage([{ toolCallId: 'tc-lock1', content: '{"status":"success"}' }], 10),
+      makeToolCallMessage(
+        [{ id: 'tc-old', name: 'read', arguments: { path: 'a.ts' } }],
+        '',
+        10,
+      ),
+      makeToolResultMessage([{ toolCallId: 'tc-old', content: '{"content":"old data"}' }], 500),
+      makeMessage('assistant', 'Read the old file.', 10),
+      makeToolCallMessage(
+        [{ id: 'tc-rel1', name: 'lock_release', arguments: { repoDir: '/repo' } }],
+        '',
+        10,
+      ),
+      makeToolResultMessage([{ toolCallId: 'tc-rel1', content: '{"released":true}' }], 10),
+      makeMessage('assistant', 'Released first lock.', 10),
+
+      makeMessage('user', 'Second task', 10),
+      // Second lock zone (active — no release)
+      makeToolCallMessage(
+        [{ id: 'tc-lock2', name: 'lock_claim', arguments: { repoDir: '/repo', paths: ['b.ts'] } }],
+        '',
+        10,
+      ),
+      makeToolResultMessage([{ toolCallId: 'tc-lock2', content: '{"status":"success"}' }], 10),
+      makeToolCallMessage(
+        [{ id: 'tc-new', name: 'read', arguments: { path: 'b.ts' } }],
+        '',
+        10,
+      ),
+      makeToolResultMessage([{ toolCallId: 'tc-new', content: '{"content":"new data"}' }], 500),
+      makeMessage('assistant', 'Read the new file.', 10),
+    ];
+
+    const session = makeSession(messages);
+    const router = makeMockRouter();
+
+    await compactor.compact(session, router);
+
+    const allText = session.messages.map(m => messageToText(m.content)).join(' ');
+
+    // Old data from released zone should be gone
+    expect(allText).not.toContain('old data');
+
+    // New data from active zone should survive
+    expect(allText).toContain('new data');
+  });
+
+  it('extends the full-fidelity window back to include active lock zones', async () => {
+    // Create a session where the lock zone starts early enough that it's
+    // outside the normal FULL_FIDELITY_WINDOW of 30 messages
+    const compactor = new Compactor(bus, makeConfig({ contextWindow: 100000 }));
+
+    const messages: SessionMessage[] = [];
+
+    // Message 0: lock_claim at the very start
+    messages.push(
+      makeToolCallMessage(
+        [{ id: 'tc-lock', name: 'lock_claim', arguments: { repoDir: '/repo', paths: ['src/'] } }],
+        'Starting work.',
+        10,
+      ),
+    );
+    messages.push(
+      makeToolResultMessage([{ toolCallId: 'tc-lock', content: '{"status":"success"}' }], 10),
+    );
+
+    // Messages 2-41: 40 user/assistant pairs (well beyond the 30-message window)
+    for (let i = 0; i < 40; i++) {
+      messages.push(makeMessage(i % 2 === 0 ? 'user' : 'assistant', `Turn ${i}`, 10));
+    }
+
+    const session = makeSession(messages);
+    const router = makeMockRouter();
+
+    await compactor.compact(session, router);
+
+    // Because the lock zone starts at index 0 and is active (no release),
+    // the full fidelity window should extend all the way back.
+    // No one-liners or narrative should be generated for locked content.
+    expect(router.route).not.toHaveBeenCalled();
+
+    // All messages should be preserved
+    const nonSystem = session.messages.filter(m => m.role !== 'system');
+    expect(nonSystem).toHaveLength(42); // 2 lock messages + 40 body messages
+  });
+});

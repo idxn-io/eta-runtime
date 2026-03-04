@@ -281,10 +281,29 @@ export class Compactor {
       return { narrative: null, oneLiners: [], fullFidelity: body };
     }
 
-    // Split: everything before the recent window needs compression
-    const recentStart = body.length - FULL_FIDELITY_WINDOW;
+    // Split: everything before the recent window needs compression.
+    // LOCK-AWARE: If an active lock zone starts before the normal fidelity
+    // boundary, extend the boundary back to include the entire lock zone.
+    // This ensures coding context survives compaction intact.
+    let recentStart = body.length - FULL_FIDELITY_WINDOW;
+    const lockZones = this.findActiveLockZones(body);
+    for (const zone of lockZones) {
+      if (zone.start < recentStart) {
+        recentStart = zone.start;
+        console.log(
+          `[Compactor] Lock zone extends fidelity window: ` +
+          `start=${zone.start} (${body.length - zone.start} messages preserved)`,
+        );
+      }
+    }
+
     const olderMessages = body.slice(0, recentStart);
     const fullFidelity = body.slice(recentStart);
+
+    // If lock zones pushed the fidelity window all the way back, nothing to compress
+    if (olderMessages.length === 0) {
+      return { narrative: null, oneLiners: [], fullFidelity };
+    }
 
     // Generate one-liners for the older messages
     const oneLinerTexts = await this.generateOneLiners(olderMessages, router, cost);
@@ -418,9 +437,21 @@ export class Compactor {
    * The most recent unprocessed tool sequence is kept intact (the model may
    * still need those results for its current reasoning).
    *
+   * LOCK-AWARE (v4.1): Tool sequences within an active lock zone (between a
+   * lock_claim call and its lock_release, or end-of-history if not yet released)
+   * are preserved at full fidelity. This prevents the compactor from destroying
+   * coding context mid-session — file contents, grep results, test outputs that
+   * the agent needs to maintain continuity across compaction boundaries.
+   * Once lock_release is called, those sequences become eligible for deletion.
+   *
    * Returns a new array — does not mutate the input.
    */
   private deleteProcessedTools(body: SessionMessage[]): SessionMessage[] {
+    // ── Build lock zones ──────────────────────────────────────────────────
+    // A lock zone is a range of message indices between lock_claim and
+    // lock_release tool calls. Active zones (no release) extend to the end.
+    const lockZones = this.findActiveLockZones(body);
+
     interface ToolSequence {
       startIdx: number;
       endIdx: number;
@@ -464,7 +495,7 @@ export class Compactor {
 
     const toDelete = new Set<number>();
     for (const seq of sequences) {
-      if (seq.processed) {
+      if (seq.processed && !this.isInActiveLockZone(seq.startIdx, lockZones)) {
         for (let k = seq.startIdx; k <= seq.endIdx; k++) {
           toDelete.add(k);
         }
@@ -472,6 +503,56 @@ export class Compactor {
     }
 
     return body.filter((_, idx) => !toDelete.has(idx));
+  }
+
+  // ─── Lock Zone Detection ────────────────────────────────────────────────────
+
+  /**
+   * Scan message history for lock_claim / lock_release tool call pairs
+   * and return index ranges for active (unreleased) lock zones.
+   *
+   * A lock zone starts at the message index of a lock_claim tool call
+   * and ends at the message index of the corresponding lock_release,
+   * or extends to Infinity if the lock hasn't been released yet.
+   *
+   * Only active (unreleased) zones protect tool sequences from deletion.
+   * Released zones have served their purpose — the agent finished the work.
+   */
+  private findActiveLockZones(body: SessionMessage[]): Array<{ start: number; end: number }> {
+    const zones: Array<{ start: number; end: number; released: boolean }> = [];
+
+    for (let i = 0; i < body.length; i++) {
+      const msg = body[i];
+      if (msg.role !== 'assistant' || !msg.toolCalls) continue;
+
+      for (const tc of msg.toolCalls) {
+        if (tc.name === 'lock_claim') {
+          zones.push({ start: i, end: Infinity, released: false });
+        } else if (tc.name === 'lock_release') {
+          // Close the most recent unreleased zone
+          for (let z = zones.length - 1; z >= 0; z--) {
+            if (!zones[z].released) {
+              zones[z].end = i;
+              zones[z].released = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    // Return only active (unreleased) zones
+    return zones.filter(z => !z.released);
+  }
+
+  /**
+   * Check if a message index falls within any active lock zone.
+   */
+  private isInActiveLockZone(
+    idx: number,
+    zones: Array<{ start: number; end: number }>,
+  ): boolean {
+    return zones.some(z => idx >= z.start && idx <= z.end);
   }
 
   // ─── Summary Generation (safety net) ──────────────────────────────────────
