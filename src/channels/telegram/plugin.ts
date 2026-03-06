@@ -926,11 +926,15 @@ export class TelegramChannelPlugin implements ChannelPlugin {
           try {
             await this.bot.api.editMessageText(chatId, stream.messageId, event.content);
           } catch {
+            // Edit completely failed — delete the stale placeholder before sending fresh
+            void this.bot.api.deleteMessage(chatId, stream.messageId).catch(() => {});
             await this.sendNewMessage(chatId, event.content, tgEvent);
           }
         } else {
-          // Message may have been deleted or too old — fall through to send new
+          // Edit failed (content too long, message deleted, etc.) — clean up the
+          // stale placeholder so we don't end up with two copies of the response.
           console.error('[telegram] editMessageText failed (finalizing stream):', err);
+          void this.bot.api.deleteMessage(chatId, stream.messageId).catch(() => {});
           await this.sendNewMessage(chatId, event.content, tgEvent);
         }
       }
