@@ -30,6 +30,9 @@ export { SessionManager } from './session-manager.js';
 // ─── Compactor ────────────────────────────────────────────────────────────────
 export { Compactor } from './compactor.js';
 
+// ─── Session Tools ────────────────────────────────────────────────────────────
+export { createSessionTools } from './tools.js';
+
 // ─── Repair ───────────────────────────────────────────────────────────────────
 export { repairHistory } from './repair.js';
 

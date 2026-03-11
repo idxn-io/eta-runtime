@@ -190,6 +190,14 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
   registerCoreTools(toolRegistry, config.id ?? config.name ?? 'unknown');
   console.log(`[boot] registered ${toolRegistry.list().length} core tools`);
 
+  // ── 6a. Session tools (canonical log search) ─────────────────────────────
+  const { createSessionTools } = await import('../sessions/index.js');
+  const sessionTools = createSessionTools(sessionStore);
+  for (const tool of sessionTools) {
+    toolRegistry.register(tool);
+  }
+  console.log(`[boot] registered ${sessionTools.length} session tools`);
+
   // ── 6b. Module loader + module tools ──────────────────────────────────────
   const modulesDir = path.join(sessionsDir, 'modules');
   const moduleJournalPath = path.join(sessionsDir, '.module-load-journal');
