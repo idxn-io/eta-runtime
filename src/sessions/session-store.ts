@@ -5,19 +5,27 @@
  *
  * Storage layout:
  *   <sessionsDir>/
- *     <safe_key>.jsonl         — one JSON line per message, append-only
+ *     <safe_key>.jsonl         — working session file (rewritten on compaction)
+ *     <safe_key>.canonical.jsonl — append-only immutable log (NEVER rewritten)
  *     <safe_key>.meta.json     — session metadata + header (rewritten on save)
  *   <sessionsDir>/archive/
  *     <safe_key>.jsonl         — archived sessions (moved, not deleted)
+ *     <safe_key>.canonical.jsonl — archived canonical logs
  *     <safe_key>.meta.json
  *
  * Key design decisions:
- * - addMessage is append-only: O(1) write, no lock contention with reads
- * - save() does a full rewrite — only called after compaction
+ * - addMessage appends to BOTH working and canonical files
+ * - save() does a full rewrite of the WORKING file only — called after compaction
+ * - The canonical file is NEVER rewritten — it is the immutable conversation record
  * - Colons in session keys are replaced with underscores for filesystem safety
  * - Meta sidecar is kept separate so the JSONL file is a clean message log
  * - list() reads only meta sidecars (cheap); never loads full message arrays
  * - Errors thrown (not swallowed) — callers decide how to handle persistence failures
+ *
+ * The canonical log exists because compaction destroys raw messages to fit the
+ * context window. Before this change, architecture-level insights discussed in
+ * conversation were permanently lost when the compactor rewrote the JSONL file.
+ * The canonical log preserves every message ever exchanged, searchable forever.
  */
 
 import * as fs from 'node:fs';
@@ -76,6 +84,10 @@ export class SessionStore {
     return path.join(dir ?? this.sessionsDir, `${this.toSafeKey(key)}.meta.json`);
   }
 
+  private canonicalPath(key: string, dir?: string): string {
+    return path.join(dir ?? this.sessionsDir, `${this.toSafeKey(key)}.canonical.jsonl`);
+  }
+
   // ─── Create ─────────────────────────────────────────────────────────────────
 
   /**
@@ -104,8 +116,9 @@ export class SessionStore {
     };
 
     this.writeMeta(session);
-    // Create an empty JSONL file to mark the session as existing
+    // Create empty JSONL files to mark the session as existing
     fs.writeFileSync(this.jsonlPath(key), '', 'utf-8');
+    fs.writeFileSync(this.canonicalPath(key), '', 'utf-8');
 
     return session;
   }
@@ -139,9 +152,12 @@ export class SessionStore {
   // ─── Append ──────────────────────────────────────────────────────────────────
 
   /**
-   * Append a single message to the session's JSONL file.
-   * O(1) — opens the file in append mode, writes one line, closes.
+   * Append a single message to the session's working JSONL AND canonical log.
+   * O(1) — opens files in append mode, writes one line each, closes.
    * Does NOT update the meta sidecar — the caller (SessionManager) handles that.
+   *
+   * The canonical log is append-only and never rewritten — it preserves every
+   * message for the lifetime of the session, surviving compaction intact.
    */
   append(key: string, message: SessionMessage): void {
     const jsonlFilePath = this.jsonlPath(key);
@@ -151,6 +167,10 @@ export class SessionStore {
 
     const line = JSON.stringify(message) + '\n';
     fs.appendFileSync(jsonlFilePath, line, 'utf-8');
+
+    // Append to canonical log — create if missing (handles pre-existing sessions)
+    const canonicalFilePath = this.canonicalPath(key);
+    fs.appendFileSync(canonicalFilePath, line, 'utf-8');
   }
 
   /**
@@ -164,8 +184,12 @@ export class SessionStore {
   // ─── Save (full rewrite) ─────────────────────────────────────────────────────
 
   /**
-   * Fully rewrite a session's JSONL file and metadata.
+   * Fully rewrite the WORKING session JSONL file and metadata.
    * Called only after compaction — regular message additions use append().
+   *
+   * IMPORTANT: This ONLY rewrites the working .jsonl file. The .canonical.jsonl
+   * file is NEVER touched by save(). The canonical log preserves every raw
+   * message forever, even after compaction destroys them from the working file.
    *
    * Writes to a temp file then renames for atomic-ish replacement.
    */
@@ -231,10 +255,13 @@ export class SessionStore {
       throw new Error(`SessionStore: cannot archive session '${key}' — not found`);
     }
 
+    const srcCanonical = this.canonicalPath(key);
     const dstJsonl = this.jsonlPath(key, this.archiveDir);
+    const dstCanonical = this.canonicalPath(key, this.archiveDir);
     const dstMeta = this.metaPath(key, this.archiveDir);
 
     if (fs.existsSync(srcJsonl)) fs.renameSync(srcJsonl, dstJsonl);
+    if (fs.existsSync(srcCanonical)) fs.renameSync(srcCanonical, dstCanonical);
     fs.renameSync(srcMeta, dstMeta);
   }
 
@@ -246,10 +273,60 @@ export class SessionStore {
    */
   delete(key: string): void {
     const jsonlFilePath = this.jsonlPath(key);
+    const canonicalFilePath = this.canonicalPath(key);
     const metaFilePath = this.metaPath(key);
 
     if (fs.existsSync(jsonlFilePath)) fs.unlinkSync(jsonlFilePath);
+    if (fs.existsSync(canonicalFilePath)) fs.unlinkSync(canonicalFilePath);
     if (fs.existsSync(metaFilePath)) fs.unlinkSync(metaFilePath);
+  }
+
+  // ─── Canonical Log Access ──────────────────────────────────────────────────────
+
+  /**
+   * Read the full canonical (uncompacted) message history for a session.
+   * Returns all messages ever appended, in chronological order.
+   * Returns empty array if no canonical log exists (pre-migration sessions).
+   */
+  loadCanonical(key: string): SessionMessage[] {
+    const canonicalFilePath = this.canonicalPath(key);
+    if (!fs.existsSync(canonicalFilePath)) return [];
+    return this.readMessages(canonicalFilePath);
+  }
+
+  /**
+   * Search the canonical log for messages matching a text query.
+   * Simple case-insensitive substring match against message content.
+   * Returns matching messages with their original timestamps and roles.
+   *
+   * For pre-migration sessions without canonical logs, falls back to
+   * searching the working JSONL (which may be compacted).
+   */
+  searchCanonical(key: string, query: string, limit = 50): SessionMessage[] {
+    let filePath = this.canonicalPath(key);
+    if (!fs.existsSync(filePath)) {
+      // Fallback: search working file for pre-migration sessions
+      filePath = this.jsonlPath(key);
+      if (!fs.existsSync(filePath)) return [];
+    }
+
+    const raw = fs.readFileSync(filePath, 'utf-8');
+    const lines = raw.split('\n').filter(l => l.trim().length > 0);
+    const queryLower = query.toLowerCase();
+    const matches: SessionMessage[] = [];
+
+    for (const line of lines) {
+      if (matches.length >= limit) break;
+      if (line.toLowerCase().includes(queryLower)) {
+        try {
+          matches.push(JSON.parse(line) as SessionMessage);
+        } catch {
+          // Skip malformed lines
+        }
+      }
+    }
+
+    return matches;
   }
 
   // ─── Internals ────────────────────────────────────────────────────────────────
