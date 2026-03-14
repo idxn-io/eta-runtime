@@ -52,6 +52,7 @@ export type {
 export {
   SessionCreatedEvent,
   SessionCompactedEvent,
+  SessionPreCompactionEvent,
   SessionArchivedEvent,
   SessionHistoryRequestEvent,
   SessionHistoryResponseEvent,

@@ -58,6 +58,32 @@ export class SessionCompactedEvent extends BaseEvent {
   }
 }
 
+// ─── Session Pre-Compaction ───────────────────────────────────────────────────
+
+/**
+ * Emitted BEFORE narrative layering runs, carrying the raw messages that are
+ * about to be compressed or removed. Subscribers (e.g. Hindsight bridge) can
+ * retain the full-fidelity content before it becomes one-liners/narrative.
+ *
+ * This fires after tool-sequence deletion but before any LLM summarization.
+ * The messages here are clean text (user/assistant) that will be lost to
+ * compaction. Retain them into long-term memory while they're still complete.
+ */
+export class SessionPreCompactionEvent extends BaseEvent {
+  static readonly eventName = 'SessionPreCompaction';
+
+  constructor(
+    readonly sessionKey: string,
+    /** Messages about to be compressed — full text, tools already stripped */
+    readonly messages: SessionMessage[],
+    /** How many messages total in the session before compaction */
+    readonly totalMessageCount: number,
+    source: string,
+  ) {
+    super(source, sessionKey);
+  }
+}
+
 // ─── Session Archived ─────────────────────────────────────────────────────────
 
 /**

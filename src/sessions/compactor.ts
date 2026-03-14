@@ -46,7 +46,7 @@
  */
 
 import { EventBus, messageToText } from '../core/index.js';
-import { SessionCompactedEvent } from './session-events.js';
+import { SessionCompactedEvent, SessionPreCompactionEvent } from './session-events.js';
 import { TokenEstimator } from './token-estimator.js';
 import type { Session, SessionMessage, SessionConfig, CompactionResult } from './types.js';
 import type { ModelRouter } from '../providers/index.js';
@@ -121,6 +121,33 @@ export class Compactor {
     // ── Step 2: Delete processed tool sequences ──────────────────────────────
 
     body = this.deleteProcessedTools(body);
+
+    // ── Step 2.5: Pre-compaction retain ────────────────────────────────────
+    //
+    // Before narrative layering compresses older messages, emit them for
+    // long-term memory retention (e.g. Hindsight). The messages here are
+    // clean text — tool sequences already removed, just user/assistant
+    // conversation. Subscribers retain the full content asynchronously;
+    // the compactor doesn't wait for them.
+
+    if (body.length > FULL_FIDELITY_WINDOW) {
+      const olderMessages = body.slice(0, body.length - FULL_FIDELITY_WINDOW);
+      if (olderMessages.length > 0) {
+        try {
+          this.bus.emitSync(
+            new SessionPreCompactionEvent(
+              session.key,
+              olderMessages,
+              messages.length,
+              'compactor',
+            ),
+          );
+        } catch (err) {
+          // Pre-compaction retain is best-effort — never block compaction
+          console.warn('[Compactor] Pre-compaction event emission failed:', err);
+        }
+      }
+    }
 
     // ── Step 3: Narrative layering ──────────────────────────────────────────
     //
