@@ -35,12 +35,23 @@ interface AliasEntry {
   maxTokens?: number;
 }
 
+/** Fallback event info — exposed for system prompt injection */
+export interface FallbackInfo {
+  requested: string;
+  actual: string;
+  reason: string;
+  timestamp: number;
+}
+
 export class ModelRouter {
   private providers = new Map<string, LLMProvider>();
   private aliases = new Map<string, AliasEntry>();
   /** Maps a primary alias/modelId to an ordered list of fallback alias/modelIds */
   private fallbackChains = new Map<string, string[]>();
   private usageLog: UsageEntry[] = [];
+  
+  /** Track last fallback event for system prompt surfacing */
+  private lastFallback: FallbackInfo | null = null;
 
   // ─── Registration ─────────────────────────────────────────────────────────
 
@@ -74,6 +85,22 @@ export class ModelRouter {
    */
   setFallbacks(primary: string, fallbacks: string[]): void {
     this.fallbackChains.set(primary, fallbacks);
+  }
+
+  /**
+   * Get the last fallback event, if any.
+   * Used by ContextBuilder to surface fallback state in the system prompt.
+   */
+  getLastFallback(): FallbackInfo | null {
+    return this.lastFallback;
+  }
+
+  /**
+   * Clear the fallback state.
+   * Called when primary model succeeds to reset the warning.
+   */
+  clearFallback(): void {
+    this.lastFallback = null;
   }
 
   // ─── Resolution ───────────────────────────────────────────────────────────
@@ -127,6 +154,8 @@ export class ModelRouter {
     try {
       const result = await provider.sendMessage(resolvedRequest);
       this.recordUsage(provider.id, result);
+      // Primary succeeded — clear any previous fallback state
+      this.lastFallback = null;
       return result;
     } catch (primaryError) {
       // Attempt fallbacks if configured
@@ -141,6 +170,19 @@ export class ModelRouter {
           };
           const result = await fallbackResolved.provider.sendMessage(fallbackRequest);
           this.recordUsage(fallbackResolved.provider.id, result);
+          
+          // Record fallback event for system prompt surfacing
+          const reason = primaryError instanceof Error ? primaryError.message : 'unknown error';
+          this.lastFallback = {
+            requested: request.model,
+            actual: fallbackAlias,
+            reason,
+            timestamp: Date.now(),
+          };
+          console.log(
+            `[ModelRouter] ⚠️ FALLBACK: requested=${request.model} actual=${fallbackAlias} reason=${reason}`,
+          );
+          
           return result;
         } catch {
           // Try next fallback
@@ -167,6 +209,8 @@ export class ModelRouter {
 
     try {
       yield* provider.streamMessage(resolvedRequest);
+      // Primary succeeded — clear any previous fallback state
+      this.lastFallback = null;
     } catch (primaryError) {
       // Attempt fallbacks
       const fallbacks = this.fallbackChains.get(request.model) ?? [];
@@ -179,6 +223,19 @@ export class ModelRouter {
             ...(fallbackResolved.maxTokens && !request.maxTokens ? { maxTokens: fallbackResolved.maxTokens } : {}),
           };
           yield* fallbackResolved.provider.streamMessage(fallbackRequest);
+          
+          // Record fallback event for system prompt surfacing
+          const reason = primaryError instanceof Error ? primaryError.message : 'unknown error';
+          this.lastFallback = {
+            requested: request.model,
+            actual: fallbackAlias,
+            reason,
+            timestamp: Date.now(),
+          };
+          console.log(
+            `[ModelRouter] ⚠️ FALLBACK: requested=${request.model} actual=${fallbackAlias} reason=${reason}`,
+          );
+          
           return;
         } catch {
           continue;

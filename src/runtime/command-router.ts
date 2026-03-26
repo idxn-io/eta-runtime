@@ -23,6 +23,7 @@ import { execSync } from 'node:child_process';
 import type { EventBus } from '../core/event-bus.js';
 import { MessageReceivedEvent, MessageSendEvent } from '../core/event-types.js';
 import type { SessionManager } from '../sessions/index.js';
+import type { SessionOverrideManager } from '../sessions/session-overrides.js';
 import type { ToolRegistry } from '../tools/index.js';
 import type { AgentConfig } from './types.js';
 
@@ -37,6 +38,7 @@ const KNOWN_COMMANDS = new Set([
   '/help',
   '/start',
   '/model',
+  '/mode',
   '/reload',
   '/restart',
   '/update',
@@ -47,6 +49,7 @@ const KNOWN_COMMANDS = new Set([
 export class CommandRouter {
   private cancellationMap: Map<string, { cancelled: boolean }> | null = null;
   private cancelInferenceFn: ((sessionKey: string) => boolean) | null = null;
+  private overrideManager: SessionOverrideManager | null = null;
 
   constructor(
     private readonly config: AgentConfig,
@@ -54,6 +57,14 @@ export class CommandRouter {
     private readonly sessionManager: SessionManager,
     private readonly toolRegistry: ToolRegistry,
   ) {}
+
+  /**
+   * Provide a reference to the session override manager.
+   * Called during boot after SessionOverrideManager is constructed.
+   */
+  setOverrideManager(manager: SessionOverrideManager): void {
+    this.overrideManager = manager;
+  }
 
   /**
    * Provide a reference to the runtime's cancellation token map.
@@ -112,6 +123,9 @@ export class CommandRouter {
         break;
       case '/model':
         responseText = this.handleModel(args);
+        break;
+      case '/mode':
+        responseText = this.handleMode(sessionKey, args);
         break;
       case '/reload':
         responseText = this.handleReload();
@@ -273,6 +287,104 @@ export class CommandRouter {
     }
 
     return `❓ Unknown alias: ${args}`;
+  }
+
+  // ─── /mode — switch inference mode with lease ───────────────────────────────
+
+  private handleMode(sessionKey: string, args: string): string {
+    if (!this.overrideManager) {
+      return '⚠️ Mode switching not configured.';
+    }
+
+    const modes = this.config.modes ?? {};
+    const modeNames = Object.keys(modes);
+
+    if (!args) {
+      // No args: show current mode + available modes
+      const override = this.overrideManager.getOverride(sessionKey);
+      const leaseInfo = this.overrideManager.getLeaseInfo(sessionKey);
+
+      const lines: string[] = [];
+
+      if (override) {
+        lines.push(`🎯 Active mode override:`);
+        lines.push(`  Model: ${override.config.model ?? 'base'}`);
+        lines.push(`  Thinking: ${override.config.thinking?.budgetTokens ?? 0} tokens`);
+        lines.push(`  Max output: ${override.config.maxTokens ?? 'default'}`);
+        lines.push(`  Lease: ${leaseInfo?.remaining ?? 'unknown'}`);
+        if (override.reason) {
+          lines.push(`  Reason: ${override.reason}`);
+        }
+      } else {
+        lines.push(`🎯 Base configuration (no override active)`);
+        lines.push(`  Model: ${this.config.model}`);
+      }
+
+      if (modeNames.length > 0) {
+        lines.push('');
+        lines.push('Available modes:');
+        for (const [name, preset] of Object.entries(modes)) {
+          const thinkingStr = preset.thinking > 0 ? `thinking=${preset.thinking}` : 'no thinking';
+          lines.push(`  ${name}: model=${preset.model}, ${thinkingStr}, max=${preset.maxTokens}`);
+        }
+        lines.push('');
+        lines.push('Usage: /mode <name> [turns]');
+        lines.push('       /mode reset');
+      } else {
+        lines.push('');
+        lines.push('No modes configured in eta.js.');
+      }
+
+      return lines.join('\n');
+    }
+
+    // Parse args: /mode <name> [turns] or /mode reset
+    const parts = args.split(/\s+/);
+    const modeName = parts[0].toLowerCase();
+
+    if (modeName === 'reset' || modeName === 'off' || modeName === 'base') {
+      if (this.overrideManager.clearOverride(sessionKey, 'manual')) {
+        return '🎯 Mode reset. Returned to base configuration.';
+      } else {
+        return '🎯 No active mode override to reset.';
+      }
+    }
+
+    // Look up mode preset
+    const preset = modes[modeName];
+    if (!preset) {
+      const available = modeNames.join(', ') || 'none';
+      return `❓ Unknown mode: ${modeName}\nAvailable: ${available}`;
+    }
+
+    // Parse optional turns argument
+    let turns = 10; // Default
+    if (parts.length > 1) {
+      const parsedTurns = parseInt(parts[1], 10);
+      if (!isNaN(parsedTurns) && parsedTurns > 0) {
+        turns = parsedTurns;
+      }
+    }
+
+    // Apply the mode
+    this.overrideManager.applyMode(
+      sessionKey,
+      preset,
+      { type: 'turns', remaining: turns },
+      `Manual /mode command`,
+    );
+
+    return [
+      `🎯 Mode switched to: ${modeName}`,
+      '',
+      `Model: ${preset.model}`,
+      `Thinking: ${preset.thinking > 0 ? `${preset.thinking} tokens` : 'disabled'}`,
+      `Max output: ${preset.maxTokens} tokens`,
+      `Lease: ${turns} turns`,
+      '',
+      `Mode will automatically expire after ${turns} inference turns.`,
+      `Use /mode reset to return to base configuration early.`,
+    ].join('\n');
   }
 
   // ─── /reload — preview config changes ───────────────────────────────────────

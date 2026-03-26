@@ -227,4 +227,57 @@ export interface AgentConfig {
    * Default: 'America/New_York'
    */
   timezone?: string;
+
+  /**
+   * Inference mode presets for session-scoped configuration switching.
+   *
+   * Each preset bundles model, thinking budget, and maxTokens into a named
+   * configuration that can be activated per-session via /mode command or
+   * study_start tool.
+   *
+   * Example:
+   * ```
+   * modes: {
+   *   fast:     { model: 'sonnet', thinking: 0, maxTokens: 4096 },
+   *   default:  { model: 'sonnet', thinking: 0, maxTokens: 8192 },
+   *   think:    { model: 'sonnet', thinking: 10000, maxTokens: 8192 },
+   *   deep:     { model: 'opus', thinking: 16000, maxTokens: 16384 },
+   *   research: { model: 'opus', thinking: 32000, maxTokens: 32768 },
+   *   max:      { model: 'opus', thinking: 128000, maxTokens: 32768 },
+   * }
+   * ```
+   */
+  modes?: Record<string, ModePreset>;
+
+  /**
+   * Default mode to use when no override is active.
+   * Must be a key in the modes map. Default: 'default'
+   */
+  defaultMode?: string;
+
+  /**
+   * Default lease for mode switches when not explicitly specified.
+   * Default: { type: 'turns', turns: 10 }
+   */
+  defaultLease?: {
+    type: 'turns' | 'time' | 'until-idle' | 'sticky';
+    turns?: number;
+    durationMs?: number;
+    idleMs?: number;
+  };
+}
+
+// ─── Mode Preset ──────────────────────────────────────────────────────────────
+
+/**
+ * A named inference configuration preset.
+ * Bundles model, thinking budget, and output token limit.
+ */
+export interface ModePreset {
+  /** Model alias or full model ID */
+  model: string;
+  /** Thinking budget in tokens. 0 = disabled. */
+  thinking: number;
+  /** Maximum output tokens */
+  maxTokens: number;
 }

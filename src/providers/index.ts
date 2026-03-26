@@ -28,6 +28,7 @@ export { ContextOverflowError } from './errors.js';
 
 // ─── Router ───────────────────────────────────────────────────────────────────
 export { ModelRouter } from './model-router.js';
+export type { FallbackInfo } from './model-router.js';
 
 // ─── Event Bus Integration ────────────────────────────────────────────────────
 export { ModelRouterSystem } from './model-router-system.js';

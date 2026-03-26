@@ -259,6 +259,9 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
   const workspaceDir = path.resolve(config.workspaceDir);
   fs.mkdirSync(workspaceDir, { recursive: true });
   const contextBuilder = new ContextBuilder({ ...config, workspaceDir });
+  
+  // Wire model router for fallback state surfacing in system prompt
+  contextBuilder.setModelRouter(modelRouter);
 
   // ── 7b. Sub-agent manager ─────────────────────────────────────────────
   //   Needs bus, sessions, contextBuilder, agentConfig.

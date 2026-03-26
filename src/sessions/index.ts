@@ -57,3 +57,17 @@ export {
   SessionHistoryRequestEvent,
   SessionHistoryResponseEvent,
 } from './session-events.js';
+
+// ─── Session Overrides ────────────────────────────────────────────────────────
+export { SessionOverrideManager } from './session-overrides.js';
+export type {
+  LeaseSpec,
+  ThinkingConfig,
+  SessionConfigOverride,
+  SessionOverrideEntry,
+  ModePreset,
+} from './session-overrides.js';
+export {
+  SessionOverrideAppliedEvent,
+  SessionOverrideExpiredEvent,
+} from './session-overrides.js';

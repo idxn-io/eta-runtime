@@ -66,6 +66,14 @@ export interface SystemPromptTier {
   text: string;
 }
 
+/** Extended thinking configuration */
+export interface ThinkingConfig {
+  /** Whether extended thinking is enabled */
+  enabled: boolean;
+  /** Maximum thinking tokens per turn */
+  budgetTokens: number;
+}
+
 /** Request payload sent to a provider */
 export interface InferenceRequest {
   /** Full conversation history including any tool calls/results */
@@ -92,6 +100,13 @@ export interface InferenceRequest {
    * restart with updated context.
    */
   signal?: AbortSignal;
+  /**
+   * Extended thinking configuration.
+   * When enabled, the model uses internal chain-of-thought reasoning
+   * before producing the final response. Thinking is hidden from users
+   * but logged for audit/review.
+   */
+  thinking?: ThinkingConfig;
 }
 
 /** Complete response from a provider after a full (non-streaming) inference call */
@@ -108,11 +123,18 @@ export interface InferenceResult {
     cacheReadTokens?: number;
     /** Anthropic: tokens written to cache (25% more expensive, amortized over hits) */
     cacheCreationTokens?: number;
+    /** Tokens used for thinking (hidden from user, logged for audit) */
+    thinkingTokens?: number;
   };
   /** The actual model identifier used (may differ from requested if aliased) */
   model: string;
   /** Why the model stopped generating */
   stopReason: 'end' | 'tool_use' | 'max_tokens';
+  /**
+   * Extended thinking content (hidden from user, logged for audit).
+   * Only present when thinking was enabled in the request.
+   */
+  thinking?: string;
 }
 
 /** Single streaming chunk emitted from a provider during streaming inference */

@@ -33,6 +33,7 @@ import type { SessionManager } from '../sessions/index.js';
 import type { SessionMessage } from '../sessions/types.js';
 import type { SystemPromptTier } from '../providers/types.js';
 import type { SkillLoader, SkillContextEntry } from '../skills/index.js';
+import type { ModelRouter } from '../providers/index.js';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -60,8 +61,18 @@ export class ContextBuilder {
   private failures: ChannelFailureInfo[] = [];
   /** Skill loader for context injection */
   private skillLoader?: SkillLoader;
+  /** Model router for fallback detection */
+  private modelRouter?: ModelRouter;
 
   constructor(private readonly config: AgentConfig) {}
+
+  /**
+   * Set the model router for fallback state detection.
+   * Called after ModelRouter is created in boot().
+   */
+  setModelRouter(router: ModelRouter): void {
+    this.modelRouter = router;
+  }
 
   /**
    * Set the skill loader for context-aware skill injection.
@@ -358,6 +369,14 @@ export class ContextBuilder {
     const temporal = this.buildTemporalContext(sessionKey, sessionManager, now);
     if (temporal) {
       lines.push(temporal);
+    }
+
+    // Surface model fallback if active — critical for agent awareness
+    const fallback = this.modelRouter?.getLastFallback();
+    if (fallback) {
+      lines.push('');
+      lines.push(`⚠️ **MODEL FALLBACK ACTIVE**: Requested '${fallback.requested}' but using '${fallback.actual}'`);
+      lines.push(`   Reason: ${fallback.reason}`);
     }
 
     // Surface channel failures so the agent can investigate and recover

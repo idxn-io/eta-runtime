@@ -294,23 +294,45 @@ export class AnthropicProvider implements LLMProvider {
       return tool;
     });
 
+    // Build extended thinking config if enabled
+    // Anthropic API uses `thinking` param with type and budget_tokens
+    const thinkingParam = request.thinking?.enabled
+      ? { type: 'enabled' as const, budget_tokens: request.thinking.budgetTokens }
+      : undefined;
+
     let lastError: Error | undefined;
     for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
       try {
+        // Build request params — conditionally include thinking
+        const createParams: any = {
+          model: request.model,
+          max_tokens: request.maxTokens ?? 16384,
+          temperature: request.temperature,
+          system: systemParam,
+          messages,
+          tools: tools && tools.length > 0 ? tools : undefined,
+        };
+
+        // Add thinking param if enabled (Anthropic extended thinking API)
+        if (thinkingParam) {
+          createParams.thinking = thinkingParam;
+          // Extended thinking requires temperature=1 (Anthropic constraint)
+          createParams.temperature = 1;
+        }
+
         const response = await this.client.messages.create(
-          {
-            model: request.model,
-            max_tokens: request.maxTokens ?? 16384,
-            temperature: request.temperature,
-            system: systemParam,
-            messages,
-            tools: tools && tools.length > 0 ? tools : undefined,
-          },
+          createParams,
           request.signal ? { signal: request.signal } : undefined,
         );
 
         // Extract cache stats — Anthropic returns these but they're not in the TS types yet
         const rawUsage = response.usage as unknown as Record<string, number>;
+
+        // Extract thinking content if present (type: 'thinking' blocks)
+        const thinkingBlocks = response.content.filter((b: any) => b.type === 'thinking');
+        const thinkingText = thinkingBlocks.map((b: any) => b.thinking ?? '').join('\n');
+        const thinkingTokens = thinkingBlocks.reduce((sum: number, b: any) => sum + (b.tokens ?? 0), 0);
+
         return {
           content: extractText(response.content),
           toolCalls: extractToolCalls(response.content),
@@ -319,9 +341,11 @@ export class AnthropicProvider implements LLMProvider {
             outputTokens: response.usage.output_tokens,
             cacheReadTokens: rawUsage.cache_read_input_tokens ?? 0,
             cacheCreationTokens: rawUsage.cache_creation_input_tokens ?? 0,
+            thinkingTokens: thinkingTokens > 0 ? thinkingTokens : undefined,
           },
           model: response.model,
           stopReason: mapStopReason(response.stop_reason),
+          thinking: thinkingText || undefined,
         };
       } catch (err) {
         lastError = err instanceof Error ? err : new Error(String(err));
