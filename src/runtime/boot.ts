@@ -377,6 +377,9 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
   );
   console.log('[boot] operation executor ready');
 
+  // Wire override manager to executor for session-scoped config switching
+  executor.setOverrideManager(overrideManager);
+
   // Late-bind executor to SubAgentManager (created at step 7b before executor existed)
   subAgentManager.setExecutor(executor);
 

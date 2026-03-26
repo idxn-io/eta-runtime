@@ -31,6 +31,7 @@ import { randomUUID } from 'node:crypto';
 import type { EventBus } from '../core/event-bus.js';
 import { MessageSendEvent, messageToText } from '../core/index.js';
 import type { SessionManager } from '../sessions/index.js';
+import type { SessionOverrideManager } from '../sessions/session-overrides.js';
 import { repairHistory } from '../sessions/repair.js';
 import type { SessionMessage } from '../sessions/types.js';
 import type { ModelRouter } from '../providers/index.js';
@@ -135,6 +136,9 @@ export class OperationExecutor {
   /** Metrics collector — tracks latency, throughput, error rates */
   readonly metrics = new MetricsCollector();
 
+  /** Session override manager — per-session config overrides */
+  private overrideManager: SessionOverrideManager | null = null;
+
   constructor(
     private readonly sessionManager: SessionManager,
     private readonly contextBuilder: ContextBuilder,
@@ -144,6 +148,14 @@ export class OperationExecutor {
     private readonly config: ExecutorConfig,
   ) {
     this.maxConcurrent = config.maxConcurrent ?? 4;
+  }
+
+  /**
+   * Set the session override manager.
+   * Called during boot after SessionOverrideManager is created.
+   */
+  setOverrideManager(manager: SessionOverrideManager): void {
+    this.overrideManager = manager;
   }
 
   // ─── Submit ───────────────────────────────────────────────────────────────
@@ -383,7 +395,25 @@ export class OperationExecutor {
 
       // ── 8. Run inference loop ─────────────────────────────────────────
       const loop = new InferenceLoop();
-      const model = operation.model ?? this.config.model;
+
+      // Get effective model and thinking config from override manager
+      // Operation-level overrides take precedence over session overrides
+      const sessionOverride = this.overrideManager?.getOverride(sessionKey);
+      const model = operation.model
+        ?? sessionOverride?.config.model
+        ?? this.config.model;
+      const thinking = operation.thinking
+        ?? sessionOverride?.config.thinking;
+      const maxTokens = operation.maxTokens
+        ?? sessionOverride?.config.maxTokens;
+
+      // Log if using override
+      if (sessionOverride) {
+        console.log(
+          `[${SOURCE}] op:${operation.id.slice(0, 8)} using session override: ` +
+          `model=${model}, thinking=${thinking?.budgetTokens ?? 0}`,
+        );
+      }
 
       // If tools disabled, pass an empty registry
       const registry = operation.tools === false ? new ToolRegistry() : this.toolRegistry;
@@ -407,6 +437,8 @@ export class OperationExecutor {
             ? () => this.hasQueuedMessages(sessionKey)
             : undefined,
         operation.abortSignal,
+        thinking,
+        maxTokens,
       );
 
       const durationMs = Date.now() - startTime;

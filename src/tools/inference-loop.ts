@@ -164,6 +164,10 @@ export class InferenceLoop {
     hasPendingMessage?: () => boolean,
     /** AbortSignal for cancelling in-flight API streams (group chat restart) */
     abortSignal?: AbortSignal,
+    /** Extended thinking configuration */
+    thinking?: { enabled: boolean; budgetTokens: number },
+    /** Max output tokens override */
+    maxTokens?: number,
   ): Promise<string> {
     const bus = context.bus;
     let iteration = 0;
@@ -204,6 +208,8 @@ export class InferenceLoop {
         model,
         systemPromptTiers,
         signal: abortSignal,
+        thinking,
+        maxTokens,
       };
 
       // ── 3. Route to model (streaming for iter 0, non-streaming for rest) ──
