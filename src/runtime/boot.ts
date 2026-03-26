@@ -42,7 +42,7 @@ import { MessageReceivedEvent, MessageSendEvent, InferenceChunkEvent } from '../
 import { MeshMessageEvent } from '../channels/mesh/events.js';
 import type { RecoveryInfo } from '../watchdog/types.js';
 import { ModelRouter, AnthropicProvider, OpenAICompatProvider } from '../providers/index.js';
-import { SessionStore, SessionManager, TokenEstimator, SessionStateStore } from '../sessions/index.js';
+import { SessionStore, SessionManager, TokenEstimator, SessionStateStore, SessionOverrideManager } from '../sessions/index.js';
 import { ToolRegistry, registerCoreTools, createMessageTool, createImageTool } from '../tools/index.js';
 import {
   BrowserChannelPlugin,
@@ -115,6 +115,13 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
 
   // ── 2. Create EventBus ───────────────────────────────────────────────────
   const bus = new EventBus();
+
+  // ── 2b. Session Override Manager ──────────────────────────────────────────
+  //   Manages per-session config overrides (model, thinking, maxTokens) with
+  //   lease-based decay. Created early so it's available for command router
+  //   and runtime integration.
+  const overrideManager = new SessionOverrideManager(bus, config.defaultLease);
+  console.log('[boot] session override manager ready');
 
   // ── 3. Create ModelRouter + providers ────────────────────────────────────
   const modelRouter = new ModelRouter();
@@ -462,7 +469,9 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
   commandRouter.setCancellationMap(cancellationProxy);
   commandRouter.setCancelInference((key) => runtime.cancelInference(key));
   commandRouter.setKillExecProcesses(killAllForSession);
+  commandRouter.setOverrideManager(overrideManager);
   runtime.setCommandRouter(commandRouter);
+  runtime.setOverrideManager(overrideManager);
   console.log('[boot] agent runtime + command router ready');
 
   // ── Recovery check — surface watchdog recovery info on next user turn ────

@@ -100,6 +100,18 @@ export interface OperationDescriptor {
   /** Model override (falls back to agent config default) */
   model?: string;
 
+  /**
+   * Extended thinking configuration override.
+   * When provided, enables/configures internal chain-of-thought reasoning.
+   */
+  thinking?: {
+    enabled: boolean;
+    budgetTokens: number;
+  };
+
+  /** Max output tokens override */
+  maxTokens?: number;
+
   /** Whether to stream (emit InferenceChunkEvents) */
   streaming?: boolean;
 

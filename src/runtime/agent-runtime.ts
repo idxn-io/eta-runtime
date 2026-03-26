@@ -32,6 +32,7 @@ import { repairHistory } from '../sessions/repair.js';
 import { ContextOverflowError } from '../providers/index.js';
 import type { SessionManager } from '../sessions/index.js';
 import { SessionStateStore } from '../sessions/session-state.js';
+import type { SessionOverrideManager } from '../sessions/session-overrides.js';
 import type { OperationExecutor } from '../operations/index.js';
 import { OperationPriority } from '../operations/index.js';
 import { IterationLimitError } from '../tools/index.js';
@@ -53,6 +54,9 @@ export class AgentRuntime {
   /** Optional command router — handles slash commands before inference */
   private commandRouter: CommandRouter | null = null;
 
+  /** Session override manager — per-session config overrides with lease decay */
+  private overrideManager: SessionOverrideManager | null = null;
+
   /**
    * ECS-style session state store — all per-session runtime state lives here.
    * Replaces the previous scattered Maps/Sets (inFlight, messageQueue,
@@ -72,6 +76,14 @@ export class AgentRuntime {
     // Use provided store or create one with group session keys from config
     const groupKeys = config.chatRelay?.map(r => r.sessionKey) ?? [];
     this.sessionState = sessionState ?? new SessionStateStore(groupKeys);
+  }
+
+  /**
+   * Set the session override manager.
+   * Called during boot after SessionOverrideManager is created.
+   */
+  setOverrideManager(manager: SessionOverrideManager): void {
+    this.overrideManager = manager;
   }
 
   // ─── Command Router ─────────────────────────────────────────────────────────
@@ -222,6 +234,9 @@ export class AgentRuntime {
       ? (event.sessionKey.startsWith('main:') ? event.sessionKey : `main:${event.sessionKey}`)
       : this.resolveSessionKey(event.channel, event.userId);
 
+    // ── Touch activity for until-idle leases ──────────────────────────────────
+    this.overrideManager?.touchActivity(sessionKey);
+
     // ── Slash command fast path — bypasses in-flight guard entirely ──────────
     if (this.commandRouter) {
       const handled = await this.commandRouter.handle(event, sessionKey);
@@ -368,6 +383,9 @@ export class AgentRuntime {
       // These must be appended AFTER the tool_use/tool_result pairs are complete,
       // not interleaved between them.
       this.flushPassiveBuffer(sessionKey);
+
+      // Decrement lease on session overrides (turn-based decay)
+      this.overrideManager?.decrementLease(sessionKey);
 
       this.sessionState.endInference(sessionKey);
       this.sessionState.drainQueue(sessionKey);
