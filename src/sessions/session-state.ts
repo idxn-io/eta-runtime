@@ -129,6 +129,15 @@ export interface SessionState {
 
   /** Telegram typing indicator */
   telegramTyping?: TelegramTypingComponent;
+
+  /** DM burst accumulation timer — debounces rapid message sequences */
+  dmBurst?: DmBurstComponent;
+}
+
+/** DM burst accumulation — debounces rapid message sequences (e.g. Telegram split-paste) */
+export interface DmBurstComponent {
+  /** Timer that fires when the accumulation window expires */
+  timer: ReturnType<typeof setTimeout>;
 }
 
 // ─── Session State Store ──────────────────────────────────────────────────────
@@ -537,6 +546,58 @@ export class SessionStateStore {
     return this.states.get(sessionKey)?.chatId;
   }
 
+  // ─── DM Burst Accumulation ───────────────────────────────────────────────────
+
+  /**
+   * Set a DM burst accumulation timer. When the timer fires, the callback
+   * starts inference with all messages that arrived during the window.
+   *
+   * If a timer is already running for this session, it is reset (debounce
+   * behavior: each new message extends the window).
+   *
+   * Returns the delay in ms.
+   */
+  setDmBurst(
+    sessionKey: string,
+    callback: () => void,
+    delayMs: number,
+  ): number {
+    const state = this.get(sessionKey);
+
+    // Clear existing timer (debounce reset)
+    if (state.dmBurst) {
+      clearTimeout(state.dmBurst.timer);
+    }
+
+    state.dmBurst = {
+      timer: setTimeout(() => {
+        const s = this.states.get(sessionKey);
+        if (s) s.dmBurst = undefined;
+        callback();
+      }, delayMs),
+    };
+
+    return delayMs;
+  }
+
+  /**
+   * Check if a DM burst accumulation timer is active for this session.
+   */
+  hasDmBurst(sessionKey: string): boolean {
+    return this.states.get(sessionKey)?.dmBurst !== undefined;
+  }
+
+  /**
+   * Clear the DM burst timer without firing the callback.
+   */
+  clearDmBurst(sessionKey: string): void {
+    const state = this.states.get(sessionKey);
+    if (state?.dmBurst) {
+      clearTimeout(state.dmBurst.timer);
+      state.dmBurst = undefined;
+    }
+  }
+
   // ─── Cleanup ────────────────────────────────────────────────────────────────
 
   /**
@@ -565,6 +626,9 @@ export class SessionStateStore {
     }
     if (state.telegramTyping) {
       clearInterval(state.telegramTyping.timer);
+    }
+    if (state.dmBurst) {
+      clearTimeout(state.dmBurst.timer);
     }
 
     this.states.delete(sessionKey);

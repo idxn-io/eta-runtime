@@ -207,6 +207,26 @@ export interface EtaConfig {
 
   /** Group chat behavior tuning */
   groupChat?: GroupChatConfig;
+
+  /** DM message burst accumulation — prevents split-paste messages from triggering N separate inferences */
+  dmBurst?: DmBurstConfig;
+
+  /**
+   * Inference mode presets for /mode command and study_start tool.
+   * Each preset bundles model, thinking budget, and maxTokens.
+   */
+  modes?: Record<string, { model: string; thinking: number; maxTokens: number }>;
+
+  /**
+   * Default lease for mode switches when not explicitly specified.
+   * Default: { type: 'turns', turns: 10 }
+   */
+  defaultLease?: {
+    type: 'turns' | 'time' | 'until-idle' | 'sticky';
+    turns?: number;
+    durationMs?: number;
+    idleMs?: number;
+  };
 }
 
 export interface GroupChatConfig {
@@ -222,6 +242,19 @@ export interface GroupChatConfig {
   jitterMs?: number;
   /** Initial delay range in ms before first inference in group (default: 2000-5000) */
   initialDelayMs?: number;
+}
+
+export interface DmBurstConfig {
+  /**
+   * Debounce window in ms for DM messages (default: 1500).
+   *
+   * When a DM message arrives and no inference is in-flight, the runtime waits
+   * this long for additional messages before starting inference. This handles
+   * Telegram's behavior of splitting long pastes into multiple messages.
+   *
+   * Set to 0 to disable (legacy behavior: immediate inference on first message).
+   */
+  windowMs?: number;
 }
 
 export interface ChatRelayConfig {

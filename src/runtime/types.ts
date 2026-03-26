@@ -220,6 +220,9 @@ export interface AgentConfig {
   /** Group chat behavior tuning */
   groupChat?: import('./config-types.js').GroupChatConfig;
 
+  /** DM message burst accumulation — prevents split-paste messages from triggering N separate inferences */
+  dmBurst?: import('./config-types.js').DmBurstConfig;
+
   /**
    * IANA timezone for message timestamps (e.g. 'America/New_York').
    * User messages are prefixed with a human-readable timestamp so the model

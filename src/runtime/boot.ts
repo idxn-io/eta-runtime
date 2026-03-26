@@ -1076,6 +1076,9 @@ function etaConfigToAgentConfig(eta: EtaConfig): AgentConfig {
     compactionInstructions: eta.compactionInstructions,
     chatRelay: eta.chatRelay,
     groupChat: eta.groupChat,
+    dmBurst: eta.dmBurst,
+    modes: eta.modes,
+    defaultLease: eta.defaultLease,
   } as AgentConfig;
 }
 

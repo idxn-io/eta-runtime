@@ -64,6 +64,8 @@ function makeConfig(sessionsDir: string): AgentConfig {
       memoryFiles: [],
       longTermMemory: false,
     },
+    // Disable DM burst debounce for tests — they expect immediate inference
+    dmBurst: { windowMs: 0 },
   };
 }
 

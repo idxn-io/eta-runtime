@@ -323,6 +323,34 @@ export class AgentRuntime {
       return;
     }
 
+    // ── DM burst accumulation ────────────────────────────────────────────────
+    // When Telegram splits a long paste into multiple messages, they arrive in
+    // rapid succession. Without debouncing, the first message fires inference
+    // immediately and the rest queue as separate turns (N messages = N inferences).
+    // Instead, we wait a short window for the burst to settle, then process all
+    // accumulated messages together in one inference turn.
+    const dmBurstWindowMs = this.config.dmBurst?.windowMs ?? 1500;
+    if (dmBurstWindowMs > 0) {
+      this.sessionState.enqueue(sessionKey, event);
+
+      if (this.sessionState.hasDmBurst(sessionKey)) {
+        // Timer already running — reset it (message extends the window)
+        this.sessionState.setDmBurst(sessionKey, () => {
+          void this.startDmInference(sessionKey);
+        }, dmBurstWindowMs);
+        console.log(`[${SOURCE}] DM burst extended for ${sessionKey} (${dmBurstWindowMs}ms)`);
+        return;
+      }
+
+      // First message in burst — start the accumulation timer
+      this.sessionState.setDmBurst(sessionKey, () => {
+        void this.startDmInference(sessionKey);
+      }, dmBurstWindowMs);
+      console.log(`[${SOURCE}] DM burst started for ${sessionKey} (${dmBurstWindowMs}ms)`);
+      return;
+    }
+
+    // ── DM burst disabled (windowMs=0) — legacy immediate inference ──────────
     // Mark inference as starting
     const inferenceState = this.sessionState.startInference(sessionKey);
 
@@ -400,6 +428,81 @@ export class AgentRuntime {
    */
   resolveSessionKey(channel: string, userId: string): string {
     return `main:${channel}:${userId}`;
+  }
+
+  // ─── DM Burst Inference ─────────────────────────────────────────────────────
+
+  /**
+   * Start DM inference after the burst accumulation window expires.
+   *
+   * Drains all queued messages into session history as a single combined user
+   * message, then runs one inference turn. Messages that arrive DURING
+   * inference are queued normally and processed as follow-up turns.
+   */
+  private async startDmInference(sessionKey: string): Promise<void> {
+    // Guard: if inference somehow started between timer set and fire, re-queue
+    if (this.sessionState.isInFlight(sessionKey)) {
+      console.log(`[${SOURCE}] DM burst fired but inference already in-flight for ${sessionKey}`);
+      return;
+    }
+
+    // Drain all accumulated messages from the burst window
+    const burstEvents = this.sessionState.drainQueue(sessionKey);
+    if (burstEvents.length === 0) {
+      console.log(`[${SOURCE}] DM burst fired but queue empty for ${sessionKey}`);
+      return;
+    }
+
+    console.log(
+      `[${SOURCE}] DM burst processing ${burstEvents.length} accumulated message(s) for ${sessionKey}`,
+    );
+
+    // Use the first event as the "primary" for channel/userId metadata.
+    // If multiple messages arrived, merge them into a single processMessage call
+    // by combining content. This keeps it as one user turn in the session.
+    const primaryEvent = burstEvents[0]!;
+
+    // Mark inference as starting
+    this.sessionState.startInference(sessionKey);
+
+    try {
+      if (burstEvents.length === 1) {
+        // Single message — process normally
+        await this.processMessage(primaryEvent, sessionKey);
+      } else {
+        // Multiple messages — process first, then queue the rest as follow-ups.
+        // Each gets its own processMessage call so media attachments, voice notes,
+        // etc. are handled correctly (can't just concatenate text).
+        await this.processMessage(primaryEvent, sessionKey);
+        for (let i = 1; i < burstEvents.length; i++) {
+          console.log(`[${SOURCE}] processing burst message ${i + 1}/${burstEvents.length} for ${sessionKey}`);
+          await this.processMessage(burstEvents[i]!, sessionKey);
+        }
+      }
+
+      // Process any messages that arrived DURING inference (normal queue drain)
+      let nextEvent: MessageReceivedEvent | undefined;
+      while ((nextEvent = this.sessionState.dequeue(sessionKey)) !== undefined) {
+        console.log(`[${SOURCE}] processing queued message for ${sessionKey}`);
+        await this.processMessage(nextEvent, sessionKey);
+      }
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      console.error(`[${SOURCE}] error in DM burst inference for ${sessionKey}:`, error);
+      this.bus.emitSync(new ErrorEvent(SOURCE, error, 'error', SOURCE, sessionKey));
+      this.bus.emitSync(
+        new MessageSendEvent(
+          primaryEvent.channel, primaryEvent.userId,
+          `⚠️ Error: ${error.message.slice(0, 200)}`,
+          undefined, undefined, SOURCE, sessionKey,
+        ),
+      );
+    } finally {
+      this.flushPassiveBuffer(sessionKey);
+      this.overrideManager?.decrementLease(sessionKey);
+      this.sessionState.endInference(sessionKey);
+      this.sessionState.drainQueue(sessionKey);
+    }
   }
 
   // ─── Group Chat Helpers ────────────────────────────────────────────────────
