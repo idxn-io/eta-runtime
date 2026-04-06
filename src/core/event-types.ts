@@ -66,6 +66,8 @@ export interface MediaAttachment {
   data: Buffer;
   /** Original filename, if available */
   filename?: string;
+  /** Platform-specific file identifier for re-fetching (e.g. Telegram file_id) */
+  fileId?: string;
 }
 
 // ─── Inbound / Outbound Messages ──────────────────────────────────────────────

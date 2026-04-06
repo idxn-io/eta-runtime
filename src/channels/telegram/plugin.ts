@@ -813,7 +813,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     if (!resp.ok) throw new Error(`download failed: HTTP ${resp.status}`);
 
     const data = Buffer.from(await resp.arrayBuffer());
-    return { type: mimeType, data, filename };
+    return { type: mimeType, data, filename, fileId };
   }
 
   // ─── Outbound: MessageSendEvent ───────────────────────────────────────────

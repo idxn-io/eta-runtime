@@ -994,9 +994,24 @@ export class AgentRuntime {
       );
     }
 
-    // Documents and other attachments: text placeholder
+    // Documents and other attachments: save to temp file so agent can read it
+    const tempDir = process.env.ETA_WORKSPACE
+      ? `${process.env.ETA_WORKSPACE}/temp_attachments`
+      : '/tmp/eta_attachments';
+    const fs = await import('node:fs/promises');
+    await fs.mkdir(tempDir, { recursive: true });
+
+    // Generate filename: prefer original, fall back to timestamp + extension
+    const ext = media.filename?.split('.').pop() ?? media.type.split('/')[1] ?? 'bin';
+    const baseName = media.filename ?? `attachment_${Date.now()}.${ext}`;
+    const filePath = `${tempDir}/${baseName}`;
+
+    await fs.writeFile(filePath, media.data);
+    console.log(`[agent-runtime] saved attachment to ${filePath}`);
+
+    const fileIdNote = media.fileId ? `, fileId: ${media.fileId}` : '';
     return timestampMessage(
-      `${event.content}\n[Attachment: ${media.type}, ${media.data.length} bytes]`.trim(),
+      `${event.content}\n[Attachment: ${media.type}, ${media.data.length} bytes, saved to: ${filePath}${fileIdNote}]`.trim(),
       tz,
     );
   }
