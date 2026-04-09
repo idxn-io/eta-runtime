@@ -145,6 +145,8 @@ export interface InferenceChunk {
   toolCall?: Partial<ToolCall>;
   /** True on the final chunk — consumers should stop iterating after this */
   done: boolean;
+  /** Extended thinking content — only present on final chunk if thinking was enabled */
+  thinking?: string;
   /** Token usage — only present on the final chunk (done=true) for providers that report it */
   usage?: {
     inputTokens: number;

@@ -185,6 +185,21 @@ export class SessionManager {
     return removed;
   }
 
+  // ─── Save / Persist ─────────────────────────────────────────────────────────
+
+  /**
+   * Persist the current in-memory state of a session to disk.
+   *
+   * Used by repair logic that mutates session.messages directly (bypassing
+   * addMessage) and needs to flush changes to disk immediately so they survive
+   * crashes between the repair and the next addMessage call.
+   */
+  saveSession(key: string): void {
+    const session = this.cache.get(key);
+    if (session === null || session === undefined) return;
+    this.store.save(key, session);
+  }
+
   // ─── Get History ────────────────────────────────────────────────────────────
 
   /**

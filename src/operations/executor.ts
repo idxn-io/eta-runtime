@@ -739,6 +739,12 @@ export class OperationExecutor {
       const session = this.sessionManager.getOrCreate(sessionKey, this.config.agentId);
       session.messages = repaired;
       session.metadata.messageCount = repaired.length;
+      // Persist repair to disk so it survives crashes between repair and next addMessage
+      try {
+        this.sessionManager.saveSession(sessionKey);
+      } catch (err) {
+        console.error(`[${SOURCE}] failed to persist repair for ${sessionKey}:`, err);
+      }
     }
   }
 

@@ -213,11 +213,14 @@ export class InferenceLoop {
       };
 
       // ── 3. Route to model (streaming for iter 0, non-streaming for rest) ──
+      // Exception: when thinking is enabled, Anthropic requires streaming for ALL
+      // calls (operations >10 min require streaming per SDK constraint).
 
       let result!: InferenceResult;
+      const useStreaming = (streaming && iteration === 0) || thinking?.enabled;
 
       try {
-        if (streaming && iteration === 0) {
+        if (useStreaming) {
           result = await this.routeStreaming(sessionKey, request, router, bus);
         } else {
           result = await router.route(request);
@@ -267,7 +270,7 @@ export class InferenceLoop {
               signal: abortSignal,
             };
 
-            if (streaming && iteration === 0) {
+            if (useStreaming) {
               result = await this.routeStreaming(sessionKey, retryRequest, router, bus);
             } else {
               result = await router.route(retryRequest);
@@ -303,7 +306,7 @@ export class InferenceLoop {
             }
 
             try {
-              if (streaming && iteration === 0) {
+              if (useStreaming) {
                 result = await this.routeStreaming(sessionKey, request, router, bus);
               } else {
                 result = await router.route(request);
@@ -387,6 +390,7 @@ export class InferenceLoop {
           const partialResults = toolResults.map((tr) => ({
             toolCallId: tr.toolCallId,
             content: tr.content,
+            isError: tr.isError,
           }));
           sessionManager.addMessage(sessionKey, {
             role: 'tool',

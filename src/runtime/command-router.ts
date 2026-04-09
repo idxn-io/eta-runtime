@@ -298,6 +298,7 @@ export class CommandRouter {
 
     const modes = this.config.modes ?? {};
     const modeNames = Object.keys(modes);
+    console.log(`[command-router] /mode: config.modes =`, JSON.stringify(modes));
 
     if (!args) {
       // No args: show current mode + available modes

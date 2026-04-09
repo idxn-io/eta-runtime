@@ -417,16 +417,29 @@ export class AnthropicProvider implements LLMProvider {
       return tool;
     });
 
+    // Build extended thinking config if enabled
+    const thinkingParam = request.thinking?.enabled
+      ? { type: 'enabled' as const, budget_tokens: request.thinking.budgetTokens }
+      : undefined;
+
+    // Build create params
+    const createParams: Anthropic.Messages.MessageCreateParamsStreaming = {
+      model: request.model,
+      max_tokens: request.maxTokens ?? 16384,
+      temperature: thinkingParam ? 1 : request.temperature, // Extended thinking requires temperature=1
+      system: systemParam,
+      messages,
+      tools: tools && tools.length > 0 ? tools : undefined,
+      stream: true,
+    };
+
+    // Add thinking param if enabled
+    if (thinkingParam) {
+      createParams.thinking = thinkingParam;
+    }
+
     const stream = await this.client.messages.create(
-      {
-        model: request.model,
-        max_tokens: request.maxTokens ?? 16384,
-        temperature: request.temperature,
-        system: systemParam,
-        messages,
-        tools: tools && tools.length > 0 ? tools : undefined,
-        stream: true,
-      },
+      createParams,
       request.signal ? { signal: request.signal } : undefined,
     );
 
@@ -440,6 +453,10 @@ export class AnthropicProvider implements LLMProvider {
     let streamOutputTokens = 0;
     let streamCacheReadTokens = 0;
     let streamCacheCreationTokens = 0;
+
+    // Track if we're in a thinking block (don't emit thinking deltas to user)
+    let inThinkingBlock = false;
+    let thinkingContent = '';
 
     for await (const event of stream) {
       // Capture usage from message-level events
@@ -463,10 +480,15 @@ export class AnthropicProvider implements LLMProvider {
           currentToolCallId = event.content_block.id;
           currentToolCallName = event.content_block.name;
           currentToolCallArgs = '';
+        } else if (event.content_block.type === 'thinking') {
+          inThinkingBlock = true;
         }
       } else if (event.type === 'content_block_delta') {
         if (event.delta.type === 'text_delta') {
           yield { delta: event.delta.text, done: false };
+        } else if (event.delta.type === 'thinking_delta') {
+          // Accumulate thinking but don't emit to user stream
+          thinkingContent += (event.delta as any).thinking ?? '';
         } else if (event.delta.type === 'input_json_delta') {
           currentToolCallArgs += event.delta.partial_json;
           yield {
@@ -480,6 +502,13 @@ export class AnthropicProvider implements LLMProvider {
           };
         }
       } else if (event.type === 'content_block_stop') {
+        if (inThinkingBlock) {
+          inThinkingBlock = false;
+          // Optionally log thinking content for debugging
+          if (thinkingContent) {
+            console.log(`[anthropic] thinking block: ${thinkingContent.length} chars`);
+          }
+        }
         // If we were accumulating a tool call, emit the complete one
         if (currentToolCallId && currentToolCallName) {
           let args: Record<string, unknown> = {};
@@ -507,6 +536,7 @@ export class AnthropicProvider implements LLMProvider {
     yield {
       delta: '',
       done: true,
+      thinking: thinkingContent || undefined,
       usage: {
         inputTokens: streamInputTokens,
         outputTokens: streamOutputTokens,

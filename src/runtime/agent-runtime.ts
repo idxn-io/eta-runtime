@@ -151,6 +151,12 @@ export class AgentRuntime {
       const session = this.sessionManager.getOrCreate(sessionKey, this.config.id);
       session.messages = repaired;
       session.metadata.messageCount = repaired.length;
+      // Persist repair to disk so it survives crashes between repair and next addMessage
+      try {
+        this.sessionManager.saveSession(sessionKey);
+      } catch (err) {
+        console.error(`[agent-runtime] failed to persist repair for ${sessionKey}:`, err);
+      }
     }
   }
 
