@@ -16,6 +16,7 @@
  */
 
 import { createReadStream } from 'node:fs';
+import { basename } from 'node:path';
 import { stat } from 'node:fs/promises';
 import { InputFile } from 'grammy';
 import type { ChannelActions, SendOptions, SendResult, SendFileOptions } from '../types.js';
@@ -238,7 +239,7 @@ export class TelegramActions implements ChannelActions {
       }
     }
 
-    const inputFile = new InputFile(createReadStream(filePath));
+    const inputFile = new InputFile(createReadStream(filePath), basename(filePath));
 
     let result: { message_id: number };
     try {
