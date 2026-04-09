@@ -197,7 +197,8 @@ export class AgentRuntime {
       // target session's own inference, the tool call is already in history
       // (as a tool_use/tool_result pair). Only inject for cross-session sends
       // (cron jobs, sub-agents, etc.).
-      const callerKey = (event as any).callerSessionKey as string | undefined;
+      // Note: event.sessionKey is set by the message tool to the caller's session.
+      const callerKey = event.sessionKey;
       const callerMainKey = callerKey
         ? (callerKey.startsWith('main:') ? callerKey : `main:${callerKey}`)
         : null;
