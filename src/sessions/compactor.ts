@@ -190,6 +190,35 @@ export class Compactor {
       preservedTokens += msg.tokenEstimate;
     }
 
+    // ── Tool pair integrity at preservation boundary ──────────────────────
+    // The budget walk may split an assistant(tool_use) / tool(tool_result) pair
+    // across the boundary. This creates an orphaned tool_use in the preserved
+    // window that triggers Anthropic 400 errors. Fix: if the oldest preserved
+    // message is a tool_result, pull in the preceding assistant. If the oldest
+    // preserved message is an assistant with tool_use but the next isn't a
+    // matching tool_result (it was cut), drop the orphaned assistant.
+    if (preserved.length > 0 && preserved.length < fullFidelity.length) {
+      const boundaryIdx = fullFidelity.length - preserved.length;
+      const oldest = preserved[0];
+
+      if (oldest.role === 'tool' && oldest.toolResults && oldest.toolResults.length > 0) {
+        // Tool result at boundary — pull in the preceding assistant if it has tool_use
+        const preceding = fullFidelity[boundaryIdx - 1];
+        if (preceding && preceding.role === 'assistant' && preceding.toolCalls && preceding.toolCalls.length > 0) {
+          preserved.unshift(preceding);
+          preservedTokens += preceding.tokenEstimate;
+        }
+      } else if (oldest.role === 'assistant' && oldest.toolCalls && oldest.toolCalls.length > 0) {
+        // Assistant with tool_use at boundary — check if its tool_result follows
+        const next = preserved.length > 1 ? preserved[1] : undefined;
+        if (!next || next.role !== 'tool') {
+          // Orphaned tool_use — drop it from preserved to avoid 400
+          preserved.shift();
+          preservedTokens -= oldest.tokenEstimate;
+        }
+      }
+    }
+
     // Anything that didn't make the full-fidelity cut AND isn't already
     // covered by narrative/one-liners gets a fallback summary
     const uncovered = fullFidelity.slice(0, fullFidelity.length - preserved.length);
