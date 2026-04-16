@@ -28,6 +28,8 @@ export { webSearchTool, webFetchTool, webReadTool } from './core/web.js';
 export type { FetchBuffer } from './core/web.js';
 export { sessionStatusTool } from './core/session-status.js';
 export { createMessageTool } from './core/message.js';
+export { createThinkingTool, resolveThinkingApproval } from './core/thinking.js';
+export type { ThinkingToolDeps } from './core/thinking.js';
 export { createImageTool } from './core/image.js';
 export { createPtyTools } from './core/pty.js';
 export { createLockTools } from './core/lock.js';

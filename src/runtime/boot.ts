@@ -43,7 +43,7 @@ import { MeshMessageEvent } from '../channels/mesh/events.js';
 import type { RecoveryInfo } from '../watchdog/types.js';
 import { ModelRouter, AnthropicProvider, OpenAICompatProvider } from '../providers/index.js';
 import { SessionStore, SessionManager, TokenEstimator, SessionStateStore, SessionOverrideManager } from '../sessions/index.js';
-import { ToolRegistry, registerCoreTools, createMessageTool, createImageTool } from '../tools/index.js';
+import { ToolRegistry, registerCoreTools, createMessageTool, createImageTool, createThinkingTool } from '../tools/index.js';
 import {
   BrowserChannelPlugin,
   TelegramChannelPlugin,
@@ -515,6 +515,18 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
   const imageTool = createImageTool(modelRouter, config.model);
   toolRegistry.register(imageTool);
   console.log('[boot] registered image tool');
+
+  // ── 11c2. Register thinking tool — semantic handle on adaptive effort ─────
+  // Only meaningful for aliases declared with `thinking: 'adaptive'`; the tool
+  // rejects requests against non-adaptive models with a helpful error.
+  const thinkingTool = createThinkingTool({
+    overrideManager,
+    config: { ...config, workspaceDir },
+    bus,
+    workspaceDir,
+  });
+  toolRegistry.register(thinkingTool);
+  console.log('[boot] registered thinking tool');
 
   // ── 11d. Register mesh tools if a mesh channel is active ──────────────────
   const meshChannel = channels.find(

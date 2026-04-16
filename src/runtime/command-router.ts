@@ -25,6 +25,7 @@ import { MessageReceivedEvent, MessageSendEvent } from '../core/event-types.js';
 import type { SessionManager } from '../sessions/index.js';
 import type { SessionOverrideManager } from '../sessions/session-overrides.js';
 import type { ToolRegistry } from '../tools/index.js';
+import { resolveThinkingApproval } from '../tools/core/thinking.js';
 import type { AgentConfig } from './types.js';
 
 const SOURCE = 'command-router';
@@ -42,6 +43,8 @@ const KNOWN_COMMANDS = new Set([
   '/reload',
   '/restart',
   '/update',
+  '/thinking-approve',
+  '/thinking-deny',
 ]);
 
 // ─── CommandRouter ────────────────────────────────────────────────────────────
@@ -135,6 +138,12 @@ export class CommandRouter {
         break;
       case '/update':
         responseText = await this.handleUpdate(sessionKey);
+        break;
+      case '/thinking-approve':
+        responseText = this.handleThinkingApproval(args, true);
+        break;
+      case '/thinking-deny':
+        responseText = this.handleThinkingApproval(args, false);
         break;
       default:
         return false;
@@ -392,6 +401,30 @@ export class CommandRouter {
       `Mode will automatically expire after ${turns} inference turns.`,
       `Use /mode reset to return to base configuration early.`,
     ].join('\n');
+  }
+
+  // ─── /thinking-approve, /thinking-deny — resolve pending max requests ──────
+
+  /**
+   * Handle a thinking-approval callback from an inline button click.
+   * Token-based — lookup is in the thinking tool's module-level registry.
+   * Returns a user-visible string, but does NOT get added to inference history
+   * (command responses never do).
+   */
+  private handleThinkingApproval(args: string, approved: boolean): string {
+    const token = args.trim().split(/\s+/)[0];
+    if (!token) {
+      return '⚠️ Missing approval token.';
+    }
+    const resolved = resolveThinkingApproval(token, approved);
+    if (!resolved) {
+      return approved
+        ? '⚠️ No pending thinking approval matches that token (timed out or already handled).'
+        : '⚠️ No pending thinking request to deny (timed out or already handled).';
+    }
+    return approved
+      ? '✅ Max thinking approved.'
+      : '❌ Max thinking denied.';
   }
 
   // ─── /reload — preview config changes ───────────────────────────────────────
