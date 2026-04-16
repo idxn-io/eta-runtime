@@ -151,8 +151,8 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
     if (typeof value === 'string') {
       modelRouter.registerAlias(alias, value, providerId);
     } else {
-      // Extended format: { model: string, maxTokens?: number }
-      modelRouter.registerAlias(alias, value.model, providerId, value.maxTokens);
+      // Extended format: { model, maxTokens?, thinking? }
+      modelRouter.registerAlias(alias, value.model, providerId, value.maxTokens, value.thinking);
     }
   }
 
@@ -1180,7 +1180,7 @@ function loadConfig(absPath: string): AgentConfig {
     persona: applyPersonaDefaults((obj['persona'] as Partial<AgentConfig['persona']> | undefined) ?? {}),
     channels: obj['channels'] as ChannelConfig[],
     providers: obj['providers'] as AgentConfig['providers'],
-    aliases: (obj['aliases'] as Record<string, string | { model: string; maxTokens?: number }> | undefined) ?? {},
+    aliases: (obj['aliases'] as Record<string, string | { model: string; maxTokens?: number; thinking?: 'adaptive' | 'extended' }> | undefined) ?? {},
     providerAliases: (obj['providerAliases'] as Record<string, string> | undefined) ?? {},
     scheduler: applySchedulerDefaults(obj['scheduler'] as Partial<SchedulerConfig> | undefined),
     compactionInstructions: (obj['compactionInstructions'] as string | undefined),

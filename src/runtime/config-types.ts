@@ -150,7 +150,12 @@ export interface EtaConfig {
   fallbacks?: string[];
 
   /** Model alias → actual model ID (string) or config object with per-model settings */
-  aliases?: Record<string, string | { model: string; maxTokens?: number }>;
+  aliases?: Record<string, string | {
+    model: string;
+    maxTokens?: number;
+    /** Thinking API mode: 'adaptive' for Claude 4.7+, 'extended' (default) for earlier */
+    thinking?: 'adaptive' | 'extended';
+  }>;
 
   /** Context window size for the primary model */
   contextWindow?: number;
@@ -215,7 +220,15 @@ export interface EtaConfig {
    * Inference mode presets for /mode command and study_start tool.
    * Each preset bundles model, thinking budget, and maxTokens.
    */
-  modes?: Record<string, { model: string; thinking: number; maxTokens: number }>;
+  modes?: Record<string, {
+    model: string;
+    thinking: number;
+    maxTokens: number;
+    /** Effort level for adaptive thinking. When set, overrides numeric 'thinking'. */
+    effort?: 'low' | 'medium' | 'high' | 'max';
+    /** Per-mode lease override */
+    lease?: { type: 'turns'; turns: number };
+  }>;
 
   /**
    * Default lease for mode switches when not explicitly specified.

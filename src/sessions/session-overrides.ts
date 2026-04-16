@@ -44,10 +44,14 @@ export interface LeaseSpec {
 
 /** Thinking/CoT configuration */
 export interface ThinkingConfig {
-  /** Whether extended thinking is enabled */
+  /** Whether thinking is enabled */
   enabled: boolean;
-  /** Max thinking tokens per turn (e.g., 16000, 32000) */
+  /** Max thinking tokens per turn (e.g., 16000, 32000). Used for extended mode. */
   budgetTokens: number;
+  /** Thinking API mode — 'adaptive' for effort-based, 'extended' for budget-based */
+  mode?: 'extended' | 'adaptive';
+  /** Effort level for adaptive thinking (ignored in extended mode) */
+  effort?: 'low' | 'medium' | 'high' | 'max';
 }
 
 /** Configuration values that can be overridden per-session */
@@ -189,9 +193,13 @@ export class SessionOverrideManager {
   ): void {
     const config: SessionConfigOverride = {
       model: preset.model,
-      thinking: preset.thinking > 0
-        ? { enabled: true, budgetTokens: preset.thinking }
-        : { enabled: false, budgetTokens: 0 },
+      thinking: preset.effort
+        // Adaptive thinking: effort-based, always enabled
+        ? { enabled: true, budgetTokens: 0, effort: preset.effort }
+        // Extended thinking: budget-based
+        : preset.thinking > 0
+          ? { enabled: true, budgetTokens: preset.thinking }
+          : { enabled: false, budgetTokens: 0 },
       maxTokens: preset.maxTokens,
     };
 

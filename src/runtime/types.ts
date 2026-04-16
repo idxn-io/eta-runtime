@@ -178,7 +178,7 @@ export interface AgentConfig {
    * Keys are short names ("opus", "kimi"), values are full model IDs.
    * Provider is inferred from the model ID prefix or explicit providerAliases.
    */
-  aliases: Record<string, string | { model: string; maxTokens?: number }>;
+  aliases: Record<string, string | { model: string; maxTokens?: number; thinking?: 'adaptive' | 'extended' }>;
 
   /**
    * Maps alias → provider ID for aliases whose model IDs don't follow
@@ -279,8 +279,12 @@ export interface AgentConfig {
 export interface ModePreset {
   /** Model alias or full model ID */
   model: string;
-  /** Thinking budget in tokens. 0 = disabled. */
+  /** Thinking budget in tokens. 0 = disabled. Used for extended thinking mode. */
   thinking: number;
   /** Maximum output tokens */
   maxTokens: number;
+  /** Effort level for adaptive thinking models. Overrides numeric 'thinking' when set. */
+  effort?: import('../providers/types.js').ThinkingEffort;
+  /** Per-mode lease override */
+  lease?: { type: 'turns'; turns: number };
 }

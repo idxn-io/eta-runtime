@@ -27,12 +27,15 @@ interface ResolvedModel {
   provider: LLMProvider;
   modelId: string;
   maxTokens?: number;
+  /** Thinking API mode from alias config — 'adaptive' | 'extended' | undefined */
+  thinkingMode?: 'adaptive' | 'extended';
 }
 
 interface AliasEntry {
   providerId: string;
   modelId: string;
   maxTokens?: number;
+  thinkingMode?: 'adaptive' | 'extended';
 }
 
 /** Fallback event info — exposed for system prompt injection */
@@ -71,9 +74,9 @@ export class ModelRouter {
    * @param providerId   Which provider owns this model. Optional — inferred
    *                     from the modelId if omitted (claude-* → anthropic).
    */
-  registerAlias(alias: string, modelId: string, providerId?: string, maxTokens?: number): void {
+  registerAlias(alias: string, modelId: string, providerId?: string, maxTokens?: number, thinkingMode?: 'adaptive' | 'extended'): void {
     const resolvedProviderId = providerId ?? this.inferProviderId(modelId);
-    this.aliases.set(alias, { providerId: resolvedProviderId, modelId, maxTokens });
+    this.aliases.set(alias, { providerId: resolvedProviderId, modelId, maxTokens, thinkingMode });
   }
 
   /**
@@ -119,7 +122,7 @@ export class ModelRouter {
           `ModelRouter: provider '${aliasEntry.providerId}' not registered (needed for alias '${aliasOrId}')`,
         );
       }
-      return { provider, modelId: aliasEntry.modelId, maxTokens: aliasEntry.maxTokens };
+      return { provider, modelId: aliasEntry.modelId, maxTokens: aliasEntry.maxTokens, thinkingMode: aliasEntry.thinkingMode };
     }
 
     // Not an alias — treat as a direct model ID and infer provider
@@ -143,12 +146,16 @@ export class ModelRouter {
    * Tries fallback chain on failure.
    */
   async route(request: InferenceRequest): Promise<InferenceResult> {
-    const { provider, modelId, maxTokens } = this.resolveModel(request.model);
+    const { provider, modelId, maxTokens, thinkingMode } = this.resolveModel(request.model);
     const resolvedRequest = {
       ...request,
       model: modelId,
       // Per-alias maxTokens as default; request-level overrides
       ...(maxTokens && !request.maxTokens ? { maxTokens } : {}),
+      // Inject alias-level thinkingMode into thinking config if present
+      ...(thinkingMode && request.thinking ? {
+        thinking: { ...request.thinking, mode: request.thinking.mode ?? thinkingMode },
+      } : {}),
     };
 
     try {
@@ -200,11 +207,15 @@ export class ModelRouter {
    * Falls back to non-streaming alternatives on connection failure.
    */
   async *routeStream(request: InferenceRequest): AsyncIterable<InferenceChunk> {
-    const { provider, modelId, maxTokens } = this.resolveModel(request.model);
+    const { provider, modelId, maxTokens, thinkingMode } = this.resolveModel(request.model);
     const resolvedRequest = {
       ...request,
       model: modelId,
       ...(maxTokens && !request.maxTokens ? { maxTokens } : {}),
+      // Inject alias-level thinkingMode into thinking config if present
+      ...(thinkingMode && request.thinking ? {
+        thinking: { ...request.thinking, mode: request.thinking.mode ?? thinkingMode },
+      } : {}),
     };
 
     try {

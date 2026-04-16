@@ -294,10 +294,17 @@ export class AnthropicProvider implements LLMProvider {
       return tool;
     });
 
-    // Build extended thinking config if enabled
-    // Anthropic API uses `thinking` param with type and budget_tokens
+    // Build thinking config based on mode (adaptive vs extended)
+    const isAdaptive = request.thinking?.mode === 'adaptive' || request.thinking?.effort;
     const thinkingParam = request.thinking?.enabled
-      ? { type: 'enabled' as const, budget_tokens: request.thinking.budgetTokens }
+      ? isAdaptive
+        ? { type: 'adaptive' as const }
+        : { type: 'enabled' as const, budget_tokens: request.thinking.budgetTokens }
+      : undefined;
+
+    // For adaptive thinking, map effort to output_config
+    const outputConfig = isAdaptive && request.thinking?.effort
+      ? { effort: request.thinking.effort }
       : undefined;
 
     let lastError: Error | undefined;
@@ -313,11 +320,16 @@ export class AnthropicProvider implements LLMProvider {
           tools: tools && tools.length > 0 ? tools : undefined,
         };
 
-        // Add thinking param if enabled (Anthropic extended thinking API)
+        // Add thinking param if enabled
         if (thinkingParam) {
           createParams.thinking = thinkingParam;
-          // Extended thinking requires temperature=1 (Anthropic constraint)
-          createParams.temperature = 1;
+          if (isAdaptive) {
+            // Adaptive thinking: effort via output_config, no temperature constraint
+            if (outputConfig) createParams.output_config = outputConfig;
+          } else {
+            // Extended thinking requires temperature=1 (Anthropic constraint)
+            createParams.temperature = 1;
+          }
         }
 
         const response = await this.client.messages.create(
@@ -417,16 +429,23 @@ export class AnthropicProvider implements LLMProvider {
       return tool;
     });
 
-    // Build extended thinking config if enabled
-    const thinkingParam = request.thinking?.enabled
-      ? { type: 'enabled' as const, budget_tokens: request.thinking.budgetTokens }
+    // Build thinking config based on mode (adaptive vs extended)
+    const isAdaptiveStream = request.thinking?.mode === 'adaptive' || request.thinking?.effort;
+    const thinkingParamStream = request.thinking?.enabled
+      ? isAdaptiveStream
+        ? { type: 'adaptive' as const }
+        : { type: 'enabled' as const, budget_tokens: request.thinking.budgetTokens }
+      : undefined;
+
+    const outputConfigStream = isAdaptiveStream && request.thinking?.effort
+      ? { effort: request.thinking.effort }
       : undefined;
 
     // Build create params
     const createParams: Anthropic.Messages.MessageCreateParamsStreaming = {
       model: request.model,
       max_tokens: request.maxTokens ?? 16384,
-      temperature: thinkingParam ? 1 : request.temperature, // Extended thinking requires temperature=1
+      temperature: (thinkingParamStream && !isAdaptiveStream) ? 1 : request.temperature,
       system: systemParam,
       messages,
       tools: tools && tools.length > 0 ? tools : undefined,
@@ -434,8 +453,11 @@ export class AnthropicProvider implements LLMProvider {
     };
 
     // Add thinking param if enabled
-    if (thinkingParam) {
-      createParams.thinking = thinkingParam;
+    if (thinkingParamStream) {
+      createParams.thinking = thinkingParamStream;
+      if (isAdaptiveStream && outputConfigStream) {
+        (createParams as any).output_config = outputConfigStream;
+      }
     }
 
     const stream = await this.client.messages.create(

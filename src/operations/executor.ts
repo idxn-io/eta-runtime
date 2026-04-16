@@ -411,7 +411,7 @@ export class OperationExecutor {
       if (sessionOverride) {
         console.log(
           `[${SOURCE}] op:${operation.id.slice(0, 8)} using session override: ` +
-          `model=${model}, thinking=${thinking?.budgetTokens ?? 0}`,
+          `model=${model}, thinking=${thinking?.effort ? `effort=${thinking.effort}` : thinking?.budgetTokens ?? 0}`,
         );
       }
 

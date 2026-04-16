@@ -101,12 +101,14 @@ export interface OperationDescriptor {
   model?: string;
 
   /**
-   * Extended thinking configuration override.
+   * Thinking configuration override.
    * When provided, enables/configures internal chain-of-thought reasoning.
    */
   thinking?: {
     enabled: boolean;
     budgetTokens: number;
+    mode?: 'extended' | 'adaptive';
+    effort?: 'low' | 'medium' | 'high' | 'max';
   };
 
   /** Max output tokens override */

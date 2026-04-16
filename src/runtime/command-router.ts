@@ -325,7 +325,9 @@ export class CommandRouter {
         lines.push('');
         lines.push('Available modes:');
         for (const [name, preset] of Object.entries(modes)) {
-          const thinkingStr = preset.thinking > 0 ? `thinking=${preset.thinking}` : 'no thinking';
+          const thinkingStr = preset.effort
+            ? `effort=${preset.effort}`
+            : preset.thinking > 0 ? `thinking=${preset.thinking}` : 'no thinking';
           lines.push(`  ${name}: model=${preset.model}, ${thinkingStr}, max=${preset.maxTokens}`);
         }
         lines.push('');
@@ -358,8 +360,8 @@ export class CommandRouter {
       return `❓ Unknown mode: ${modeName}\nAvailable: ${available}`;
     }
 
-    // Parse optional turns argument
-    let turns = 10; // Default
+    // Parse optional turns argument — mode-level lease overrides default
+    let turns = preset.lease?.turns ?? 10;
     if (parts.length > 1) {
       const parsedTurns = parseInt(parts[1], 10);
       if (!isNaN(parsedTurns) && parsedTurns > 0) {
@@ -375,11 +377,15 @@ export class CommandRouter {
       `Manual /mode command`,
     );
 
+    const thinkingDisplay = preset.effort
+      ? `effort=${preset.effort} (adaptive)`
+      : preset.thinking > 0 ? `${preset.thinking} tokens` : 'disabled';
+
     return [
       `🎯 Mode switched to: ${modeName}`,
       '',
       `Model: ${preset.model}`,
-      `Thinking: ${preset.thinking > 0 ? `${preset.thinking} tokens` : 'disabled'}`,
+      `Thinking: ${thinkingDisplay}`,
       `Max output: ${preset.maxTokens} tokens`,
       `Lease: ${turns} turns`,
       '',
@@ -606,7 +612,7 @@ function diffConfigs(current: AgentConfig, next: Record<string, unknown>): strin
   }
 
   // Aliases
-  const nextAliases = (next['aliases'] ?? {}) as Record<string, string | { model: string; maxTokens?: number }>;
+  const nextAliases = (next['aliases'] ?? {}) as Record<string, string | { model: string; maxTokens?: number; thinking?: string }>;
   const currAliases = current.aliases ?? {};
   const aliasStr = (v: string | { model: string; maxTokens?: number } | undefined): string => {
     if (!v) return '(new)';

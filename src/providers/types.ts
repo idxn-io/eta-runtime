@@ -66,12 +66,22 @@ export interface SystemPromptTier {
   text: string;
 }
 
+/** Effort level for adaptive thinking (Claude 4.7+) */
+export type ThinkingEffort = 'low' | 'medium' | 'high' | 'max';
+
+/** Thinking API mode — 'extended' uses budget_tokens, 'adaptive' uses effort levels */
+export type ThinkingMode = 'extended' | 'adaptive';
+
 /** Extended thinking configuration */
 export interface ThinkingConfig {
-  /** Whether extended thinking is enabled */
+  /** Whether thinking is enabled */
   enabled: boolean;
-  /** Maximum thinking tokens per turn */
+  /** Maximum thinking tokens per turn (used for 'extended' mode) */
   budgetTokens: number;
+  /** Thinking API mode — defaults to 'extended' for backward compat */
+  mode?: ThinkingMode;
+  /** Effort level for adaptive thinking (ignored in extended mode) */
+  effort?: ThinkingEffort;
 }
 
 /** Request payload sent to a provider */
