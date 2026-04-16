@@ -269,9 +269,15 @@ export function createThinkingTool(deps: ThinkingToolDeps): ToolDefinition {
       }
 
       // ── Apply ─────────────────────────────────────────────────────────────
+      // Merge with existing override to preserve model/maxTokens if already set
+      const existingOverride = deps.overrideManager.getOverride(sessionKey);
+      const mergedConfig = {
+        ...existingOverride?.config,
+        thinking: thinkingFor(effort),
+      };
       deps.overrideManager.applyOverride(
         sessionKey,
-        { thinking: thinkingFor(effort) },
+        mergedConfig,
         { type: 'turns', remaining: turns },
         `thinking tool: ${reason}`,
       );
