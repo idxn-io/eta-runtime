@@ -172,9 +172,9 @@ export function createThinkingTool(deps: ThinkingToolDeps): ToolDefinition {
       "Effort levels: low, medium, high, max. `max` requires user approval via " +
       "a button prompt; the tool will wait up to 5 minutes for the response. " +
       "Only works when the active model alias is configured for adaptive " +
-      "thinking. Effect is bounded by `turns` (default 5), after which the " +
-      "session returns to its base configuration automatically. Always provide " +
-      "a specific `reason` — generic reasons suggest the dial isn't needed.",
+      "thinking. Effort persists until explicitly changed (via another thinking " +
+      "call or /mode). Always provide a specific `reason` — generic reasons " +
+      "suggest the dial isn't needed.",
     parameters: {
       type: 'object',
       properties: {
@@ -188,8 +188,8 @@ export function createThinkingTool(deps: ThinkingToolDeps): ToolDefinition {
         turns: {
           type: 'number',
           description:
-            'Number of inference turns this effort should last. Default 5. ' +
-            'After it expires, the session reverts to base. Max 30.',
+            '(Deprecated, ignored) Formerly controlled lease duration. Effort now ' +
+            'persists until explicitly changed. Kept for backward compatibility.',
         },
         reason: {
           type: 'string',
@@ -269,7 +269,9 @@ export function createThinkingTool(deps: ThinkingToolDeps): ToolDefinition {
       }
 
       // ── Apply ─────────────────────────────────────────────────────────────
-      // Merge with existing override to preserve model/maxTokens if already set
+      // Merge with existing override to preserve model/maxTokens if already set.
+      // Use sticky lease — effort persists until explicitly changed via another
+      // thinking() call or /mode. No automatic decay.
       const existingOverride = deps.overrideManager.getOverride(sessionKey);
       const mergedConfig = {
         ...existingOverride?.config,
@@ -278,7 +280,7 @@ export function createThinkingTool(deps: ThinkingToolDeps): ToolDefinition {
       deps.overrideManager.applyOverride(
         sessionKey,
         mergedConfig,
-        { type: 'turns', remaining: turns },
+        { type: 'sticky' },
         `thinking tool: ${reason}`,
       );
 
@@ -291,12 +293,11 @@ export function createThinkingTool(deps: ThinkingToolDeps): ToolDefinition {
         status: 'success',
         data: {
           effort,
-          turns,
           reason,
           note:
             effort === 'max'
-              ? `Max thinking approved and active for next ${turns} turn(s).`
-              : `Thinking effort set to ${effort} for next ${turns} turn(s). Reverts to base after.`,
+              ? `Max thinking approved and active until explicitly changed.`
+              : `Thinking effort set to ${effort} until explicitly changed.`,
         },
       };
     },
