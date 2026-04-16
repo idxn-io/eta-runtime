@@ -254,44 +254,44 @@ export class ModuleLoader {
   // ─── unload() ───────────────────────────────────────────────────────────────
 
   /**
-   * Unload a running module.
+   * Shared resource-cleanup path for both user-initiated unload and
+   * runtime-shutdown disposal. Does NOT touch the manifest — manifest state
+   * represents *user intent*, which is only changed by explicit unload().
    *
    * Steps:
-   *   1. Look up the module record
-   *   2. Call dispose() — catch and log errors, never throw
-   *   3. Forcibly unsubscribe any tracked subscriptions not cleaned up by dispose()
-   *   4. Append unload journal entry
-   *   5. Update manifest to 'disabled'
-   *   6. Emit ModuleUnloadedEvent
-   *   7. Remove from internal tracking
+   *   1. Call dispose() — catch and log errors, never throw
+   *   2. Forcibly unsubscribe any tracked subscriptions not cleaned up by dispose()
+   *   3. Deregister any task handlers
+   *   4. Append journal entry
+   *   5. Emit ModuleUnloadedEvent
+   *   6. Remove from internal tracking
    *
-   * @param moduleId  ID of the module to unload
-   * @param reason    Human-readable reason for unloading (for audit log)
+   * @returns true if the module was found and cleaned up, false if unknown
    */
-  async unload(moduleId: string, reason: string): Promise<void> {
+  private async cleanup(moduleId: string, reason: string): Promise<boolean> {
     const record = this.loaded.get(moduleId);
     if (record === undefined) {
-      throw new Error(`[ModuleLoader] Module '${moduleId}' is not loaded.`);
+      return false;
     }
 
-    // Step 2: Call dispose() with full error isolation
+    // Step 1: Call dispose() with full error isolation
     try {
       await record.module.dispose();
     } catch (err) {
       console.error(`[ModuleLoader] dispose() error in module '${moduleId}' (continuing):`, err);
     }
 
-    // Step 3: Forcibly clean up any subscriptions and task handlers the module left behind
+    // Step 2: Forcibly clean up any subscriptions the module left behind
     for (const unsub of record.unsubscribers) {
       try { unsub(); } catch { /* ignore cleanup errors */ }
     }
-    // Also clean up any task handlers (belt and suspenders — unsub above should cover it,
+    // Step 3: Also clean up any task handlers (belt and suspenders — unsub above should cover it,
     // but deregisterAllFromModule catches any handlers registered outside the tracking proxy)
     if (this.taskRegistry) {
       this.taskRegistry.deregisterAllFromModule(moduleId);
     }
 
-    // Step 4: Append unload journal entry
+    // Step 4: Append journal entry
     this.appendJournal({
       moduleId,
       timestamp: Date.now(),
@@ -299,7 +299,36 @@ export class ModuleLoader {
       source: record.module.id,
     });
 
-    // Step 5: Update manifest to 'disabled'
+    // Step 5: Emit ModuleUnloadedEvent
+    this.bus.emitSync(new ModuleUnloadedEvent(moduleId, reason, '', 'module-loader'));
+
+    // Step 6: Remove from internal tracking
+    this.loaded.delete(moduleId);
+
+    return true;
+  }
+
+  /**
+   * Unload a running module. User-initiated — persists 'disabled' state to the
+   * manifest so the module is NOT restored on next boot. This is the counterpart
+   * to `load()` for the public API.
+   *
+   * For runtime-shutdown disposal that should preserve "active" state in the
+   * manifest (so modules auto-restore on next boot), use `disposeAll()`.
+   *
+   * @param moduleId  ID of the module to unload
+   * @param reason    Human-readable reason for unloading (for audit log)
+   */
+  async unload(moduleId: string, reason: string): Promise<void> {
+    if (!this.loaded.has(moduleId)) {
+      throw new Error(`[ModuleLoader] Module '${moduleId}' is not loaded.`);
+    }
+
+    await this.cleanup(moduleId, reason);
+
+    // Persist user intent: mark this module 'disabled' in the manifest so it
+    // won't be restored on next boot. This is what distinguishes unload from
+    // shutdown-disposal.
     try {
       const manifest = readManifest(this.manifestPath);
       if (manifest.modules[moduleId]) {
@@ -313,12 +342,6 @@ export class ModuleLoader {
       // Non-fatal — manifest write failure doesn't stop unload
       console.warn(`[ModuleLoader] Failed to update manifest on unload of '${moduleId}':`, err);
     }
-
-    // Step 6: Emit ModuleUnloadedEvent
-    this.bus.emitSync(new ModuleUnloadedEvent(moduleId, reason, '', 'module-loader'));
-
-    // Step 7: Remove from internal tracking
-    this.loaded.delete(moduleId);
 
     console.log(`[ModuleLoader] Unloaded module '${moduleId}' (reason: ${reason})`);
   }
@@ -376,15 +399,21 @@ export class ModuleLoader {
 
   /**
    * Dispose all loaded modules. Called during agent shutdown.
+   *
+   * Unlike `unload()`, this does NOT mutate the manifest — modules that were
+   * active at shutdown remain 'active' in the manifest so they are auto-restored
+   * on next boot via `loadFromManifest()`. The manifest represents user intent,
+   * not runtime presence; shutdown is not an expression of intent.
+   *
    * Errors are caught per-module — one bad dispose() doesn't skip others.
    */
   async disposeAll(): Promise<void> {
     const moduleIds = [...this.loaded.keys()];
     for (const moduleId of moduleIds) {
       try {
-        await this.unload(moduleId, 'runtime shutdown');
+        await this.cleanup(moduleId, 'runtime shutdown');
       } catch (err) {
-        console.error(`[ModuleLoader] Error during shutdown unload of '${moduleId}':`, err);
+        console.error(`[ModuleLoader] Error during shutdown dispose of '${moduleId}':`, err);
       }
     }
   }

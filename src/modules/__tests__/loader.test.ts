@@ -663,6 +663,45 @@ export default {
     expect(loader.list()).toHaveLength(0);
     consoleSpy.mockRestore();
   });
+
+  // Regression: prior to factoring cleanup() out of unload(), disposeAll()
+  // delegated to unload() which rewrote manifest state to 'disabled'. On next
+  // boot, loadFromManifest() would find no active modules and the runtime would
+  // wake up with everything off. disposeAll() must leave manifest state alone
+  // so boot-time restoration actually restores something.
+  it('preserves active state in manifest so modules auto-restore on next boot', async () => {
+    const path1 = writeValidModule('survive-a');
+    const path2 = writeValidModule('survive-b');
+
+    const { loader } = makeLoader();
+    await loader.load('survive-a', path1);
+    await loader.load('survive-b', path2);
+
+    // Sanity check: both are active in manifest
+    let manifest = readManifest(manifestPath);
+    expect(manifest.modules['survive-a']?.state).toBe('active');
+    expect(manifest.modules['survive-b']?.state).toBe('active');
+
+    await loader.disposeAll();
+
+    // Runtime has torn down, but manifest should still say 'active' —
+    // next boot's loadFromManifest() needs this to restore.
+    manifest = readManifest(manifestPath);
+    expect(manifest.modules['survive-a']?.state).toBe('active');
+    expect(manifest.modules['survive-b']?.state).toBe('active');
+  });
+
+  it('unload() by contrast DOES persist disabled state', async () => {
+    const p = writeValidModule('user-disabled');
+    const { loader } = makeLoader();
+    await loader.load('user-disabled', p);
+
+    expect(readManifest(manifestPath).modules['user-disabled']?.state).toBe('active');
+
+    await loader.unload('user-disabled', 'user request');
+
+    expect(readManifest(manifestPath).modules['user-disabled']?.state).toBe('disabled');
+  });
 });
 
 // ─── list() ──────────────────────────────────────────────────────────────────
