@@ -552,9 +552,18 @@ export const execWaitTool: ToolDefinition = {
       // Yield early if an inbound message arrives for this session.
       // This lets the model respond to the human instead of blocking
       // until a long-running process finishes.
+      //
+      // Note: context.sessionKey is "main:telegram:X" but the raw
+      // MessageReceivedEvent from channel plugins uses "telegram:X"
+      // (the runtime adds the "main:" prefix after dispatch).
+      // Subscribe to the raw channel key so the bus filter matches.
+      const rawSessionKey = context.sessionKey.replace(/^main:/, '');
+
       const unsub = context.bus.subscribe(
         MessageReceivedEvent,
-        () => {
+        (evt) => {
+          // Don't yield for passive messages (bot relays in group chats)
+          if (evt.passive) return;
           if (resolved) return;
           resolved = true;
           cleanup();
@@ -573,7 +582,7 @@ export const execWaitTool: ToolDefinition = {
           });
         },
         50,
-        context.sessionKey,
+        rawSessionKey,
       );
 
       proc.child!.on('close', () => {
