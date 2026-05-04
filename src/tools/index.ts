@@ -21,7 +21,7 @@ export { InferenceLoop, IterationLimitError } from './inference-loop.js';
 export type { ContextCeilingOptions } from './inference-loop.js';
 
 // ─── Core Tools (individual exports for selective registration) ───────────────
-export { execTool, execReadTool, execKillTool, execListTool, backgroundSessions, killAllForSession, getExecComponent } from './core/exec.js';
+export { execTool, execReadTool, execKillTool, execListTool, execWaitTool, backgroundSessions, killAllForSession, getExecComponent } from './core/exec.js';
 export type { ExecProcess, ExecProcessComponent } from './core/exec.js';
 export { readTool, writeTool, editTool } from './core/files.js';
 export { webSearchTool, webFetchTool, webReadTool } from './core/web.js';
@@ -38,7 +38,7 @@ export { withLockCheck, withExecAdvisory, execLockAdvisory } from './lockfile.js
 // ─── registerCoreTools ────────────────────────────────────────────────────────
 
 import type { ToolRegistry } from './registry.js';
-import { execTool, execReadTool, execKillTool, execListTool } from './core/exec.js';
+import { execTool, execReadTool, execKillTool, execListTool, execWaitTool } from './core/exec.js';
 import { readTool, writeTool, editTool } from './core/files.js';
 import { webSearchTool, webFetchTool, webReadTool } from './core/web.js';
 import { sessionStatusTool } from './core/session-status.js';
@@ -61,6 +61,7 @@ export function registerCoreTools(registry: ToolRegistry, agentName = 'unknown')
   registry.register(execReadTool);
   registry.register(execKillTool);
   registry.register(execListTool);
+  registry.register(execWaitTool);
   registry.register(readTool);
   // write and edit are wrapped with lockfile checking (hard — blocks on conflict)
   registry.register(withLockCheck(writeTool, agentName));

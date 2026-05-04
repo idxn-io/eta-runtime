@@ -450,6 +450,108 @@ export const execListTool: ToolDefinition = {
   },
 };
 
+// ─── exec_wait tool ──────────────────────────────────────────────────────────
+
+/**
+ * Helper to build the wait result from a finished (or still-running) process.
+ */
+function makeWaitResult(proc: ExecProcess, tailChars: number): ToolResult {
+  const output = proc.buffer.length > tailChars
+    ? proc.buffer.slice(-tailChars)
+    : proc.buffer;
+  return {
+    status: proc.exitCode === 0 ? 'success' : 'error',
+    data: {
+      taskId: proc.taskId,
+      status: proc.status,
+      exitCode: proc.exitCode,
+      runtime: `${Math.round(((proc.endedAt ?? Date.now()) - proc.startedAt) / 1000)}s`,
+      output,
+      outputTruncated: proc.buffer.length > tailChars,
+      totalOutputLength: proc.buffer.length,
+    },
+    error: proc.exitCode !== 0 ? `Process exited with code ${proc.exitCode}` : undefined,
+  };
+}
+
+export const execWaitTool: ToolDefinition = {
+  name: 'exec_wait',
+  description:
+    'Wait for a running exec task to complete. Blocks until the process exits ' +
+    'or the wait timeout is reached. Returns the final output. The process is ' +
+    'NOT killed if the wait times out — use exec_kill for that. ' +
+    'Use this instead of polling exec_read for long-running tasks.',
+  parameters: {
+    type: 'object',
+    properties: {
+      taskId: {
+        type: 'string',
+        description: 'Task ID to wait for',
+      },
+      timeout: {
+        type: 'number',
+        description: 'Max seconds to wait (default 300). Process keeps running if exceeded.',
+      },
+      tailChars: {
+        type: 'number',
+        description: 'Characters of output to return from end (default 10000)',
+      },
+    },
+    required: ['taskId'],
+  },
+
+  async handler(params): Promise<ToolResult> {
+    const taskId = params['taskId'] as string;
+    const timeout = (params['timeout'] as number | undefined) ?? 300;
+    const tailChars = (params['tailChars'] as number | undefined) ?? 10000;
+
+    const proc = allProcesses.get(taskId);
+    if (!proc) {
+      return { status: 'error', error: `No task '${taskId}'. Use exec_list to see available tasks.` };
+    }
+
+    // Already done — return immediately
+    if (proc.status !== 'running') {
+      return makeWaitResult(proc, tailChars);
+    }
+
+    // Process handle lost but status says running — return what we have
+    if (!proc.child) {
+      return makeWaitResult(proc, tailChars);
+    }
+
+    // Wait for exit or timeout
+    return new Promise<ToolResult>((resolve) => {
+      let resolved = false;
+
+      const timer = setTimeout(() => {
+        if (resolved) return;
+        resolved = true;
+        resolve({
+          status: 'success',
+          data: {
+            taskId,
+            status: 'still_running',
+            runtime: `${Math.round((Date.now() - proc.startedAt) / 1000)}s`,
+            output: proc.buffer.slice(-tailChars),
+            outputTruncated: proc.buffer.length > tailChars,
+            totalOutputLength: proc.buffer.length,
+            message: `Wait timed out after ${timeout}s. Process still running. ` +
+              `Use exec_wait again, exec_read to check, or exec_kill to stop.`,
+          },
+        });
+      }, timeout * 1000);
+
+      proc.child!.on('close', () => {
+        if (resolved) return;
+        resolved = true;
+        clearTimeout(timer);
+        resolve(makeWaitResult(proc, tailChars));
+      });
+    });
+  },
+};
+
 // ─── Legacy compatibility ─────────────────────────────────────────────────────
 
 /**
