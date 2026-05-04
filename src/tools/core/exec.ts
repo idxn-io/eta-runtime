@@ -22,6 +22,7 @@ import { spawn, type ChildProcess } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import type { ToolDefinition, ToolResult, ToolContext } from '../types.js';
+import { MessageReceivedEvent } from '../../core/event-types.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -500,7 +501,7 @@ export const execWaitTool: ToolDefinition = {
     required: ['taskId'],
   },
 
-  async handler(params): Promise<ToolResult> {
+  async handler(params, context): Promise<ToolResult> {
     const taskId = params['taskId'] as string;
     const timeout = (params['timeout'] as number | undefined) ?? 300;
     const tailChars = (params['tailChars'] as number | undefined) ?? 10000;
@@ -520,13 +521,19 @@ export const execWaitTool: ToolDefinition = {
       return makeWaitResult(proc, tailChars);
     }
 
-    // Wait for exit or timeout
+    // Wait for exit, timeout, or inbound message (yield to human)
     return new Promise<ToolResult>((resolve) => {
       let resolved = false;
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        unsub();
+      };
 
       const timer = setTimeout(() => {
         if (resolved) return;
         resolved = true;
+        unsub();
         resolve({
           status: 'success',
           data: {
@@ -542,10 +549,37 @@ export const execWaitTool: ToolDefinition = {
         });
       }, timeout * 1000);
 
+      // Yield early if an inbound message arrives for this session.
+      // This lets the model respond to the human instead of blocking
+      // until a long-running process finishes.
+      const unsub = context.bus.subscribe(
+        MessageReceivedEvent,
+        () => {
+          if (resolved) return;
+          resolved = true;
+          cleanup();
+          resolve({
+            status: 'success',
+            data: {
+              taskId,
+              status: 'still_running',
+              runtime: `${Math.round((Date.now() - proc.startedAt) / 1000)}s`,
+              output: proc.buffer.slice(-tailChars),
+              outputTruncated: proc.buffer.length > tailChars,
+              totalOutputLength: proc.buffer.length,
+              interruptedBy: 'inbound_message',
+              message: 'Inbound message received — yielding. Process still running.',
+            },
+          });
+        },
+        50,
+        context.sessionKey,
+      );
+
       proc.child!.on('close', () => {
         if (resolved) return;
         resolved = true;
-        clearTimeout(timer);
+        cleanup();
         resolve(makeWaitResult(proc, tailChars));
       });
     });
