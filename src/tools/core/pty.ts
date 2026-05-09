@@ -26,6 +26,7 @@ import * as pty from 'node-pty';
 import { writeFile, mkdir } from 'fs/promises';
 import { join } from 'path';
 import type { ToolDefinition, ToolContext, ToolResult } from '../types.js';
+import { MessageReceivedEvent } from '../../core/event-types.js';
 
 // ─── PTY Session State ────────────────────────────────────────────────────────
 
@@ -542,6 +543,144 @@ export function ptyDestroyTool(): ToolDefinition {
   };
 }
 
+// ─── pty_wait ─────────────────────────────────────────────────────────────────
+
+export function ptyWaitTool(): ToolDefinition {
+  return {
+    name: 'pty_wait',
+    description:
+      'Wait for a PTY session to produce specific output or exit. Blocks until ' +
+      'a regex pattern is matched in new output, the process exits, or the timeout ' +
+      'is reached. Yields early if an inbound message arrives (so the model can ' +
+      'respond to the human). Returns all new output accumulated during the wait. ' +
+      'Use this instead of polling pty_read for long-running commands.',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: {
+          type: 'string',
+          description: 'Name of the PTY session to wait on.',
+        },
+        pattern: {
+          type: 'string',
+          description:
+            'Regex pattern to match in new output. Wait ends when this pattern ' +
+            'appears. Omit to wait until exit or timeout only. ' +
+            'Examples: "\\\\$" (shell prompt), "done", "error|failed"',
+        },
+        timeout: {
+          type: 'number',
+          description:
+            'Max seconds to wait (default 300). Process keeps running if exceeded.',
+        },
+        maxChars: {
+          type: 'number',
+          description:
+            'Maximum characters to return inline. Excess saved to file. Default: 4000.',
+        },
+      },
+      required: ['name'],
+    },
+    async handler(params, context): Promise<ToolResult> {
+      try {
+        const name = params['name'] as string;
+        const patternStr = params['pattern'] as string | undefined;
+        const timeout = (params['timeout'] as number | undefined) ?? 300;
+        const maxChars = params['maxChars'] as number | undefined;
+
+        const session = ptySessions.get(name);
+        if (!session) {
+          return {
+            status: 'error',
+            error: `PTY session '${name}' not found. Available: ${[...ptySessions.keys()].join(', ') || 'none'}`,
+          };
+        }
+
+        // Already exited — return remaining output
+        if (session.exited) {
+          const raw = session.buffer.slice(session.readCursor);
+          session.readCursor = session.buffer.length;
+          const shaped = await shapeOutput(raw, { maxChars }, context?.workspaceDir, name);
+          return {
+            status: 'success',
+            data: {
+              ...shaped,
+              exited: true,
+              exitCode: session.exitCode,
+              reason: 'already_exited',
+            },
+          };
+        }
+
+        const pattern = patternStr ? new RegExp(patternStr) : null;
+
+        // Record where we start reading from
+        const startCursor = session.readCursor;
+
+        return new Promise<ToolResult>((resolve) => {
+          let resolved = false;
+
+          const finish = async (reason: string) => {
+            if (resolved) return;
+            resolved = true;
+            clearInterval(poller);
+            clearTimeout(timer);
+            unsub();
+
+            const raw = session.buffer.slice(startCursor);
+            session.readCursor = session.buffer.length;
+            const shaped = await shapeOutput(raw, { maxChars }, context?.workspaceDir, name);
+            resolve({
+              status: 'success',
+              data: {
+                ...shaped,
+                exited: session.exited,
+                exitCode: session.exitCode,
+                reason,
+              },
+            });
+          };
+
+          // Timeout
+          const timer = setTimeout(() => finish('timeout'), timeout * 1000);
+
+          // Yield on inbound message (same pattern as exec_wait)
+          const rawSessionKey = context.sessionKey.replace(/^main:/, '');
+          const unsub = context.bus.subscribe(
+            MessageReceivedEvent,
+            (evt) => {
+              if (evt.passive) return;
+              finish('inbound_message');
+            },
+            50,
+            rawSessionKey,
+          );
+
+          // Poll buffer for pattern match or exit
+          const poller = setInterval(() => {
+            // Check for exit
+            if (session.exited) {
+              finish('exited');
+              return;
+            }
+
+            // Check for pattern match in new output
+            if (pattern) {
+              const newOutput = stripAnsi(session.buffer.slice(startCursor));
+              if (pattern.test(newOutput)) {
+                finish('pattern_matched');
+                return;
+              }
+            }
+          }, 500);
+        });
+      } catch (err) {
+        return { status: 'error', error: String(err) };
+      }
+    },
+  };
+}
+
 // ─── Export all tools ─────────────────────────────────────────────────────────
 
 export function createPtyTools(): ToolDefinition[] {
@@ -549,6 +688,7 @@ export function createPtyTools(): ToolDefinition[] {
     ptyCreateTool(),
     ptySendTool(),
     ptyReadTool(),
+    ptyWaitTool(),
     ptyListTool(),
     ptyDestroyTool(),
   ];
