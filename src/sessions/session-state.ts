@@ -67,16 +67,33 @@ export interface ToolProgressEntry {
   summary?: string;
 }
 
+/** A segment in the tool progress display — either narrative text or a tool entry */
+export type ToolProgressSegment =
+  | { kind: 'narrative'; text: string }
+  | { kind: 'tool'; entry: ToolProgressEntry };
+
 /** Telegram tool progress indicator state */
 export interface TelegramToolProgressComponent {
   /** Chat ID the progress message was sent to */
   chatId: number;
-  /** Message ID of the progress message */
-  messageId: number;
-  /** Ordered list of tool calls in this inference turn */
-  tools: ToolProgressEntry[];
+  /** Message IDs of progress messages (may split across multiple when >4096 chars) */
+  messageIds: number[];
+  /** Character count of the current (latest) message's rendered content */
+  currentMessageChars: number;
+  /** Ordered segments: interleaved narrative blocks and tool entries */
+  segments: ToolProgressSegment[];
   /** Timer for debouncing edits */
   timer: ReturnType<typeof setTimeout> | null;
+  /**
+   * @deprecated Use messageIds[messageIds.length - 1] instead. Kept for
+   * backward compat during migration — will be removed next release.
+   */
+  messageId: number;
+  /**
+   * @deprecated Use segments filtered by kind === 'tool' instead.
+   * Kept as a computed view for backward compat during migration.
+   */
+  tools: ToolProgressEntry[];
 }
 
 /** Buffered passive messages — held during active tool sequences to prevent interleaving */
@@ -437,9 +454,13 @@ export class SessionStateStore {
     if (!state.telegramToolProgress) {
       state.telegramToolProgress = {
         chatId,
+        messageIds: [],
+        currentMessageChars: 0,
+        segments: [],
+        timer: null,
+        // Compat shims
         messageId: 0,
         tools: [],
-        timer: null,
       };
     }
     return state.telegramToolProgress;

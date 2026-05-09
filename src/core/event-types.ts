@@ -214,6 +214,13 @@ export class ToolCallEvent extends BaseEvent {
     readonly tool: string,
     readonly params: Record<string, unknown>,
     source: string,
+    /**
+     * Assistant's inline text content from the same response that contained
+     * this tool call. Present only on the first tool call of each inference
+     * iteration, and only when the model emitted text alongside tool calls.
+     * Channel plugins use this to show the model's reasoning in progress.
+     */
+    readonly content?: string,
   ) {
     super(source, sessionKey);
   }

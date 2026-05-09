@@ -376,7 +376,9 @@ export class InferenceLoop {
 
       const toolResults: ProviderToolResult[] = [];
 
-      for (const toolCall of result.toolCalls) {
+      for (let tcIdx = 0; tcIdx < result.toolCalls.length; tcIdx++) {
+        const toolCall = result.toolCalls[tcIdx]!;
+
         // ── 6a. Mid-batch interrupt check ──────────────────────────────────
         // The model may return multiple tool calls in one response. Check for
         // pending messages between each tool execution, not just between
@@ -400,9 +402,12 @@ export class InferenceLoop {
           return '';
         }
 
-        // Emit observability event before execution
+        // Emit observability event before execution.
+        // On the first tool call of each iteration, attach the assistant's
+        // inline text content so channel plugins can show the model's reasoning.
+        const assistantContent = (tcIdx === 0 && result.content) ? result.content : undefined;
         bus.emitSync(
-          new ToolCallEvent(sessionKey, toolCall.name, toolCall.arguments, SOURCE),
+          new ToolCallEvent(sessionKey, toolCall.name, toolCall.arguments, SOURCE, assistantContent),
         );
 
         const toolResult = await registry.execute(toolCall, context);
@@ -521,8 +526,10 @@ export class InferenceLoop {
 
             // Execute the allowed tool calls (memory writes, etc.)
             const ceilingToolResults: ProviderToolResult[] = [];
-            for (const tc of ceilingResult.toolCalls) {
-              bus.emitSync(new ToolCallEvent(sessionKey, tc.name, tc.arguments, SOURCE));
+            for (let ci = 0; ci < ceilingResult.toolCalls.length; ci++) {
+              const tc = ceilingResult.toolCalls[ci]!;
+              const ceilingContent = (ci === 0 && ceilingResult.content) ? ceilingResult.content : undefined;
+              bus.emitSync(new ToolCallEvent(sessionKey, tc.name, tc.arguments, SOURCE, ceilingContent));
               const tr = await ceilingRegistry.execute(tc, context);
               bus.emitSync(
                 new ToolResultEvent(

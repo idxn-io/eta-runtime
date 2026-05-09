@@ -47,7 +47,7 @@ export type ServerMessage =
   | { type: 'error'; error: string }
   | { type: 'auth'; status: 'ok' | 'denied' }
   | { type: 'history'; role: 'user' | 'assistant'; content: string; timestamp: number }
-  | { type: 'tool-start'; toolName: string; params: Record<string, unknown>; sessionKey?: string }
+  | { type: 'tool-start'; toolName: string; params: Record<string, unknown>; sessionKey?: string; content?: string }
   | { type: 'tool-end'; toolName: string; result: string; error?: string; sessionKey?: string };
 
 // ─── BrowserServer ────────────────────────────────────────────────────────────

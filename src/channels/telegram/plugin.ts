@@ -40,7 +40,7 @@ import type { ChannelActions, ChannelCapabilities, ChannelPlugin } from '../type
 import { TelegramActions } from './actions.js';
 import { markdownToTelegramHtml, splitMessage } from './formatter.js';
 import { SessionStateStore } from '../../sessions/session-state.js';
-import type { ToolProgressEntry } from '../../sessions/session-state.js';
+import type { ToolProgressEntry, ToolProgressSegment } from '../../sessions/session-state.js';
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 
@@ -953,9 +953,11 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       }
       this.sessionState.clearToolProgress(sessionKey);
 
-      // Delete the progress message (best-effort — don't block on failure)
-      if (toolProgress.messageId > 0) {
-        void this.bot.api.deleteMessage(chatId, toolProgress.messageId).catch(() => {});
+      // Delete all progress messages (best-effort — don't block on failure)
+      for (const msgId of toolProgress.messageIds) {
+        if (msgId > 0) {
+          void this.bot.api.deleteMessage(chatId, msgId).catch(() => {});
+        }
       }
 
       // Send the actual response as a fresh message
@@ -1131,9 +1133,15 @@ export class TelegramChannelPlugin implements ChannelPlugin {
 
   // ─── Tool Progress (ToolCallEvent / ToolResultEvent) ──────────────────────
 
+  /** Telegram message character limit */
+  private static readonly TG_MSG_LIMIT = 4096;
+  /** Safety margin below the limit to avoid edge-case overflows from HTML escaping */
+  private static readonly TG_MSG_SAFE_LIMIT = 3900;
+
   /**
    * Handle a tool call event — create or update the progress message.
-   * Shows which tools are being called with a spinner-style indicator.
+   * Shows which tools are being called with a spinner-style indicator,
+   * interleaved with the model's inline reasoning text (if present).
    */
   private async handleToolCall(event: ToolCallEvent): Promise<void> {
     if (this.bot === null) return;
@@ -1173,16 +1181,24 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     let state = this.sessionState.getToolProgress(sessionKey);
 
     if (state === undefined) {
-      // First tool call — create state immediately with messageId=0 (sentinel)
+      // First tool call — create state and add content + tool segments
       state = this.sessionState.getOrCreateToolProgress(sessionKey, chatId);
-      state.tools.push({ name: event.tool, status: 'running' });
+
+      if (event.content) {
+        state.segments.push({ kind: 'narrative', text: event.content });
+      }
+      const toolEntry: ToolProgressEntry = { name: event.tool, status: 'running' };
+      state.segments.push({ kind: 'tool', entry: toolEntry });
+      state.tools.push(toolEntry);
 
       try {
-        const text = this.formatToolProgress(state.tools);
+        const text = this.formatToolProgressSegments(state.segments);
+        state.currentMessageChars = text.length;
         const sent = await this.bot.api.sendMessage(chatId, text, { parse_mode: 'HTML' });
+        state.messageIds.push(sent.message_id);
         state.messageId = sent.message_id;
         // Flush any tool updates that accumulated while we were awaiting
-        if (state.tools.length > 1 || state.tools.some(t => t.status !== 'running')) {
+        if (state.segments.length > 2 || state.tools.some(t => t.status !== 'running')) {
           this.scheduleToolProgressUpdate(sessionKey);
         }
       } catch (err) {
@@ -1192,15 +1208,88 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       return;
     }
 
-    // Subsequent tool call — add to the list and schedule an update
-    state.tools.push({ name: event.tool, status: 'running' });
-    if (state.messageId > 0) {
-      this.scheduleToolProgressUpdate(sessionKey);
+    // Subsequent tool call — add narrative (if present) and tool segments
+    if (event.content) {
+      state.segments.push({ kind: 'narrative', text: event.content });
+    }
+    const toolEntry: ToolProgressEntry = { name: event.tool, status: 'running' };
+    state.segments.push({ kind: 'tool', entry: toolEntry });
+    state.tools.push(toolEntry);
+
+    // Check if we need to split to a new message
+    const currentMsgId = state.messageIds[state.messageIds.length - 1] ?? 0;
+    if (currentMsgId > 0) {
+      const projected = this.formatToolProgressSegments(state.segments);
+      if (projected.length > TelegramChannelPlugin.TG_MSG_SAFE_LIMIT) {
+        // Current message is getting too long — split
+        await this.splitToolProgressMessage(sessionKey, state);
+      } else {
+        this.scheduleToolProgressUpdate(sessionKey);
+      }
+    }
+  }
+
+  /**
+   * Finalize the current tool progress message and start a new one.
+   * Called when the rendered content would exceed Telegram's 4096 char limit.
+   */
+  private async splitToolProgressMessage(
+    sessionKey: string,
+    state: import('../../sessions/session-state.js').TelegramToolProgressComponent,
+  ): Promise<void> {
+    if (this.bot === null) return;
+
+    // Flush current message one last time
+    const currentMsgId = state.messageIds[state.messageIds.length - 1] ?? 0;
+    if (currentMsgId > 0) {
+      const text = this.formatToolProgressSegments(state.segments);
+      try {
+        await this.bot.api.editMessageText(state.chatId, currentMsgId, text, {
+          parse_mode: 'HTML',
+        });
+      } catch {
+        // Best effort
+      }
+    }
+
+    // Find where to split: keep only the segments that belong to the new message.
+    // We'll find the last narrative block (the most recent reasoning text) as the
+    // split point. Everything before it stays in the old message; the narrative
+    // and everything after goes to the new message.
+    let splitIdx = state.segments.length;
+    for (let i = state.segments.length - 1; i >= 0; i--) {
+      if (state.segments[i]!.kind === 'narrative') {
+        splitIdx = i;
+        break;
+      }
+    }
+
+    // If no narrative found, just take the last few tool entries
+    if (splitIdx === state.segments.length) {
+      splitIdx = Math.max(0, state.segments.length - 5);
+    }
+
+    const newSegments = state.segments.slice(splitIdx);
+
+    // Send a new message with only the new segments
+    try {
+      const newText = this.formatToolProgressSegments(newSegments);
+      state.currentMessageChars = newText.length;
+      const sent = await this.bot.api.sendMessage(state.chatId, newText, { parse_mode: 'HTML' });
+      state.messageIds.push(sent.message_id);
+      state.messageId = sent.message_id;
+
+      // Replace segments with only the carried-forward ones (old ones are frozen in old message)
+      state.segments = newSegments;
+    } catch (err) {
+      console.error('[telegram] failed to send split tool progress message:', err);
+      // Keep accumulating on the existing message
     }
   }
 
   /**
    * Handle a tool result event — mark the tool as done/error and update.
+   * Updates both the compat `tools` array and the corresponding segment entry.
    */
   private async handleToolResult(event: ToolResultEvent): Promise<void> {
     const rawKey = event.sessionKey;
@@ -1210,12 +1299,11 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     const state = this.sessionState.getToolProgress(sessionKey);
     if (state === undefined) return;
 
-    // Find the matching running tool (last one with this name that's still running)
+    // Find the matching running tool in the compat array
     for (let i = state.tools.length - 1; i >= 0; i--) {
       const entry = state.tools[i]!;
       if (entry.name === event.tool && entry.status === 'running') {
         entry.status = event.error !== undefined ? 'error' : 'done';
-        // Brief summary — truncate to keep the message reasonable
         if (event.error !== undefined) {
           entry.summary = event.error.slice(0, 60);
         }
@@ -1223,6 +1311,8 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       }
     }
 
+    // The segment entries reference the same ToolProgressEntry objects,
+    // so the status update above propagates automatically. Just schedule render.
     this.scheduleToolProgressUpdate(sessionKey);
   }
 
@@ -1243,12 +1333,16 @@ export class TelegramChannelPlugin implements ChannelPlugin {
   private async flushToolProgressUpdate(sessionKey: string): Promise<void> {
     if (this.bot === null) return;
     const state = this.sessionState.getToolProgress(sessionKey);
-    if (state === undefined || state.messageId === 0) return;
+    if (state === undefined) return;
+
+    const currentMsgId = state.messageIds[state.messageIds.length - 1] ?? 0;
+    if (currentMsgId === 0) return;
     state.timer = null;
 
-    const text = this.formatToolProgress(state.tools);
+    const text = this.formatToolProgressSegments(state.segments);
+    state.currentMessageChars = text.length;
     try {
-      await this.bot.api.editMessageText(state.chatId, state.messageId, text, {
+      await this.bot.api.editMessageText(state.chatId, currentMsgId, text, {
         parse_mode: 'HTML',
       });
     } catch (err) {
@@ -1260,6 +1354,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
    * Format the tool progress list as an HTML message.
    * Uses emoji indicators for status:
    *   ⏳ running  ✅ done  ❌ error
+   * @deprecated Use formatToolProgressSegments instead.
    */
   private formatToolProgress(tools: ToolProgressEntry[]): string {
     const lines = tools.map((t) => {
@@ -1268,6 +1363,32 @@ export class TelegramChannelPlugin implements ChannelPlugin {
       return `${icon} <code>${this.escapeHtml(t.name)}</code>${suffix}`;
     });
     return lines.join('\n');
+  }
+
+  /**
+   * Format interleaved narrative + tool segments as an HTML message.
+   * Narrative blocks are rendered as italic text (the model's reasoning),
+   * tool entries get emoji status indicators.
+   */
+  private formatToolProgressSegments(segments: ToolProgressSegment[]): string {
+    const parts: string[] = [];
+
+    for (const seg of segments) {
+      if (seg.kind === 'narrative') {
+        // Render narrative as italic, truncated to keep the progress message compact
+        const truncated = seg.text.length > 500
+          ? seg.text.slice(0, 497) + '…'
+          : seg.text;
+        parts.push(`<i>${this.escapeHtml(truncated)}</i>`);
+      } else {
+        const t = seg.entry;
+        const icon = t.status === 'running' ? '⏳' : t.status === 'done' ? '✅' : '❌';
+        const suffix = t.summary ? ` — ${this.escapeHtml(t.summary)}` : '';
+        parts.push(`${icon} <code>${this.escapeHtml(t.name)}</code>${suffix}`);
+      }
+    }
+
+    return parts.join('\n');
   }
 
   private escapeHtml(text: string): string {

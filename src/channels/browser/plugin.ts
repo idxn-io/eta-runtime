@@ -143,6 +143,7 @@ export class BrowserChannelPlugin implements ChannelPlugin {
         toolName: event.tool,
         params: event.params,
         sessionKey: event.sessionKey,
+        content: event.content,
       });
     });
 
