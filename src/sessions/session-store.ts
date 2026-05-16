@@ -311,7 +311,9 @@ export class SessionStore {
     }
 
     const raw = fs.readFileSync(filePath, 'utf-8');
-    const lines = raw.split('\n').filter(l => l.trim().length > 0);
+    // Strip null bytes (dirty shutdown can leave \x00 padding at EOF)
+    const cleaned = raw.replace(/\x00/g, '');
+    const lines = cleaned.split('\n').filter(l => l.trim().length > 0);
     const queryLower = query.toLowerCase();
     const matches: SessionMessage[] = [];
 
@@ -351,8 +353,21 @@ export class SessionStore {
     if (!fs.existsSync(jsonlFilePath)) return [];
 
     const raw = fs.readFileSync(jsonlFilePath, 'utf-8');
-    const lines = raw.split('\n').filter(l => l.trim().length > 0);
+    // Strip null bytes (dirty shutdown can leave \x00 padding at EOF)
+    const cleaned = raw.replace(/\x00/g, '');
+    const lines = cleaned.split('\n').filter(l => l.trim().length > 0);
 
-    return lines.map(line => JSON.parse(line) as SessionMessage);
+    const messages: SessionMessage[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      try {
+        messages.push(JSON.parse(lines[i]) as SessionMessage);
+      } catch {
+        console.warn(
+          `[SessionStore] Skipping corrupt line ${i + 1} in ${path.basename(jsonlFilePath)} ` +
+          `(${lines[i].length} chars, starts: ${JSON.stringify(lines[i].slice(0, 80))})`
+        );
+      }
+    }
+    return messages;
   }
 }

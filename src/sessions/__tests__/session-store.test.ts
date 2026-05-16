@@ -341,3 +341,95 @@ describe('SessionStore — delete', () => {
     expect(() => store.delete('no:such:session')).not.toThrow();
   });
 });
+
+// ─── JSONL resilience (dirty shutdown recovery) ──────────────────────────────
+
+describe('SessionStore — JSONL resilience', () => {
+  let tmpDir: string;
+  let store: SessionStore;
+
+  beforeEach(() => {
+    tmpDir = makeTmpDir();
+    store = new SessionStore({ sessionsDir: tmpDir });
+  });
+
+  afterEach(() => removeTmpDir(tmpDir));
+
+  it('survives null byte padding at end of JSONL (dirty shutdown)', () => {
+    const session = store.create('corrupt:nullpad', 'agent-a');
+    const msg = makeMessage({ content: 'before the crash' });
+    store.append('corrupt:nullpad', msg);
+
+    // Simulate dirty shutdown: append null bytes to the JSONL file
+    const jsonlPath = path.join(tmpDir, 'corrupt_nullpad.jsonl');
+    const nullPad = Buffer.alloc(2048, 0x00);
+    fs.appendFileSync(jsonlPath, nullPad);
+
+    const loaded = store.load('corrupt:nullpad');
+    expect(loaded).not.toBeNull();
+    expect(loaded!.messages).toHaveLength(1);
+    expect(loaded!.messages[0].content).toBe('before the crash');
+  });
+
+  it('survives null bytes interleaved with valid lines', () => {
+    const session = store.create('corrupt:mixed', 'agent-a');
+    const msg1 = makeMessage({ content: 'message one' });
+    const msg2 = makeMessage({ content: 'message two' });
+    store.append('corrupt:mixed', msg1);
+
+    // Inject a line of null bytes between valid messages
+    const jsonlPath = path.join(tmpDir, 'corrupt_mixed.jsonl');
+    const nullLine = Buffer.alloc(512, 0x00);
+    fs.appendFileSync(jsonlPath, nullLine);
+    fs.appendFileSync(jsonlPath, '\n');
+    fs.appendFileSync(jsonlPath, JSON.stringify(msg2) + '\n', 'utf-8');
+
+    const loaded = store.load('corrupt:mixed');
+    expect(loaded).not.toBeNull();
+    expect(loaded!.messages).toHaveLength(2);
+    expect(loaded!.messages[0].content).toBe('message one');
+    expect(loaded!.messages[1].content).toBe('message two');
+  });
+
+  it('survives truncated JSON line (mid-write crash)', () => {
+    const session = store.create('corrupt:truncated', 'agent-a');
+    const msg = makeMessage({ content: 'valid message' });
+    store.append('corrupt:truncated', msg);
+
+    // Simulate mid-write: append a partial JSON line
+    const jsonlPath = path.join(tmpDir, 'corrupt_truncated.jsonl');
+    fs.appendFileSync(jsonlPath, '{"role":"assistant","content":"cut off mid-\n', 'utf-8');
+
+    const loaded = store.load('corrupt:truncated');
+    expect(loaded).not.toBeNull();
+    expect(loaded!.messages).toHaveLength(1);
+    expect(loaded!.messages[0].content).toBe('valid message');
+  });
+
+  it('returns empty messages array for fully corrupted JSONL', () => {
+    store.create('corrupt:total', 'agent-a');
+
+    // Overwrite the JSONL with pure garbage
+    const jsonlPath = path.join(tmpDir, 'corrupt_total.jsonl');
+    fs.writeFileSync(jsonlPath, 'not json at all\n{broken\n\x00\x00\x00\n', 'utf-8');
+
+    const loaded = store.load('corrupt:total');
+    expect(loaded).not.toBeNull();
+    expect(loaded!.messages).toHaveLength(0);
+  });
+
+  it('searchCanonical handles null bytes in canonical log', () => {
+    store.create('corrupt:search', 'agent-a');
+    const msg = makeMessage({ content: 'findable content here' });
+    store.append('corrupt:search', msg);
+
+    // Append null bytes to canonical log
+    const canonicalPath = path.join(tmpDir, 'corrupt_search.canonical.jsonl');
+    const nullPad = Buffer.alloc(1024, 0x00);
+    fs.appendFileSync(canonicalPath, nullPad);
+
+    const results = store.searchCanonical('corrupt:search', 'findable');
+    expect(results).toHaveLength(1);
+    expect(results[0].content).toBe('findable content here');
+  });
+});
