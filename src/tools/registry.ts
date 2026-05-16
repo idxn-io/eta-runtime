@@ -31,6 +31,14 @@ export class ToolRegistry {
     this.tools.set(tool.name, tool);
   }
 
+  /**
+   * Remove a tool by name. No-op if the tool doesn't exist.
+   * Returns true if a tool was actually removed.
+   */
+  unregister(name: string): boolean {
+    return this.tools.delete(name);
+  }
+
   // ─── Lookup ───────────────────────────────────────────────────────────────
 
   get(name: string): ToolDefinition | undefined {
