@@ -436,13 +436,26 @@ export class CommandRouter {
     }
 
     try {
-      // Run eta.js in dry-run mode — dumps config as JSON and exits
+      // Run eta.js in dry-run mode — dumps config as JSON and exits.
+      // Use process.execPath (the binary running this runtime) instead of bare
+      // `node` from PATH — subprocesses spawned by execSync inherit the parent's
+      // PATH, which under nvm + watchdog launch does NOT contain the nvm node
+      // path. Resolving via process.execPath guarantees the Node version that
+      // runs the dry-run matches the version running the runtime (i.e. ESM-capable).
+      const nodeBin = process.execPath;
       const result = execSync(
-        `ETA_DRY_RUN=1 node "${configPath}"`,
+        `"${nodeBin}" "${configPath}"`,
         { timeout: 10_000, encoding: 'utf-8', env: { ...process.env, ETA_DRY_RUN: '1' } },
       ).trim();
 
-      const newConfig = JSON.parse(result);
+      // Be tolerant of stdout chatter before the JSON line — dotenv@17+ writes
+      // tip messages to stdout, and other loaders may do similar. Find the
+      // first '{' and parse from there.
+      const jsonStart = result.indexOf('{');
+      if (jsonStart === -1) {
+        throw new Error(`No JSON config found in dry-run output: ${result.slice(0, 200)}`);
+      }
+      const newConfig = JSON.parse(result.slice(jsonStart));
       const diff = diffConfigs(this.config, newConfig);
 
       if (diff.length === 0) {
@@ -543,11 +556,24 @@ export class CommandRouter {
     }
 
     // Step 2: npm run build
+    // Resolve npm alongside the running node binary — under nvm, npm lives in
+    // the same bin/ as node, but the watchdog-launched runtime's PATH doesn't
+    // include that directory. Prepend it so npm resolves correctly. Fall back
+    // to bare 'npm' (PATH lookup) if for some reason the colocated binary is
+    // missing (e.g. system node without npm beside it).
+    const nodeDir = path.dirname(process.execPath);
+    const colocatedNpm = path.join(nodeDir, 'npm');
+    const npmCmd = fs.existsSync(colocatedNpm) ? `"${colocatedNpm}"` : 'npm';
+    const childEnv = {
+      ...process.env,
+      PATH: `${nodeDir}${path.delimiter}${process.env.PATH ?? ''}`,
+    };
     try {
-      const buildOutput = execSync('npm run build 2>&1', {
+      const buildOutput = execSync(`${npmCmd} run build 2>&1`, {
         cwd: repoDir,
         timeout: 60_000,
         encoding: 'utf-8',
+        env: childEnv,
       }).trim();
       const lastLine = buildOutput.split('\n').pop() ?? '';
       lines.push(`🔨 build: ${lastLine}`);
