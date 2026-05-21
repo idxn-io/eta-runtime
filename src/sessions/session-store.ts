@@ -246,6 +246,12 @@ export class SessionStore {
    * Move a session to the archive subdirectory.
    * The session's JSONL and meta files are both moved.
    * Throws if the session does not exist.
+   *
+   * CANONICAL LOG PRESERVATION: If an archived canonical log already exists for
+   * this key (from a previous rotation), the current canonical is APPENDED to it
+   * rather than overwriting. This ensures the canonical log truly is immutable and
+   * accumulates across session rotations. Without this, each archive cycle would
+   * silently destroy all prior canonical history for the same session key.
    */
   archive(key: string): void {
     const srcJsonl = this.jsonlPath(key);
@@ -260,9 +266,24 @@ export class SessionStore {
     const dstCanonical = this.canonicalPath(key, this.archiveDir);
     const dstMeta = this.metaPath(key, this.archiveDir);
 
+    // Working JSONL and meta can be overwritten — they only hold current state
     if (fs.existsSync(srcJsonl)) fs.renameSync(srcJsonl, dstJsonl);
-    if (fs.existsSync(srcCanonical)) fs.renameSync(srcCanonical, dstCanonical);
     fs.renameSync(srcMeta, dstMeta);
+
+    // Canonical log: APPEND to existing archive to preserve full history
+    if (fs.existsSync(srcCanonical)) {
+      if (fs.existsSync(dstCanonical)) {
+        // Append current canonical to existing archive canonical
+        const currentData = fs.readFileSync(srcCanonical, 'utf-8');
+        if (currentData.length > 0) {
+          fs.appendFileSync(dstCanonical, currentData, 'utf-8');
+        }
+        fs.unlinkSync(srcCanonical);
+      } else {
+        // No prior archive — just move
+        fs.renameSync(srcCanonical, dstCanonical);
+      }
+    }
   }
 
   // ─── Delete ───────────────────────────────────────────────────────────────────
@@ -286,12 +307,26 @@ export class SessionStore {
   /**
    * Read the full canonical (uncompacted) message history for a session.
    * Returns all messages ever appended, in chronological order.
+   * Includes BOTH archived and current canonical logs, so history accumulated
+   * across session rotations is returned as one continuous timeline.
    * Returns empty array if no canonical log exists (pre-migration sessions).
    */
   loadCanonical(key: string): SessionMessage[] {
-    const canonicalFilePath = this.canonicalPath(key);
-    if (!fs.existsSync(canonicalFilePath)) return [];
-    return this.readMessages(canonicalFilePath);
+    const messages: SessionMessage[] = [];
+
+    // Load archived canonical first (older messages)
+    const archiveCanonical = this.canonicalPath(key, this.archiveDir);
+    if (fs.existsSync(archiveCanonical)) {
+      messages.push(...this.readMessages(archiveCanonical));
+    }
+
+    // Then current canonical (newer messages)
+    const currentCanonical = this.canonicalPath(key);
+    if (fs.existsSync(currentCanonical)) {
+      messages.push(...this.readMessages(currentCanonical));
+    }
+
+    return messages;
   }
 
   /**
@@ -299,31 +334,49 @@ export class SessionStore {
    * Simple case-insensitive substring match against message content.
    * Returns matching messages with their original timestamps and roles.
    *
+   * Searches BOTH the current canonical log AND the archived canonical log,
+   * so history accumulated across session rotations is fully searchable.
+   *
    * For pre-migration sessions without canonical logs, falls back to
    * searching the working JSONL (which may be compacted).
    */
   searchCanonical(key: string, query: string, limit = 50): SessionMessage[] {
-    let filePath = this.canonicalPath(key);
-    if (!fs.existsSync(filePath)) {
-      // Fallback: search working file for pre-migration sessions
-      filePath = this.jsonlPath(key);
-      if (!fs.existsSync(filePath)) return [];
+    // Collect all canonical file paths to search (archive first = chronological)
+    const filePaths: string[] = [];
+
+    const archiveCanonical = this.canonicalPath(key, this.archiveDir);
+    if (fs.existsSync(archiveCanonical)) filePaths.push(archiveCanonical);
+
+    const currentCanonical = this.canonicalPath(key);
+    if (fs.existsSync(currentCanonical)) filePaths.push(currentCanonical);
+
+    // Fallback: search working file for pre-migration sessions
+    if (filePaths.length === 0) {
+      const workingPath = this.jsonlPath(key);
+      if (fs.existsSync(workingPath)) filePaths.push(workingPath);
     }
 
-    const raw = fs.readFileSync(filePath, 'utf-8');
-    // Strip null bytes (dirty shutdown can leave \x00 padding at EOF)
-    const cleaned = raw.replace(/\x00/g, '');
-    const lines = cleaned.split('\n').filter(l => l.trim().length > 0);
+    if (filePaths.length === 0) return [];
+
     const queryLower = query.toLowerCase();
     const matches: SessionMessage[] = [];
 
-    for (const line of lines) {
+    for (const filePath of filePaths) {
       if (matches.length >= limit) break;
-      if (line.toLowerCase().includes(queryLower)) {
-        try {
-          matches.push(JSON.parse(line) as SessionMessage);
-        } catch {
-          // Skip malformed lines
+
+      const raw = fs.readFileSync(filePath, 'utf-8');
+      // Strip null bytes (dirty shutdown can leave \x00 padding at EOF)
+      const cleaned = raw.replace(/\x00/g, '');
+      const lines = cleaned.split('\n').filter(l => l.trim().length > 0);
+
+      for (const line of lines) {
+        if (matches.length >= limit) break;
+        if (line.toLowerCase().includes(queryLower)) {
+          try {
+            matches.push(JSON.parse(line) as SessionMessage);
+          } catch {
+            // Skip malformed lines
+          }
         }
       }
     }
