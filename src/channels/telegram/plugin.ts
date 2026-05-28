@@ -35,7 +35,7 @@ import {
   ToolCallEvent,
   ToolResultEvent,
 } from '../../core/event-types.js';
-import type { MediaAttachment } from '../../core/event-types.js';
+import { PesCallbackEvent, type MediaAttachment } from '../../core/event-types.js';
 import type { ChannelActions, ChannelCapabilities, ChannelPlugin } from '../types.js';
 import { TelegramActions } from './actions.js';
 import { markdownToTelegramHtml, splitMessage } from './formatter.js';
@@ -783,12 +783,29 @@ export class TelegramChannelPlugin implements ChannelPlugin {
 
     this.rememberUser(userId, chatId);
 
+    const callbackData = ctx.callbackQuery.data;
+
+    // PES (Privileged Execution Service) callbacks are handled out-of-band.
+    // They must NOT enter the inference pipeline — they're IPC relay signals.
+    if (callbackData.startsWith('pes_') && this.bus) {
+      const [action, requestId] = callbackData.split(':');
+      void this.bus.emit(new PesCallbackEvent(
+        action.replace('pes_', ''), // 'approve' or 'deny'
+        requestId,
+        userId,
+        chatId,
+        ctx.callbackQuery.message?.message_id,
+      ));
+      await ctx.answerCallbackQuery(action === 'pes_approve' ? 'Approved — enter TOTP' : 'Denied');
+      return;
+    }
+
     // Emit the callback data as a text message event
     this.emitReceived(
       userId,
       chatId,
       ctx.callbackQuery.message?.message_id ?? 0,
-      ctx.callbackQuery.data,
+      callbackData,
     );
 
     // Acknowledge the callback so Telegram removes the loading indicator
@@ -1375,11 +1392,8 @@ export class TelegramChannelPlugin implements ChannelPlugin {
 
     for (const seg of segments) {
       if (seg.kind === 'narrative') {
-        // Render narrative as italic, truncated to keep the progress message compact
-        const truncated = seg.text.length > 500
-          ? seg.text.slice(0, 497) + '…'
-          : seg.text;
-        parts.push(`<i>${this.escapeHtml(truncated)}</i>`);
+        // Render narrative text as-is (no truncation, no italic)
+        parts.push(this.escapeHtml(seg.text));
       } else {
         const t = seg.entry;
         const icon = t.status === 'running' ? '⏳' : t.status === 'done' ? '✅' : '❌';
