@@ -473,6 +473,7 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
   commandRouter.setCancelInference((key) => runtime.cancelInference(key));
   commandRouter.setKillExecProcesses(killAllForSession);
   commandRouter.setOverrideManager(overrideManager);
+  commandRouter.setSessionState(runtime.sessionState);
   runtime.setCommandRouter(commandRouter);
   runtime.setOverrideManager(overrideManager);
   console.log('[boot] agent runtime + command router ready');

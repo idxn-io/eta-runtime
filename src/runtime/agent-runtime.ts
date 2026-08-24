@@ -323,9 +323,10 @@ export class AgentRuntime {
 
     // ── DM: standard concurrency guard with queuing ──────────────────────────
     if (this.sessionState.isInFlight(sessionKey)) {
+      const msgPreview = typeof event.content === 'string' ? event.content.slice(0, 80) : '[non-text]';
       const depth = this.sessionState.enqueue(sessionKey, event);
       console.log(
-        `[${SOURCE}] queued message — inference in-flight for ${sessionKey} (queue depth: ${depth})`,
+        `[${SOURCE}] queued message — inference in-flight for ${sessionKey} (queue depth: ${depth}) msg="${msgPreview}"`,
       );
       return;
     }

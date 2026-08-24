@@ -24,6 +24,7 @@ import type { EventBus } from '../core/event-bus.js';
 import { MessageReceivedEvent, MessageSendEvent } from '../core/event-types.js';
 import type { SessionManager } from '../sessions/index.js';
 import type { SessionOverrideManager } from '../sessions/session-overrides.js';
+import type { SessionStateStore } from '../sessions/session-state.js';
 import type { ToolRegistry } from '../tools/index.js';
 import { resolveThinkingApproval } from '../tools/core/thinking.js';
 import type { AgentConfig } from './types.js';
@@ -40,6 +41,7 @@ const KNOWN_COMMANDS = new Set([
   '/start',
   '/model',
   '/mode',
+  '/debug',
   '/reload',
   '/restart',
   '/update',
@@ -53,6 +55,7 @@ export class CommandRouter {
   private cancellationMap: Map<string, { cancelled: boolean }> | null = null;
   private cancelInferenceFn: ((sessionKey: string) => boolean) | null = null;
   private overrideManager: SessionOverrideManager | null = null;
+  private sessionState: SessionStateStore | null = null;
 
   constructor(
     private readonly config: AgentConfig,
@@ -83,6 +86,13 @@ export class CommandRouter {
    */
   setCancelInference(fn: (sessionKey: string) => boolean): void {
     this.cancelInferenceFn = fn;
+  }
+
+  /**
+   * Provide a reference to the session state store for /debug.
+   */
+  setSessionState(state: SessionStateStore): void {
+    this.sessionState = state;
   }
 
   /**
@@ -129,6 +139,9 @@ export class CommandRouter {
         break;
       case '/mode':
         responseText = this.handleMode(sessionKey, args);
+        break;
+      case '/debug':
+        responseText = this.handleDebug(sessionKey);
         break;
       case '/reload':
         responseText = this.handleReload();
@@ -401,6 +414,81 @@ export class CommandRouter {
       `Mode will automatically expire after ${turns} inference turns.`,
       `Use /mode reset to return to base configuration early.`,
     ].join('\n');
+  }
+
+  // ─── /debug — dump session state for diagnostics ───────────────────────────
+
+  private handleDebug(sessionKey: string): string {
+    const lines: string[] = ['🔍 **Session Debug**', ''];
+
+    // Session key
+    lines.push(`**Session:** \`${sessionKey}\``);
+
+    // Session state
+    if (this.sessionState) {
+      const state = this.sessionState.get(sessionKey);
+      const inFlight = this.sessionState.isInFlight(sessionKey);
+      const hasQueued = this.sessionState.hasQueuedMessages(sessionKey);
+      const isGroup = state.isGroup;
+      const hasBurst = this.sessionState.hasDmBurst?.(sessionKey) ?? false;
+
+      lines.push(`**In-flight:** ${inFlight ? '⚠️ YES' : '✅ no'}`);
+      if (inFlight && state.inference) {
+        lines.push(`  Cancelled: ${state.inference.cancellationToken.cancelled}`);
+        lines.push(`  Has abort controller: ${!!state.inference.abortController}`);
+      }
+      lines.push(`**Queued messages:** ${hasQueued ? '⚠️ YES' : 'none'}`);
+      lines.push(`**DM burst timer active:** ${hasBurst ? '⚠️ YES' : 'no'}`);
+      lines.push(`**Group session:** ${isGroup}`);
+    } else {
+      lines.push('⚠️ Session state not available');
+    }
+
+    // Override state
+    lines.push('');
+    if (this.overrideManager) {
+      const override = this.overrideManager.getOverride(sessionKey);
+      if (override) {
+        lines.push('**Active override:**');
+        lines.push(`  Model: ${override.config.model ?? 'base'}`);
+        const tc = override.config.thinking;
+        if (tc) {
+          lines.push(`  Thinking enabled: ${tc.enabled}`);
+          lines.push(`  Thinking mode: ${tc.mode ?? 'not set'}`);
+          lines.push(`  Thinking effort: ${tc.effort ?? 'not set'}`);
+          lines.push(`  Budget tokens: ${tc.budgetTokens}`);
+        } else {
+          lines.push('  Thinking: not configured');
+        }
+        lines.push(`  Max tokens: ${override.config.maxTokens ?? 'default'}`);
+        if (override.reason) lines.push(`  Reason: ${override.reason}`);
+        const lease = override.lease;
+        if (lease) {
+          lines.push(`  Lease: ${lease.type}${lease.type === 'turns' ? ` (${lease.remaining} remaining)` : ''}`);
+        }
+      } else {
+        lines.push('**Override:** none (base config)');
+      }
+    }
+
+    // Session history stats
+    lines.push('');
+    try {
+      const history = this.sessionManager.getHistory(sessionKey);
+      const msgCount = history.length;
+      const userMsgs = history.filter(m => m.role === 'user').length;
+      const assistantMsgs = history.filter(m => m.role === 'assistant').length;
+      const toolMsgs = history.filter(m => m.role === 'tool').length;
+      lines.push(`**History:** ${msgCount} messages (${userMsgs} user, ${assistantMsgs} assistant, ${toolMsgs} tool)`);
+    } catch {
+      lines.push('**History:** session not found');
+    }
+
+    // Base config
+    lines.push('');
+    lines.push(`**Base model:** ${this.config.model}`);
+
+    return lines.join('\n');
   }
 
   // ─── /thinking-approve, /thinking-deny — resolve pending max requests ──────
