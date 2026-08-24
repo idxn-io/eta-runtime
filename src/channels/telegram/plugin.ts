@@ -152,6 +152,57 @@ export interface BotLike {
   isRunning(): boolean;
 }
 
+// ─── API transformer: respect 429 retry_after + retry transient 5xx ──────────
+
+/**
+ * grammY API transformer that respects Telegram's rate-limit responses.
+ *
+ * - 429 Too Many Requests: waits `parameters.retry_after` seconds (as told by
+ *   Telegram) and retries. Ignoring these escalates to hard blocks at the API
+ *   firewall level (502s on subsequent calls).
+ * - 5xx (Bad Gateway / Internal): transient — retry with short fixed backoff.
+ *
+ * Caps: max 3 retries per call, max 60s wait per retry (a retry_after larger
+ * than that means we should drop the edit, not stall the pipeline).
+ */
+function createRetryTransformer(maxRetries = 3, maxWaitSeconds = 60) {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  return async (prev: any, method: string, payload: any, signal: any): Promise<any> => {
+    let attempt = 0;
+    // eslint-disable-next-line no-constant-condition
+    while (true) {
+      const res = await prev(method, payload, signal);
+      if (res.ok) return res;
+
+      const code = res.error_code as number | undefined;
+      const retryAfter = res.parameters?.retry_after as number | undefined;
+
+      // 429 with retry_after — Telegram told us exactly how long to wait
+      if (code === 429 && typeof retryAfter === 'number' && attempt < maxRetries) {
+        if (retryAfter > maxWaitSeconds) {
+          console.warn(`[telegram] 429 on ${method}: retry_after=${retryAfter}s exceeds cap (${maxWaitSeconds}s) — giving up`);
+          return res;
+        }
+        attempt++;
+        console.warn(`[telegram] 429 on ${method}: waiting ${retryAfter}s (attempt ${attempt}/${maxRetries})`);
+        await new Promise((r) => setTimeout(r, retryAfter * 1000));
+        continue;
+      }
+
+      // Transient server errors — short fixed backoff
+      if (code !== undefined && code >= 500 && attempt < maxRetries) {
+        attempt++;
+        const delay = 1000 * attempt;
+        console.warn(`[telegram] ${code} on ${method}: retrying in ${delay}ms (attempt ${attempt}/${maxRetries})`);
+        await new Promise((r) => setTimeout(r, delay));
+        continue;
+      }
+
+      return res;
+    }
+  };
+}
+
 // ─── TelegramChannelPlugin ────────────────────────────────────────────────────
 
 export class TelegramChannelPlugin implements ChannelPlugin {
@@ -220,9 +271,15 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     this.bus = bus;
 
     // Create the bot (or use the injected factory)
-    this.bot = this.botFactory
-      ? this.botFactory(this.config.token)
-      : (new Bot(this.config.token) as unknown as BotLike);
+    if (this.botFactory) {
+      this.bot = this.botFactory(this.config.token);
+    } else {
+      const realBot = new Bot(this.config.token);
+      // Respect 429 retry_after and retry transient 5xx — ignoring Telegram's
+      // rate-limit hints escalates to hard blocks (502s) at their API firewall.
+      realBot.api.config.use(createRetryTransformer());
+      this.bot = realBot as unknown as BotLike;
+    }
 
     // Create proactive actions interface — available immediately after start()
     this.telegramActions = new TelegramActions(this.bot);
