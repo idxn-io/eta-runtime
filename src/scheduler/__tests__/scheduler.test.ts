@@ -170,6 +170,28 @@ describe('Scheduler', () => {
     expect(firedIds).toContain('test-job');
   });
 
+  it('schedules and fires a job added after start() (cron_add path)', async () => {
+    const mocks = makeMocks();
+    const scheduler = makeScheduler(store, bus, mocks, { tickIntervalMs: 1_000 });
+    const firedIds: string[] = [];
+    bus.subscribe(SchedulerFiredEvent, (ev) => {
+      firedIds.push(ev.jobId);
+    });
+
+    scheduler.start();
+    await vi.advanceTimersByTimeAsync(10);
+
+    // Added at runtime with no nextRunAt — exactly what cron_add does
+    store.add(makeJob({ id: 'late-job', schedule: { kind: 'every', everyMs: 5_000 } }));
+
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(store.get('late-job')?.nextRunAt).toBeDefined();
+
+    await vi.advanceTimersByTimeAsync(6_000);
+    scheduler.stop();
+    expect(firedIds).toContain('late-job');
+  });
+
   it('does not fire a non-due job', async () => {
     const mocks = makeMocks();
     const scheduler = makeScheduler(store, bus, mocks);

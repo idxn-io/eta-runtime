@@ -112,6 +112,12 @@ export class Scheduler {
   // ─── Tick Loop ─────────────────────────────────────────────────────────────
 
   private async tick(): Promise<void> {
+    // Jobs added at runtime (cron_add, external edits to jobs.json) arrive
+    // without nextRunAt. Resolve them every tick, not just at start(),
+    // otherwise they are silently skipped forever. Cheap: skips jobs that
+    // already have nextRunAt.
+    this.initNextRunAt();
+
     const now = Date.now();
     // Read fresh from disk each tick — allows external mutation of jobs.json
     const jobs = this.store.list(/* includeDisabled= */ false);
