@@ -311,6 +311,33 @@ export class InferenceCancelledEvent extends BaseEvent {
   }
 }
 
+// ─── PES (Privileged Execution Service) ───────────────────────────────────────
+
+/**
+ * Callback from PES approval buttons in Telegram.
+ * Routed out-of-band so it never enters the inference pipeline.
+ * The pes-client module subscribes to this event and relays to the PES daemon.
+ */
+export class PesCallbackEvent extends BaseEvent {
+  static readonly eventName = 'PesCallback';
+
+  constructor(
+    /** 'approve' or 'deny' */
+    readonly action: string,
+    /** PES request ID from the callback data */
+    readonly requestId: string,
+    /** Telegram user ID of the approver */
+    readonly userId: number,
+    /** Telegram chat ID */
+    readonly chatId: number,
+    /** Message ID of the approval message */
+    readonly messageId?: number,
+    source: string = 'telegram-plugin',
+  ) {
+    super(source);
+  }
+}
+
 // ─── Error ────────────────────────────────────────────────────────────────────
 
 /** Severity levels for error events */
