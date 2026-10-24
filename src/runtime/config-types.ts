@@ -66,9 +66,11 @@ export interface MeshHubChannelConfig extends BaseChannelConfig {
   bindAddress: string;
   keyPath: string;
   peerId?: string;
-  trustedPeers?: Record<string, { publicKey: string; capabilities?: string[]; description?: string }>;
+  trustedPeers?: Record<string, { publicKey: string; capabilities?: string[]; description?: string; acceptTasksFrom?: string[]; sendTasksTo?: string[] }>;
   trustedPeersPath?: string;
   allowRegistration?: boolean;
+  /** Peer IDs allowed to send tasks to the hub itself. Absent = unrestricted. */
+  acceptTasksFrom?: string[];
 }
 
 export interface MeshSpokeServiceConfig {
@@ -86,6 +88,8 @@ export interface MeshSpokeChannelConfig extends BaseChannelConfig {
   capabilities: string[];
   reconnectIntervalMs?: number;
   services?: MeshSpokeServiceConfig[];
+  /** Peer IDs this spoke accepts tasks from. Absent = unrestricted. */
+  acceptTasksFrom?: string[];
 }
 
 export type ChannelConfig =

@@ -1305,11 +1305,12 @@ function createChannelPlugin(
       const trustedPeers = (channelConfig['trustedPeers'] as Record<string, any> | undefined) ?? {};
       const trustedPeersPath = channelConfig['trustedPeersPath'] as string | undefined;
       const allowRegistration = channelConfig['allowRegistration'] as boolean | undefined;
+      const hubAcceptTasksFrom = channelConfig['acceptTasksFrom'] as string[] | undefined;
       if (!keyPath) {
         console.warn('[boot] mesh-hub channel missing keyPath — skipping');
         return null;
       }
-      return new MeshHubPlugin({ type: 'mesh-hub', port: meshPort, bindAddress, keyPath, peerId, trustedPeers, trustedPeersPath, allowRegistration });
+      return new MeshHubPlugin({ type: 'mesh-hub', port: meshPort, bindAddress, keyPath, peerId, trustedPeers, trustedPeersPath, allowRegistration, acceptTasksFrom: hubAcceptTasksFrom });
     }
 
     case 'mesh-spoke': {
@@ -1319,11 +1320,12 @@ function createChannelPlugin(
       const hubPublicKey = channelConfig['hubPublicKey'] as string | undefined;
       const capabilities = (channelConfig['capabilities'] as string[] | undefined) ?? [];
       const reconnectIntervalMs = channelConfig['reconnectIntervalMs'] as number | undefined;
+      const spokeAcceptTasksFrom = channelConfig['acceptTasksFrom'] as string[] | undefined;
       if (!hubUrl || !peerId || !keyPath) {
         console.warn('[boot] mesh-spoke channel missing hubUrl/peerId/keyPath — skipping');
         return null;
       }
-      return new MeshSpokePlugin({ type: 'mesh-spoke', hubUrl, peerId, keyPath, hubPublicKey, capabilities, reconnectIntervalMs });
+      return new MeshSpokePlugin({ type: 'mesh-spoke', hubUrl, peerId, keyPath, hubPublicKey, capabilities, reconnectIntervalMs, acceptTasksFrom: spokeAcceptTasksFrom });
     }
 
     default: {

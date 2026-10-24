@@ -29,6 +29,7 @@ import type {
   InferenceRequestPayload,
 } from './types.js';
 import { MeshMessageEvent } from './events.js';
+import { isTaskMessage, listAllows } from './acl.js';
 import { loadOrGenerateKeyPair, signChallenge, type MeshKeyPair } from './crypto.js';
 import { EventEmitter } from 'node:events';
 import { createStreamServer, type StreamServer } from './stream-server.js';
@@ -275,6 +276,29 @@ export class MeshSpokePlugin implements ChannelPlugin, MeshActions {
       clearTimeout(pending.timer);
       this.pendingReplies.delete(msg.replyTo);
       pending.resolve(msg);
+      return;
+    }
+
+    // ── Task ACL ─────────────────────────────────────────────────────────────
+    // `from` is stamped by the hub with the authenticated sender's peer ID.
+    if (isTaskMessage(msg.type) && !listAllows(this.config.acceptTasksFrom, msg.from)) {
+      const taskId = (msg.payload as { taskId?: unknown } | undefined)?.taskId;
+      console.warn(
+        `[mesh-spoke] REJECTED ${msg.type} from '${msg.from}'` +
+        (taskId ? ` (${String(taskId)})` : '') +
+        ` — not in acceptTasksFrom [${(this.config.acceptTasksFrom ?? []).join(', ')}]`,
+      );
+      this.sendRaw({
+        type: 'task.failed',
+        to: msg.from,
+        payload: {
+          taskId,
+          error: `task rejected: peer '${this.config.peerId}' does not accept tasks from '${msg.from}'`,
+          rejected: true,
+          durationMs: 0,
+        },
+        replyTo: msg.id,
+      });
       return;
     }
 
