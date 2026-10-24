@@ -16,6 +16,7 @@ import type { ContextBuilder } from '../../runtime/context-builder.js';
 import type { OperationExecutor } from '../../operations/index.js';
 import type { OperationResult, OperationDescriptor } from '../../operations/types.js';
 import type { AgentConfig } from '../../runtime/types.js';
+import { IterationLimitError } from '../../tools/index.js';
 
 // ─── Mock Factories ────────────────────────────────────────────────────────────
 
@@ -676,6 +677,51 @@ describe('SubAgentManager', () => {
 
       const executor = makeMockExecutor();
       expect(() => manager.setExecutor(executor)).not.toThrow();
+    });
+  });
+  // ── iteration limit → paused (parent decides whether to continue) ──────────
+
+  describe('iteration limit', () => {
+    it('pauses instead of failing, keeps the session, and resumes via send()', async () => {
+      let call = 0;
+      const executor = makeMockExecutor(async (desc) => {
+        call++;
+        if (call === 1) throw new IterationLimitError('halfway there', 150);
+        return {
+          operationId: 'op-2',
+          sessionKey: (desc.session as any).key,
+          response: 'finished after resume',
+          status: 'complete' as const,
+          durationMs: 5,
+        };
+      });
+      const { manager } = makeManager({ executor });
+
+      const { runId } = await manager.spawn({ task: 'long job', label: 'long', parentSessionKey: 'telegram:123' });
+      const run = await manager.waitForCompletion(runId, 2000);
+
+      expect(run?.status).toBe('paused');
+      expect(run?.result).toBe('halfway there');
+      expect(run?.pausedReason).toContain('150');
+      // spawn used the tripled budget
+      expect((executor.submit as any).mock.calls[0][0].maxIterations).toBe(baseAgentConfig.maxToolIterations * 3);
+
+      const reply = await manager.send(runId, 'Continue where you left off.');
+      expect(reply).toBe('finished after resume');
+      expect(manager.get(runId)?.status).toBe('done');
+      expect((executor.submit as any).mock.calls[1][0].session).toEqual({ mode: 'existing', key: `subagent:${runId}` });
+    });
+
+    it('re-pauses if the resumed send also runs out', async () => {
+      const executor = makeMockExecutor(async () => { throw new IterationLimitError('still going', 150); });
+      const { manager } = makeManager({ executor });
+      const { runId } = await manager.spawn({ task: 'x', label: 'x', parentSessionKey: 'telegram:123' });
+      await manager.waitForCompletion(runId, 2000);
+      const reply = await manager.send(runId, 'Continue.');
+      expect(reply).toContain('paused');
+      expect(manager.get(runId)?.status).toBe('paused');
+      expect(manager.kill(runId)).toBe(true);
+      expect(manager.get(runId)?.status).toBe('killed');
     });
   });
 });

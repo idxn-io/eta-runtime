@@ -40,6 +40,7 @@ import type { SubAgentConfig, SubAgentRun } from './types.js';
 import type { ChannelActions } from '../channels/types.js';
 import { MessageSendEvent } from '../core/event-types.js';
 import { parseSessionKey } from '../core/session-key.js';
+import { IterationLimitError } from '../tools/index.js';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -55,6 +56,13 @@ const DEFAULT_TIMEOUT_SECONDS = 600;
  * Set to 3× the configured maxToolIterations.
  */
 const PROGRESS_HARD_CAP_MULTIPLIER = 3;
+
+/**
+ * Sub-agents get a larger per-run iteration budget than interactive turns:
+ * they do long build/test chains with no human to send "continue".
+ * Budget = maxToolIterations × this (50 → 150 by default).
+ */
+const SUBAGENT_ITERATION_MULTIPLIER = 3;
 
 const SOURCE = 'sub-agent-manager';
 
@@ -183,8 +191,18 @@ export class SubAgentManager {
     if (!run) {
       throw new Error(`Sub-agent not found: ${target}`);
     }
-    if (run.status !== 'running') {
+    if (run.status !== 'running' && run.status !== 'paused') {
       throw new Error(`Sub-agent '${target}' is not running (status: ${run.status})`);
+    }
+
+    // Resuming a paused run: it's live again until this send settles.
+    const resuming = run.status === 'paused';
+    if (resuming) {
+      run.status = 'running';
+      run.pausedReason = undefined;
+      if (!this.abortControllers.has(run.runId)) {
+        this.abortControllers.set(run.runId, new AbortController());
+      }
     }
 
     // Use the run's existing AbortController so kill() cancels send() too
@@ -215,7 +233,35 @@ export class SubAgentManager {
       abortSignal: abortController?.signal,
       onProgress,
       timeoutSeconds,
-    }).then(result => result.response);
+      maxIterations: this.agentConfig.maxToolIterations * SUBAGENT_ITERATION_MULTIPLIER,
+    }).then(
+      (result) => {
+        if (resuming && run.status === 'running') {
+          // Resumed run finished its work in this send.
+          run.status = 'done';
+          run.result = result.response;
+          run.endedAt = Date.now();
+          this.cleanupRun(run.runId);
+        }
+        return result.response;
+      },
+      (err) => {
+        if (run.status === 'running' && err instanceof IterationLimitError) {
+          // Ran out again — pause and hand back to the parent.
+          run.status = 'paused';
+          run.pausedReason = `Iteration budget (${err.iterationBudget}) reached mid-task`;
+          run.result = err.lastContent || run.result;
+          return `${err.lastContent ?? ''}\n\n[paused: ${run.pausedReason} — send again to continue]`.trim();
+        }
+        if (resuming && run.status === 'running') {
+          run.status = 'failed';
+          run.error = err instanceof Error ? err.message : String(err);
+          run.endedAt = Date.now();
+          this.cleanupRun(run.runId);
+        }
+        throw err;
+      },
+    );
 
     if (timeoutSeconds > 0) {
       const timeoutPromise = new Promise<never>((_, reject) =>
@@ -264,7 +310,7 @@ export class SubAgentManager {
   kill(target: string): boolean {
     const run = this.get(target);
     if (!run) return false;
-    if (run.status !== 'running') return false;
+    if (run.status !== 'running' && run.status !== 'paused') return false;
 
     this.cancelRun(run.runId, 'killed');
 
@@ -417,7 +463,8 @@ export class SubAgentManager {
       });
 
       // ── 2. Progress callback with hard cap ─────────────────────────────────
-      const hardCap = this.agentConfig.maxToolIterations * PROGRESS_HARD_CAP_MULTIPLIER;
+      const iterationBudget = this.agentConfig.maxToolIterations * SUBAGENT_ITERATION_MULTIPLIER;
+      const hardCap = iterationBudget * PROGRESS_HARD_CAP_MULTIPLIER;
       let totalIterations = 0;
       const onProgress = (toolName: string, args: any): boolean => {
         totalIterations++;
@@ -450,6 +497,7 @@ export class SubAgentManager {
         message: run.task,
         model: run.model,
         priority: OperationPriority.SUBAGENT_SPAWN,
+        maxIterations: iterationBudget,
         delivery: { mode: 'return' },
         streaming: false,
         // noTools: structural guarantee — executor uses empty tool registry
@@ -508,6 +556,19 @@ export class SubAgentManager {
         return;
       }
 
+      // Iteration budget exhausted mid-task: pause instead of failing.
+      // The session is kept intact so the parent agent (not the human) can
+      // decide whether to continue via send(). Mirrors the "Continue?" prompt
+      // the main runtime shows the user, routed to the parent instead.
+      if (err instanceof IterationLimitError) {
+        run.status = 'paused';
+        run.pausedReason = `Iteration budget (${err.iterationBudget}) reached mid-task`;
+        run.result = err.lastContent || undefined;
+        console.warn(`[${SOURCE}] sub-agent ${run.runId} (${run.label}) paused: ${run.pausedReason}`);
+        this.announceToParent(run);
+        return;
+      }
+
       run.status = 'failed';
       run.error = errMsg;
       run.endedAt = Date.now();
@@ -553,6 +614,13 @@ export class SubAgentManager {
       case 'timeout':
         icon = '⏰';
         content = `Sub-agent "${run.label}" timed out\n${run.error ?? 'Timed out'}`;
+        break;
+      case 'paused':
+        icon = '⏸️';
+        content =
+          `Sub-agent "${run.label}" paused — ${run.pausedReason}. Session kept.\n` +
+          `Resume with subagent_send(target="${run.runId}", message="Continue where you left off.") ` +
+          `or subagent_kill to stop.\n\nLast output:\n${run.result ?? '(none)'}`;
         break;
       case 'failed':
         icon = '❌';

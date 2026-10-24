@@ -137,7 +137,8 @@ function subagentSendTool(manager: SubAgentManager): ToolDefinition {
     description:
       'Send a correction or additional instruction to a running sub-agent. ' +
       'Waits for the sub-agent\'s response and returns it. ' +
-      'Use this to steer a sub-agent mid-task.',
+      'Use this to steer a sub-agent mid-task, or to resume a paused one ' +
+      '(paused = hit its iteration budget mid-task; session kept, you decide whether to continue).',
     parameters: {
       type: 'object',
       properties: {
@@ -184,7 +185,7 @@ function subagentListTool(manager: SubAgentManager): ToolDefinition {
       properties: {
         status: {
           type: 'string',
-          enum: ['running', 'done', 'failed', 'killed', 'timeout'],
+          enum: ['running', 'paused', 'done', 'failed', 'killed', 'timeout'],
           description:
             'Filter runs by status. Omit to list all runs.',
         },

@@ -66,7 +66,7 @@ export interface SubAgentRun {
   model: string;
 
   /** Lifecycle state */
-  status: 'running' | 'done' | 'failed' | 'killed' | 'timeout';
+  status: 'running' | 'paused' | 'done' | 'failed' | 'killed' | 'timeout';
 
   /** Unix epoch ms when spawn() was called */
   startedAt: number;
@@ -76,6 +76,12 @@ export interface SubAgentRun {
 
   /** Last assistant message from the sub-agent (populated on status='done') */
   result?: string;
+
+  /**
+   * Set when status='paused': the run hit its iteration budget mid-task.
+   * The session is kept; the parent resumes it with send() (subagent_send).
+   */
+  pausedReason?: string;
 
   /** Error description (populated on status='failed' | 'timeout') */
   error?: string;
