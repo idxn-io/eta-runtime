@@ -244,6 +244,61 @@ describe('SubAgentManager', () => {
       expect(announcement.content).toContain('Announce test');
     });
 
+    describe('context ceiling auto-resume', () => {
+      function ceilingExecutor(ceilingCalls: number) {
+        let n = 0;
+        return makeMockExecutor(async (desc) => {
+          const key = (desc.session as any).key;
+          if (String(key).startsWith('subagent:')) {
+            n++;
+            if (n <= ceilingCalls) {
+              desc.onContextCeiling?.();
+              return { operationId: 'op', sessionKey: key, response: `handoff ${n}`, status: 'complete' as const, durationMs: 1 };
+            }
+            return { operationId: 'op', sessionKey: key, response: 'final report', status: 'complete' as const, durationMs: 1 };
+          }
+          return { operationId: 'op', sessionKey: key, response: 'ok', status: 'complete' as const, durationMs: 1 };
+        });
+      }
+      const subCalls = (ex: any) => ex.submit.mock.calls.map((c: any[]) => c[0])
+        .filter((d: any) => String(d.session?.key).startsWith('subagent:'));
+
+      it('resumes after a ceiling summary and reports the real final result', async () => {
+        delete process.env.ETA_SUBAGENT_MAX_CEILING_RESUMES;
+        const executor = ceilingExecutor(2);
+        const { manager } = makeManager({ executor });
+        const { runId } = await manager.spawn({ label: 'Big', task: 'Research.', parentSessionKey: 'main:telegram:1' });
+        await vi.waitFor(() => expect(manager.get(runId)?.status).toBe('done'), { timeout: 5000 });
+        const calls = subCalls(executor);
+        expect(calls).toHaveLength(3);
+        expect(calls[0].message).toBe('Research.');
+        expect(calls[1].message).toContain('resumed');
+        expect(calls[1].contextCeilingInstructions).toContain('HANDOFF');
+        expect(manager.get(runId)!.result).toBe('final report');
+        expect(manager.get(runId)!.ceilingResumes).toBe(2);
+      });
+
+      it('stops at the resume cap and labels the result as a handoff', async () => {
+        process.env.ETA_SUBAGENT_MAX_CEILING_RESUMES = '2';
+        const executor = ceilingExecutor(99);
+        const { manager } = makeManager({ executor });
+        const { runId } = await manager.spawn({ label: 'Huge', task: 'Go.', parentSessionKey: 'main:telegram:1' });
+        await vi.waitFor(() => expect(manager.get(runId)?.status).toBe('done'), { timeout: 5000 });
+        expect(subCalls(executor)).toHaveLength(3);
+        expect(manager.get(runId)!.result).toContain('handoff, not a final report');
+        delete process.env.ETA_SUBAGENT_MAX_CEILING_RESUMES;
+      });
+
+      it('does not resume when the ceiling never fires', async () => {
+        const executor = ceilingExecutor(0);
+        const { manager } = makeManager({ executor });
+        const { runId } = await manager.spawn({ label: 'Small', task: 'Go.', parentSessionKey: 'main:telegram:1' });
+        await vi.waitFor(() => expect(manager.get(runId)?.status).toBe('done'), { timeout: 5000 });
+        expect(subCalls(executor)).toHaveLength(1);
+        expect(manager.get(runId)!.ceilingResumes).toBeUndefined();
+      });
+    });
+
     describe('parent wake on completion', () => {
       async function setup(opts: { parentFails?: boolean; env?: string } = {}) {
         if (opts.env) process.env.ETA_SUBAGENT_ANNOUNCE = opts.env;

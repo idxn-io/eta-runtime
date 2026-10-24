@@ -82,6 +82,8 @@ export interface SubAgentRun {
    * The session is kept; the parent resumes it with send() (subagent_send).
    */
   pausedReason?: string;
+  /** Number of automatic resumes after context-ceiling summaries (if any) */
+  ceilingResumes?: number;
 
   /** Error description (populated on status='failed' | 'timeout') */
   error?: string;

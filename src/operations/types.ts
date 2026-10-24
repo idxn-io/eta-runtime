@@ -153,6 +153,15 @@ export interface OperationDescriptor {
 
   /** Metadata — passed through to events, available to delivery routing */
   metadata?: Record<string, unknown>;
+
+  /**
+   * Called if the context ceiling fires during this operation (the response
+   * will then be a forced progress summary, not a final answer).
+   */
+  onContextCeiling?: () => void;
+
+  /** Override the forced-summary instructions used at the context ceiling. */
+  contextCeilingInstructions?: string;
 }
 
 // ─── Operation (with ID) ──────────────────────────────────────────────────────

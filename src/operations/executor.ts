@@ -390,7 +390,8 @@ export class OperationExecutor {
       const hardThreshold = Math.min(this.config.compactionThreshold + 0.1, 0.95);
       const contextCeiling: ContextCeilingOptions = {
         ceiling: Math.floor(this.config.contextWindow * hardThreshold),
-        instructions: this.config.compactionInstructions,
+        instructions: operation.contextCeilingInstructions ?? this.config.compactionInstructions,
+        onTriggered: operation.onContextCeiling,
       };
 
       // ── 8. Run inference loop ─────────────────────────────────────────

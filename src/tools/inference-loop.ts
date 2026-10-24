@@ -97,6 +97,13 @@ export interface ContextCeilingOptions {
    * If not provided or empty, no tools are available (pure text summary).
    */
   allowedTools?: string[];
+
+  /**
+   * Called when the ceiling fires, before the forced summary turn. Lets the
+   * caller (e.g. SubAgentManager) know the returned text is a mid-task
+   * progress summary, not a final answer, so it can resume after compaction.
+   */
+  onTriggered?: () => void;
 }
 
 const DEFAULT_CEILING_INSTRUCTIONS =
@@ -478,6 +485,7 @@ export class InferenceLoop {
             `${budget.used} >= ${contextCeiling.ceiling} — forcing progress summary`,
           );
 
+          try { contextCeiling.onTriggered?.(); } catch { /* observer must not break the loop */ }
           const instructions = contextCeiling.instructions ?? DEFAULT_CEILING_INSTRUCTIONS;
           const allowedToolNames = contextCeiling.allowedTools ?? DEFAULT_CEILING_ALLOWED_TOOLS;
 

@@ -36,6 +36,7 @@ import type { ContextBuilder } from '../runtime/context-builder.js';
 import type { AgentConfig } from '../runtime/types.js';
 import type { OperationExecutor } from '../operations/index.js';
 import { OperationPriority } from '../operations/index.js';
+import type { OperationDescriptor } from '../operations/types.js';
 import type { SubAgentConfig, SubAgentRun } from './types.js';
 import type { ChannelActions } from '../channels/types.js';
 import { MessageSendEvent } from '../core/event-types.js';
@@ -63,6 +64,32 @@ const PROGRESS_HARD_CAP_MULTIPLIER = 3;
  * Budget = maxToolIterations × this (50 → 150 by default).
  */
 const SUBAGENT_ITERATION_MULTIPLIER = 3;
+
+/**
+ * Max automatic resumes after the context ceiling forces a progress summary.
+ * Each resume starts from a compacted session. Override with
+ * ETA_SUBAGENT_MAX_CEILING_RESUMES (0 disables auto-resume).
+ */
+const DEFAULT_MAX_CEILING_RESUMES = 5;
+function maxCeilingResumes(): number {
+  const v = Number(process.env.ETA_SUBAGENT_MAX_CEILING_RESUMES);
+  return Number.isFinite(v) && v >= 0 ? Math.floor(v) : DEFAULT_MAX_CEILING_RESUMES;
+}
+
+/** Forced-summary instructions for sub-agents: they will be resumed, so the summary is a handoff. */
+const SUBAGENT_CEILING_INSTRUCTIONS =
+  'Context window is nearly full. Stop calling work tools. Write a HANDOFF for yourself: ' +
+  'what is done (with file paths / commit hashes), key facts and ids discovered, what is ' +
+  'in progress, and the exact next steps. Your session will be compacted and you will be ' +
+  'resumed automatically to continue the task — this is NOT the end of the task, so do not ' +
+  'write a final report yet.';
+
+/** Message used to resume a sub-agent after a ceiling-forced summary + compaction. */
+const SUBAGENT_RESUME_MESSAGE =
+  '[SYSTEM: Your session was compacted after the context ceiling. You have been resumed. ' +
+  'Re-read your handoff summary above (and any progress files you keep), then continue ' +
+  'the original task from where you left off. Only produce a final report when the task ' +
+  'is actually complete or genuinely blocked.]';
 
 const SOURCE = 'sub-agent-manager';
 
@@ -503,11 +530,11 @@ export class SubAgentManager {
       // Uses 'existing' mode targeting the pre-created session above.
       // The executor handles: tiered system prompts, overhead measurement,
       // compaction, repair, context ceiling, and the inference loop.
-      const opResult = await executor.submit({
+      let ceilingHit = false;
+      const baseOp: Omit<OperationDescriptor, 'message'> = {
         source: 'subagent',
         label: `spawn:${run.label}`,
         session: { mode: 'existing', key: run.sessionKey },
-        message: run.task,
         model: run.model,
         priority: OperationPriority.SUBAGENT_SPAWN,
         maxIterations: iterationBudget,
@@ -520,7 +547,46 @@ export class SubAgentManager {
         abortSignal: abortController.signal,
         onProgress,
         metadata: { runId: run.runId },
-      });
+        onContextCeiling: () => { ceilingHit = true; },
+        contextCeilingInstructions: SUBAGENT_CEILING_INSTRUCTIONS,
+      };
+
+      let opResult = await executor.submit({ ...baseOp, message: run.task });
+
+      // ── 4. Auto-resume after context ceiling ──────────────────────────────
+      // The ceiling forces a progress summary and returns it as if complete.
+      // For sub-agents that's a handoff, not a result: resume (the executor
+      // compacts the session first) until real completion or the cap.
+      const resumeCap = maxCeilingResumes();
+      let resumes = 0;
+      while (
+        ceilingHit &&
+        resumes < resumeCap &&
+        !this.cancelledRuns.has(run.runId)
+      ) {
+        ceilingHit = false;
+        resumes++;
+        run.ceilingResumes = resumes;
+        console.log(
+          `[${SOURCE}] sub-agent ${run.runId} (${run.label}) hit context ceiling — ` +
+          `auto-resume ${resumes}/${resumeCap}`,
+        );
+        opResult = await executor.submit({
+          ...baseOp,
+          label: `resume${resumes}:${run.label}`,
+          message: SUBAGENT_RESUME_MESSAGE,
+        });
+      }
+      if (ceilingHit && !this.cancelledRuns.has(run.runId)) {
+        console.warn(
+          `[${SOURCE}] sub-agent ${run.runId} (${run.label}) still at context ceiling after ` +
+          `${resumes} resumes — reporting handoff as result`,
+        );
+        opResult = {
+          ...opResult,
+          response: `[stopped at context ceiling after ${resumes} auto-resumes — this is a handoff, not a final report]\n\n${opResult.response}`,
+        };
+      }
 
       const result = opResult.response;
 
