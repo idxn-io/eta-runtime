@@ -34,6 +34,7 @@ import type {
   PeerRegisterPayload,
 } from './types.js';
 import { MeshMessageEvent } from './events.js';
+import { isTaskMessage, checkTaskRoute } from './acl.js';
 import {
   loadOrGenerateKeyPair,
   generateChallenge,
@@ -454,6 +455,32 @@ export class MeshHubPlugin implements ChannelPlugin, MeshActions {
       return;
     }
 
+    // Stamp the authenticated sender. Spokes write their own `from`; never trust
+    // it, or a peer could impersonate another to get past acceptTasksFrom.
+    if (msg.from !== peer.id) {
+      if (msg.from) {
+        console.warn(`[mesh-hub] peer '${peer.id}' sent ${msg.type} with from='${msg.from}' — overriding`);
+      }
+      msg.from = peer.id;
+    }
+
+    // Task ACL: anything that makes a machine do work must pass the
+    // sender's sendTasksTo and the target's acceptTasksFrom.
+    if (isTaskMessage(msg.type)) {
+      const target = msg.to === '*' ? this.config.peerId : msg.to;
+      if (!this.authorizeTask(peer.id, target, msg.type)) {
+        const reason = this.taskDenyReason(peer.id, target);
+        const taskId = (msg.payload as { taskId?: unknown } | undefined)?.taskId;
+        this.sendTo(peer.ws, {
+          type: 'task.failed',
+          to: peer.id,
+          payload: { taskId, error: `task rejected: ${reason}`, rejected: true, durationMs: 0 },
+          replyTo: msg.id,
+        });
+        return;
+      }
+    }
+
     // Route to specific peer
     if (msg.to !== '*' && msg.to !== this.config.peerId) {
       const target = this.connectedPeers.get(msg.to);
@@ -474,9 +501,48 @@ export class MeshHubPlugin implements ChannelPlugin, MeshActions {
     }
   }
 
+  // ── Task ACL ─────────────────────────────────────────────────────────────
+
+  /** Policy for a peer ID. The hub's own policy comes from its config. */
+  private policyFor(peerId: string): { acceptTasksFrom?: string[]; sendTasksTo?: string[] } | undefined {
+    if (peerId === this.config.peerId) {
+      return { acceptTasksFrom: this.config.acceptTasksFrom };
+    }
+    return this.trustedPeers.get(peerId);
+  }
+
+  private taskDenyReason(from: string, to: string): string {
+    const d = checkTaskRoute(from, to, this.policyFor(from), this.policyFor(to));
+    return d.allowed ? '' : d.reason;
+  }
+
+  /**
+   * Check whether `from` may send work to `to`. Logs rejections.
+   * Public so tools/tests can query policy without sending.
+   */
+  authorizeTask(from: string, to: string, msgType = 'task.request'): boolean {
+    const d = checkTaskRoute(from, to, this.policyFor(from), this.policyFor(to));
+    if (!d.allowed) {
+      console.warn(`[mesh-hub] REJECTED ${msgType} ${from} → ${to}: ${d.reason}`);
+    }
+    return d.allowed;
+  }
+
+  /** Throws if the hub may not send this message (task ACL). */
+  private assertHubMaySend(msg: Omit<MeshMessage, 'id' | 'timestamp' | 'from'>): void {
+    if (!isTaskMessage(msg.type)) return;
+    if (msg.to === '*') {
+      throw new Error(`refusing to broadcast ${msg.type} — tasks must target a specific peer`);
+    }
+    if (!this.authorizeTask(this.config.peerId, msg.to, msg.type)) {
+      throw new Error(`task rejected: ${this.taskDenyReason(this.config.peerId, msg.to)}`);
+    }
+  }
+
   // ── MeshActions Implementation ───────────────────────────────────────────
 
   async send(msg: Omit<MeshMessage, 'id' | 'timestamp' | 'from'>): Promise<void> {
+    this.assertHubMaySend(msg);
     const fullMsg: MeshMessage = {
       id: randomUUID(),
       from: this.config.peerId,
@@ -503,6 +569,7 @@ export class MeshHubPlugin implements ChannelPlugin, MeshActions {
     msg: Omit<MeshMessage, 'id' | 'timestamp' | 'from'>,
     timeoutMs = 30_000,
   ): Promise<MeshMessage> {
+    this.assertHubMaySend(msg);
     const fullMsg: MeshMessage = {
       id: randomUUID(),
       from: this.config.peerId,

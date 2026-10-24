@@ -9,6 +9,8 @@ export { MeshSpokePlugin } from './spoke.js';
 export type { MeshTaskHandler, MeshStreamTaskHandler } from './spoke.js';
 export { MeshMessageEvent, MeshPeerEvent } from './events.js';
 export { createMeshTools } from './tools.js';
+export { isTaskMessage, listAllows, checkTaskRoute, TASK_MESSAGE_TYPES } from './acl.js';
+export type { TaskPolicy, TaskRouteDecision } from './acl.js';
 export { createServiceHandlers, createVoiceboxHandler } from './service-handler.js';
 export type { ServiceHandler, ServiceResult } from './service-handler.js';
 export { TaskRegistry } from './task-registry.js';
@@ -39,4 +41,5 @@ export type {
   FileAcceptPayload,
   FileReadyPayload,
   MeshServiceConfig,
+  TrustedPeer,
 } from './types.js';

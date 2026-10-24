@@ -236,6 +236,17 @@ export interface TrustedPeer {
   description?: string;
   /** When the peer was approved (ISO timestamp) */
   approvedAt?: string;
+  /**
+   * Peer IDs allowed to send this peer work (task.request, streaming tasks,
+   * inference.request). Enforced by the hub when relaying and when the hub
+   * itself sends tasks. Absent = unrestricted (legacy). [] = nobody. '*' = anyone.
+   */
+  acceptTasksFrom?: string[];
+  /**
+   * Peer IDs this peer may send work to (including the hub's own peerId).
+   * Absent = unrestricted (legacy). [] = nobody. '*' = anyone.
+   */
+  sendTasksTo?: string[];
 }
 
 // ─── Pending Registration ──────────────────────────────────────────────────────
@@ -272,6 +283,11 @@ export interface MeshHubConfig {
   trustedPeersPath?: string;
   /** Allow unknown peers to request registration (default true) */
   allowRegistration?: boolean;
+  /**
+   * Peer IDs allowed to send tasks to the hub itself.
+   * Absent = unrestricted (legacy). [] = nobody. '*' = anyone.
+   */
+  acceptTasksFrom?: string[];
 }
 
 /**
@@ -310,6 +326,12 @@ export interface MeshSpokeConfig {
    * If not set, falls back to the WebSocket connection's local address.
    */
   advertiseAddress?: string;
+  /**
+   * Peer IDs this spoke accepts work (task.request, streaming tasks,
+   * inference.request) from. Others get a task.failed reply with rejected: true.
+   * Absent = unrestricted (legacy). [] = nobody. '*' = anyone.
+   */
+  acceptTasksFrom?: string[];
 }
 
 // ─── MeshActions ───────────────────────────────────────────────────────────────
