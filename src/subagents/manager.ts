@@ -66,6 +66,19 @@ const SUBAGENT_ITERATION_MULTIPLIER = 3;
 
 const SOURCE = 'sub-agent-manager';
 
+/**
+ * How sub-agent completions are announced (env ETA_SUBAGENT_ANNOUNCE):
+ *  - 'wake' (default): submit into the parent session so the parent agent runs
+ *     a turn on the result; raw channel post only as fallback.
+ *  - 'post': legacy — raw silent post to the parent's channel, no wake.
+ *  - 'both': wake the parent AND post the raw result.
+ */
+type AnnounceMode = 'wake' | 'post' | 'both';
+function announceMode(): AnnounceMode {
+  const v = (process.env.ETA_SUBAGENT_ANNOUNCE ?? '').toLowerCase();
+  return v === 'post' || v === 'both' ? v : 'wake';
+}
+
 // ─── SubAgentManager ──────────────────────────────────────────────────────────
 
 export class SubAgentManager {
@@ -595,12 +608,11 @@ export class SubAgentManager {
   // ─── Private: announceToParent ───────────────────────────────────────────────
 
   /**
-   * Send a completion message to the parent session via the event bus.
+   * Announce a finished sub-agent to its parent.
    *
-   * Uses parseSessionKey() to extract channel and target from the parent
-   * session key, supporting all known formats.
-   *
-   * Falls back to session injection if bus delivery fails.
+   * Default: wake the parent agent (executor operation in the parent session)
+   * so it reviews the result. Falls back to a raw channel post, then to
+   * silent session injection. See AnnounceMode.
    */
   private async announceToParent(run: SubAgentRun): Promise<void> {
     let content: string;
@@ -631,6 +643,73 @@ export class SubAgentManager {
         return;
     }
 
+    const mode = announceMode();
+
+    // Primary path: wake the parent agent with a real turn so it can review
+    // the result before anything reaches the human. Falls back to the raw
+    // channel post if the parent can't be woken (no executor, no session).
+    if (mode !== 'post' && this.tryWakeParent(run, content, icon)) {
+      if (mode === 'both') await this.postToChannel(run, content, icon);
+      return;
+    }
+    await this.postToChannel(run, content, icon);
+  }
+
+  /**
+   * Submit the completion into the parent session as an operation, so the
+   * parent agent actually runs inference on it (same path the scheduler's
+   * systemEvent jobs use). Fire-and-forget: the sub-agent lifecycle must not
+   * block on the parent's turn. Returns false if waking isn't possible, in
+   * which case the caller falls back to the raw channel post.
+   */
+  private tryWakeParent(run: SubAgentRun, content: string, icon: string): boolean {
+    if (!this.executor) return false;
+    let hasSession = false;
+    try {
+      hasSession = this.sessionManager.getHistory(run.parentSessionKey).length > 0;
+    } catch { hasSession = false; }
+    if (!hasSession) return false;
+
+    const parsed = parseSessionKey(run.parentSessionKey);
+    const delivery = parsed.channel && parsed.target
+      ? { mode: 'channel' as const, channel: parsed.channel, target: parsed.target }
+      : { mode: 'none' as const };
+
+    const message =
+      `[sub-agent ${run.status}] ${icon} ${content}\n\n` +
+      `(runId ${run.runId}, session ${run.sessionKey}. This is an automatic completion ` +
+      `notice; the human has not seen the raw result. Review it and report — ` +
+      `reply HEARTBEAT_OK only if nothing needs saying.)`;
+
+    this.executor.submit({
+      source: 'subagent',
+      label: `subagent-announce:${run.label}`,
+      session: { mode: 'existing', key: run.parentSessionKey },
+      message,
+      priority: OperationPriority.SUBAGENT_SPAWN,
+      delivery,
+      streaming: false,
+      cleanup: { mode: 'keep' },
+      metadata: { subagentRunId: run.runId, subagentAnnounce: true },
+    }).then(
+      (res) => {
+        if (res.status !== 'complete') {
+          console.warn(`[${SOURCE}] parent wake for ${run.runId} ended '${res.status}' — posting raw result`);
+          return this.postToChannel(run, content, icon);
+        }
+      },
+      (err) => {
+        console.warn(`[${SOURCE}] parent wake for ${run.runId} failed — posting raw result:`, err);
+        return this.postToChannel(run, content, icon);
+      },
+    ).catch(() => { /* postToChannel already falls back internally */ });
+
+    console.log(`[${SOURCE}] waking parent ${run.parentSessionKey} with sub-agent ${run.runId} result`);
+    return true;
+  }
+
+  /** Legacy path: post the raw result to the parent's channel (does not wake the agent). */
+  private async postToChannel(run: SubAgentRun, content: string, icon: string): Promise<void> {
     try {
       const parsed = parseSessionKey(run.parentSessionKey);
 

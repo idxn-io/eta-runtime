@@ -244,6 +244,65 @@ describe('SubAgentManager', () => {
       expect(announcement.content).toContain('Announce test');
     });
 
+    describe('parent wake on completion', () => {
+      async function setup(opts: { parentFails?: boolean; env?: string } = {}) {
+        if (opts.env) process.env.ETA_SUBAGENT_ANNOUNCE = opts.env;
+        else delete process.env.ETA_SUBAGENT_ANNOUNCE;
+        const parentKey = 'main:telegram:777';
+        const executor = makeMockExecutor(async (desc) => {
+          const key = (desc.session as any).key ?? 'x';
+          if (key === parentKey && opts.parentFails) throw new Error('parent busy');
+          return { operationId: 'op', sessionKey: key, response: 'Sub-agent task complete.', status: 'complete' as const, durationMs: 1 };
+        });
+        const sessionManager = makeMockSessionManager();
+        sessionManager.addMessage(parentKey, { role: 'system', content: 'parent' } as any);
+        const { manager, bus } = makeManager({ executor, sessionManager });
+        const sent: any[] = [];
+        const { MessageSendEvent: MSE } = await import('../../core/event-types.js');
+        bus.subscribe(MSE, (e: any) => { sent.push(e); });
+        const { runId } = await manager.spawn({ label: 'Wake test', task: 'Do it.', parentSessionKey: parentKey });
+        await vi.waitFor(() => expect(manager.get(runId)?.status).not.toBe('running'), { timeout: 5000 });
+        await new Promise((r) => setTimeout(r, 10));
+        const parentCalls = (executor.submit as any).mock.calls
+          .map((c: any[]) => c[0]).filter((d: any) => d.session?.key === parentKey);
+        return { parentCalls, sent, runId };
+      }
+
+      it('submits the result into the existing parent session instead of a raw post', async () => {
+        const { parentCalls, sent, runId } = await setup();
+        expect(parentCalls).toHaveLength(1);
+        const d = parentCalls[0];
+        expect(d.session).toEqual({ mode: 'existing', key: 'main:telegram:777' });
+        expect(d.source).toBe('subagent');
+        expect(d.delivery).toEqual({ mode: 'channel', channel: 'telegram', target: '777' });
+        expect(d.message).toContain('Wake test');
+        expect(d.message).toContain(runId);
+        expect(d.metadata.subagentAnnounce).toBe(true);
+        expect(sent).toHaveLength(0);
+      });
+
+      it('falls back to the raw channel post when the parent wake fails', async () => {
+        const { parentCalls, sent } = await setup({ parentFails: true });
+        expect(parentCalls).toHaveLength(1);
+        await vi.waitFor(() => expect(sent).toHaveLength(1));
+        expect(sent[0].content).toContain('Wake test');
+      });
+
+      it("ETA_SUBAGENT_ANNOUNCE=post keeps the legacy raw post and doesn't wake", async () => {
+        const { parentCalls, sent } = await setup({ env: 'post' });
+        expect(parentCalls).toHaveLength(0);
+        expect(sent).toHaveLength(1);
+        delete process.env.ETA_SUBAGENT_ANNOUNCE;
+      });
+
+      it('ETA_SUBAGENT_ANNOUNCE=both wakes and posts', async () => {
+        const { parentCalls, sent } = await setup({ env: 'both' });
+        expect(parentCalls).toHaveLength(1);
+        expect(sent).toHaveLength(1);
+        delete process.env.ETA_SUBAGENT_ANNOUNCE;
+      });
+    });
+
     it('injects system prompt into sub-agent session', async () => {
       const sessionManager = makeMockSessionManager();
       const contextBuilder = makeMockContextBuilder();
