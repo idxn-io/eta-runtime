@@ -225,7 +225,7 @@ export interface EtaConfig {
     thinking: number;
     maxTokens: number;
     /** Effort level for adaptive thinking. When set, overrides numeric 'thinking'. */
-    effort?: 'low' | 'medium' | 'high' | 'max';
+    effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
     /** Per-mode lease override */
     lease?: { type: 'turns'; turns: number };
   }>;

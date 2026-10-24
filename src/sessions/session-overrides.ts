@@ -51,7 +51,7 @@ export interface ThinkingConfig {
   /** Thinking API mode — 'adaptive' for effort-based, 'extended' for budget-based */
   mode?: 'extended' | 'adaptive';
   /** Effort level for adaptive thinking (ignored in extended mode) */
-  effort?: 'low' | 'medium' | 'high' | 'max';
+  effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 }
 
 /** Configuration values that can be overridden per-session */

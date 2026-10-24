@@ -108,7 +108,7 @@ export interface OperationDescriptor {
     enabled: boolean;
     budgetTokens: number;
     mode?: 'extended' | 'adaptive';
-    effort?: 'low' | 'medium' | 'high' | 'max';
+    effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max';
   };
 
   /** Max output tokens override */

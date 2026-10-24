@@ -165,7 +165,7 @@ export class InferenceLoop {
     /** AbortSignal for cancelling in-flight API streams (group chat restart) */
     abortSignal?: AbortSignal,
     /** Extended/adaptive thinking configuration */
-    thinking?: { enabled: boolean; budgetTokens: number; mode?: 'extended' | 'adaptive'; effort?: 'low' | 'medium' | 'high' | 'max' },
+    thinking?: { enabled: boolean; budgetTokens: number; mode?: 'extended' | 'adaptive'; effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' },
     /** Max output tokens override */
     maxTokens?: number,
   ): Promise<string> {

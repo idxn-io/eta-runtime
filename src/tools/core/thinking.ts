@@ -36,8 +36,8 @@ import { MessageSendEvent } from '../../core/event-types.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-type Effort = 'low' | 'medium' | 'high' | 'max';
-const VALID_EFFORTS: readonly Effort[] = ['low', 'medium', 'high', 'max'] as const;
+type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+const VALID_EFFORTS: readonly Effort[] = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 
 interface PendingApproval {
   resolve: (approved: boolean) => void;
@@ -180,7 +180,7 @@ export function createThinkingTool(deps: ThinkingToolDeps): ToolDefinition {
       properties: {
         effort: {
           type: 'string',
-          enum: ['low', 'medium', 'high', 'max'],
+          enum: ['low', 'medium', 'high', 'xhigh', 'max'],
           description:
             'Effort level. low=short reasoning, medium=default, high=deep, ' +
             'max=exhaustive (requires approval).',

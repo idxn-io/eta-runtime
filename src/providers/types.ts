@@ -67,7 +67,7 @@ export interface SystemPromptTier {
 }
 
 /** Effort level for adaptive thinking (Claude 4.7+) */
-export type ThinkingEffort = 'low' | 'medium' | 'high' | 'max';
+export type ThinkingEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 /** Thinking API mode — 'extended' uses budget_tokens, 'adaptive' uses effort levels */
 export type ThinkingMode = 'extended' | 'adaptive';
