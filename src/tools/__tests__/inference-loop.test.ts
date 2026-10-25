@@ -276,6 +276,50 @@ describe('InferenceLoop', () => {
     expect(toolDef.handler).toHaveBeenCalledTimes(1);
   });
 
+  it('nudges and continues when the model ends empty right after tool use', async () => {
+    const toolDef = makeSimpleToolDef('get_time', { time: '12:00' });
+    const registry = new ToolRegistry();
+    registry.register(toolDef);
+    const history: SessionMessage[] = [];
+    const sessionManager = makeMockSessionManager(history);
+    const router = makeMockRouter([
+      makeInferenceResult({ content: '', stopReason: 'tool_use', toolCalls: [{ id: 'tc-1', name: 'get_time', arguments: {} }] }),
+      makeInferenceResult({ content: '', toolCalls: undefined }),
+      makeInferenceResult({ content: 'Real answer', toolCalls: undefined }),
+    ]);
+    const result = await loop.run('test-session', 'test-model', sessionManager as unknown as SessionManager,
+      router as unknown as ModelRouter, registry, makeContext(bus));
+    expect(result).toBe('Real answer');
+    expect(router.route).toHaveBeenCalledTimes(3);
+    expect(history.some((m) => m.role === 'user' && String(m.content).includes('last reply was empty'))).toBe(true);
+  });
+
+  it('gives up nudging after the bound and returns empty', async () => {
+    const toolDef = makeSimpleToolDef('get_time', { time: '12:00' });
+    const registry = new ToolRegistry();
+    registry.register(toolDef);
+    const sessionManager = makeMockSessionManager();
+    const router = makeMockRouter([
+      makeInferenceResult({ content: '', stopReason: 'tool_use', toolCalls: [{ id: 'tc-1', name: 'get_time', arguments: {} }] }),
+      makeInferenceResult({ content: '', toolCalls: undefined }),
+      makeInferenceResult({ content: '', toolCalls: undefined }),
+      makeInferenceResult({ content: '', toolCalls: undefined }),
+    ]);
+    const result = await loop.run('test-session', 'test-model', sessionManager as unknown as SessionManager,
+      router as unknown as ModelRouter, registry, makeContext(bus));
+    expect(result).toBe('');
+    expect(router.route).toHaveBeenCalledTimes(4);
+  });
+
+  it('does not nudge an empty reply on the first iteration', async () => {
+    const sessionManager = makeMockSessionManager();
+    const router = makeMockRouter([makeInferenceResult({ content: '', toolCalls: undefined })]);
+    const result = await loop.run('test-session', 'test-model', sessionManager as unknown as SessionManager,
+      router as unknown as ModelRouter, new ToolRegistry(), makeContext(bus));
+    expect(result).toBe('');
+    expect(router.route).toHaveBeenCalledTimes(1);
+  });
+
   // ── Multiple tool calls ────────────────────────────────────────────────────
 
   it('executes all tool calls from a single response before resubmitting', async () => {

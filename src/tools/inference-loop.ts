@@ -38,6 +38,8 @@ import { ToolRegistry } from './registry.js';
 import type { ToolContext } from './types.js';
 
 const DEFAULT_MAX_ITERATIONS = 50;
+/** Max times an empty end-of-turn (after tool use) is nudged before accepting it. */
+const MAX_EMPTY_NUDGES = 2;
 const DEFAULT_CEILING_MAX_ITERATIONS = 5;
 const SOURCE = 'inference-loop';
 
@@ -179,6 +181,7 @@ export class InferenceLoop {
     const bus = context.bus;
     let iteration = 0;
     let iterationBudget = maxIterations;
+    let emptyNudges = 0;
 
     while (iteration < iterationBudget) {
       // ── 0. Cancellation check (between tool-call iterations) ───────────────
@@ -375,6 +378,23 @@ export class InferenceLoop {
       // ── 5. Check for tool calls ────────────────────────────────────────────
 
       if (!result.toolCalls || result.toolCalls.length === 0) {
+        // Empty end-of-turn right after tool results is not a real completion:
+        // the model stalled. Nudge it to continue (bounded) instead of
+        // returning '' and letting callers count it as done.
+        if (
+          (!result.content || result.content.trim() === '') &&
+          emptyNudges < MAX_EMPTY_NUDGES &&
+          iteration > 0
+        ) {
+          emptyNudges++;
+          sessionManager.addMessage(sessionKey, {
+            role: 'user',
+            content:
+              '[runtime] Your last reply was empty. Continue the task from where you left off; ' +
+              'if it is finished, write the final summary.',
+          });
+          continue;
+        }
         // No tool calls → model is done
         return result.content;
       }
