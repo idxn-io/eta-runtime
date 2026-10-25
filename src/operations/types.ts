@@ -97,6 +97,15 @@ export interface OperationDescriptor {
    *  (caller is responsible for adding messages to the session beforehand). */
   message?: string | MessageContent;
 
+  /**
+   * Called when the operation STARTS executing (after session setup), to add
+   * the caller's messages to history. Use this instead of appending before
+   * submit(): a message appended early is visible to whatever op is already
+   * running in the session, which may answer it, leaving this op with nothing
+   * to answer (Anthropic then rejects the request as assistant prefill).
+   */
+  prepareMessages?: () => void | Promise<void>;
+
   /** Model override (falls back to agent config default) */
   model?: string;
 
@@ -191,6 +200,12 @@ export interface OperationResult {
 
   /** Error message if status is 'error' */
   error?: string;
+
+  /**
+   * True when the op was skipped without calling the model because history
+   * already ended with a final assistant reply (nothing new to answer).
+   */
+  skipped?: boolean;
 
   /** Duration in milliseconds */
   durationMs?: number;

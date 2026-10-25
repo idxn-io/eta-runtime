@@ -171,6 +171,98 @@ describe('OperationExecutor', () => {
     );
   });
 
+  // ── Nothing-to-answer guard / prepareMessages ──────────────────────────
+
+  test('skips without calling the model when history ends with an assistant reply', async () => {
+    sessionManager._seed('main:test:guard', [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'question' },
+      { role: 'assistant', content: 'already answered' },
+    ]);
+    const result = await executor.submit(
+      makeDescriptor({ session: { mode: 'existing', key: 'main:test:guard' }, message: undefined }),
+    );
+    expect(result.status).toBe('complete');
+    expect(result.skipped).toBe(true);
+    expect(result.response).toBe('');
+    expect(modelRouter.route).not.toHaveBeenCalled();
+  });
+
+  test('does not skip when the last assistant message has pending tool calls', async () => {
+    sessionManager._seed('main:test:guard2', [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'question' },
+      { role: 'assistant', content: '', toolCalls: [{ id: 't1', name: 'x', arguments: {} }] },
+    ]);
+    const result = await executor.submit(
+      makeDescriptor({ session: { mode: 'existing', key: 'main:test:guard2' }, message: undefined }),
+    );
+    expect(result.skipped).toBeUndefined();
+    expect(modelRouter.route).toHaveBeenCalled();
+  });
+
+  test('prepareMessages appends at op start and the op then runs normally', async () => {
+    sessionManager._seed('main:test:prep', [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'q1' },
+      { role: 'assistant', content: 'a1' },
+    ]);
+    const prepare = vi.fn(() => {
+      sessionManager.addMessage('main:test:prep', { role: 'user', content: 'q2' });
+    });
+    const result = await executor.submit(
+      makeDescriptor({
+        session: { mode: 'existing', key: 'main:test:prep' },
+        message: undefined,
+        prepareMessages: prepare,
+      }),
+    );
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(result.skipped).toBeUndefined();
+    expect(result.response).toBe('test response');
+    expect(modelRouter.route).toHaveBeenCalledTimes(1);
+  });
+
+  test('prepareMessages of a queued op is not visible to the op running before it', async () => {
+    // First op is running (slow model); second op is queued for the same session.
+    // The second op's message must not be in history while the first op runs.
+    sessionManager._seed('main:test:order', [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'first' },
+    ]);
+    const seenByFirst: string[][] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let call = 0;
+    (modelRouter.route as any).mockImplementation(async () => {
+      call++;
+      if (call === 1) {
+        await gate;
+        seenByFirst.push(
+          sessionManager.getHistory('main:test:order').filter((m: any) => m.role === 'user').map((m: any) => String(m.content)),
+        );
+      }
+      return { content: `reply-${call}`, model: 'test-model', usage: { inputTokens: 1, outputTokens: 1 } };
+    });
+    const p1 = executor.submit(
+      makeDescriptor({ session: { mode: 'existing', key: 'main:test:order' }, message: undefined }),
+    );
+    const p2 = executor.submit(
+      makeDescriptor({
+        session: { mode: 'existing', key: 'main:test:order' },
+        message: undefined,
+        prepareMessages: () => sessionManager.addMessage('main:test:order', { role: 'user', content: 'second' }),
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    release();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(seenByFirst[0]).toEqual(['first']);
+    expect(r1.response).toBe('reply-1');
+    expect(r2.skipped).toBeUndefined();
+    expect(r2.response).toBe('reply-2');
+  });
+
   test('user message is injected after system prompt', async () => {
     await executor.submit(makeDescriptor({ message: 'my task message' }));
 

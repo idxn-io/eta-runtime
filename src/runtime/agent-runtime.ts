@@ -772,11 +772,18 @@ export class AgentRuntime {
 
     // ── 3. Add user message ──────────────────────────────────────────────
     // buildUserContent returns string for text-only, ContentPart[] for images, async for voice
+    // Build now (voice transcription etc. can run while queued), but append
+    // only when our op actually starts. Appending before submit() made the
+    // message visible to an op already running in this session (e.g. a
+    // sub-agent announce), which could answer it — leaving this op with an
+    // assistant-terminated history and a 400 "prefill" error.
     const userContent = await this.buildUserContent(event);
-    this.sessionManager.addMessage(sessionKey, {
-      role: 'user',
-      content: userContent,
-    });
+    const appendUserMessage = () => {
+      this.sessionManager.addMessage(sessionKey, {
+        role: 'user',
+        content: userContent,
+      });
+    };
 
     // ── 4. Get the inference component from session state ──────────────────
     const inference = this.sessionState.get(sessionKey).inference;
@@ -784,14 +791,15 @@ export class AgentRuntime {
 
     try {
       // ── 5. Submit to executor ──────────────────────────────────────────
-      // No message — we already added the user message above.
+      // The user message is appended via prepareMessages when the op starts.
       // The executor handles: tiered system prompts, overhead measurement,
       // compaction, repair, context ceiling, and the inference loop.
       const result = await this.executor.submit({
         source: 'channel',
         label: `dm:${channel}:${userId}`,
         session: { mode: 'existing', key: sessionKey },
-        // No message — already added to session
+        // No message field — appended by prepareMessages when the op starts
+        prepareMessages: appendUserMessage,
         priority: OperationPriority.INTERACTIVE,
         delivery: { mode: 'return' },
         streaming: true,

@@ -377,8 +377,44 @@ export class OperationExecutor {
         });
       }
 
+      if (operation.prepareMessages) {
+        await operation.prepareMessages();
+      }
+
       // ── 5. Pre-inference repair ───────────────────────────────────────
       this.repairSession(sessionKey);
+
+      // ── 5b. Nothing-to-answer guard ───────────────────────────────────
+      // If history ends with a final assistant reply (no pending tool calls),
+      // there is no user turn to answer — e.g. an earlier op in this session
+      // already answered the message this op was queued for. Calling the
+      // model now would send an assistant-terminated conversation, which
+      // Anthropic rejects as prefill (400). Skip quietly.
+      {
+        const history = this.sessionManager.getHistory(sessionKey);
+        const last = history[history.length - 1];
+        if (
+          last &&
+          last.role === 'assistant' &&
+          !(last.toolCalls && last.toolCalls.length > 0)
+        ) {
+          const durationMs = Date.now() - startTime;
+          console.log(
+            `[${SOURCE}] op:${operation.id.slice(0, 8)} skipped — history already ends with an ` +
+              `assistant reply (nothing new to answer)`,
+          );
+          const skippedResult: OperationResult = {
+            operationId: operation.id,
+            sessionKey,
+            response: '',
+            status: 'complete',
+            durationMs,
+            skipped: true,
+          };
+          this.bus.emitSync(new OperationCompleteEvent(operation, skippedResult));
+          return skippedResult;
+        }
+      }
 
       // ── 6. Compact if needed ──────────────────────────────────────────
       if (this.sessionManager.shouldCompact(sessionKey)) {

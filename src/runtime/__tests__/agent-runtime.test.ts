@@ -103,7 +103,10 @@ function makeMockExecutor(
   submitImpl?: (desc: OperationDescriptor) => Promise<OperationResult>,
 ): OperationExecutor {
   const defaultSubmit = vi.fn().mockImplementation(
-    async (desc: OperationDescriptor): Promise<OperationResult> => ({
+    async (desc: OperationDescriptor): Promise<OperationResult> => {
+      // Mirror the real executor: run prepareMessages when the op starts.
+      await desc.prepareMessages?.();
+      return {
       operationId: 'op-' + Math.random().toString(36).slice(2, 8),
       sessionKey: typeof desc.session === 'object' && 'key' in desc.session
         ? desc.session.key
@@ -111,11 +114,17 @@ function makeMockExecutor(
       response,
       status: 'complete' as const,
       durationMs: 50,
-    }),
+      };
+    },
   );
 
   return {
-    submit: submitImpl ? vi.fn().mockImplementation(submitImpl) : defaultSubmit,
+    submit: submitImpl
+      ? vi.fn().mockImplementation(async (desc: OperationDescriptor) => {
+          await desc.prepareMessages?.();
+          return submitImpl(desc);
+        })
+      : defaultSubmit,
     submitChain: vi.fn(),
     shutdown: vi.fn(),
   } as unknown as OperationExecutor;
