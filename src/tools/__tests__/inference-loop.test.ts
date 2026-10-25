@@ -311,6 +311,45 @@ describe('InferenceLoop', () => {
     expect(router.route).toHaveBeenCalledTimes(4);
   });
 
+  it('nudges with a max_tokens-specific message when an empty reply was truncated', async () => {
+    const toolDef = makeSimpleToolDef('get_time', { time: '12:00' });
+    const registry = new ToolRegistry();
+    registry.register(toolDef);
+    const history: SessionMessage[] = [];
+    const sessionManager = makeMockSessionManager(history);
+    const router = makeMockRouter([
+      makeInferenceResult({ content: '', stopReason: 'tool_use', toolCalls: [{ id: 'tc-1', name: 'get_time', arguments: {} }] }),
+      makeInferenceResult({ content: '', stopReason: 'max_tokens', toolCalls: undefined }),
+      makeInferenceResult({ content: '', stopReason: 'max_tokens', toolCalls: undefined }),
+      makeInferenceResult({ content: '', stopReason: 'max_tokens', toolCalls: undefined }),
+      makeInferenceResult({ content: 'Done', toolCalls: undefined }),
+    ]);
+    const result = await loop.run('test-session', 'test-model', sessionManager as unknown as SessionManager,
+      router as unknown as ModelRouter, registry, makeContext(bus));
+    expect(result).toBe('Done');
+    expect(router.route).toHaveBeenCalledTimes(5);
+    expect(history.filter((m) => m.role === 'user' && String(m.content).includes('output-token limit')).length).toBe(3);
+    expect(history.some((m) => m.role === 'user' && String(m.content).includes('last reply was empty'))).toBe(false);
+  });
+
+  it('bounds max_tokens nudges, then falls through to the plain empty nudges', async () => {
+    const toolDef = makeSimpleToolDef('get_time', { time: '12:00' });
+    const registry = new ToolRegistry();
+    registry.register(toolDef);
+    const sessionManager = makeMockSessionManager();
+    const empties = Array.from({ length: 10 }, () =>
+      makeInferenceResult({ content: '', stopReason: 'max_tokens', toolCalls: undefined }));
+    const router = makeMockRouter([
+      makeInferenceResult({ content: '', stopReason: 'tool_use', toolCalls: [{ id: 'tc-1', name: 'get_time', arguments: {} }] }),
+      ...empties,
+    ]);
+    const result = await loop.run('test-session', 'test-model', sessionManager as unknown as SessionManager,
+      router as unknown as ModelRouter, registry, makeContext(bus));
+    expect(result).toBe('');
+    // 1 tool turn + 4 max_tokens nudges + 2 plain nudges + final accepted empty
+    expect(router.route).toHaveBeenCalledTimes(8);
+  });
+
   it('does not nudge an empty reply on the first iteration', async () => {
     const sessionManager = makeMockSessionManager();
     const router = makeMockRouter([makeInferenceResult({ content: '', toolCalls: undefined })]);

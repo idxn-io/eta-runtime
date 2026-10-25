@@ -479,6 +479,7 @@ export class AnthropicProvider implements LLMProvider {
     // Track if we're in a thinking block (don't emit thinking deltas to user)
     let inThinkingBlock = false;
     let thinkingContent = '';
+    let streamStopReason: string | null | undefined;
 
     for await (const event of stream) {
       // Capture usage from message-level events
@@ -495,6 +496,8 @@ export class AnthropicProvider implements LLMProvider {
         if (u) {
           streamOutputTokens += u.output_tokens ?? 0;
         }
+        const sr = (event as any).delta?.stop_reason as string | null | undefined;
+        if (sr) streamStopReason = sr;
       }
 
       if (event.type === 'content_block_start') {
@@ -559,6 +562,7 @@ export class AnthropicProvider implements LLMProvider {
       delta: '',
       done: true,
       thinking: thinkingContent || undefined,
+      stopReason: mapStopReason(streamStopReason),
       usage: {
         inputTokens: streamInputTokens,
         outputTokens: streamOutputTokens,

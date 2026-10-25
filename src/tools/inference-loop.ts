@@ -40,6 +40,7 @@ import type { ToolContext } from './types.js';
 const DEFAULT_MAX_ITERATIONS = 50;
 /** Max times an empty end-of-turn (after tool use) is nudged before accepting it. */
 const MAX_EMPTY_NUDGES = 2;
+const MAX_TOKEN_NUDGES = 4;
 const DEFAULT_CEILING_MAX_ITERATIONS = 5;
 const SOURCE = 'inference-loop';
 
@@ -182,6 +183,7 @@ export class InferenceLoop {
     let iteration = 0;
     let iterationBudget = maxIterations;
     let emptyNudges = 0;
+    let maxTokenNudges = 0;
 
     while (iteration < iterationBudget) {
       // ── 0. Cancellation check (between tool-call iterations) ───────────────
@@ -381,12 +383,25 @@ export class InferenceLoop {
         // Empty end-of-turn right after tool results is not a real completion:
         // the model stalled. Nudge it to continue (bounded) instead of
         // returning '' and letting callers count it as done.
-        if (
-          (!result.content || result.content.trim() === '') &&
-          emptyNudges < MAX_EMPTY_NUDGES &&
-          iteration > 0
-        ) {
+        const isEmpty = !result.content || result.content.trim() === '';
+        // Output budget exhausted (usually by thinking) with nothing emitted:
+        // this is a truncation, not a completion. Tell the model why so it
+        // can split the work, and allow more retries than a plain stall.
+        if (isEmpty && result.stopReason === 'max_tokens' && maxTokenNudges < MAX_TOKEN_NUDGES) {
+          maxTokenNudges++;
+          console.warn(`[inference-loop] ${sessionKey}: empty reply hit max_tokens (nudge ${maxTokenNudges}/${MAX_TOKEN_NUDGES})`);
+          sessionManager.addMessage(sessionKey, {
+            role: 'user',
+            content:
+              '[runtime] Your last reply hit the output-token limit before producing anything ' +
+              '(likely spent on thinking). Think less per turn and split large outputs: write big ' +
+              'files in several smaller tool calls. Continue the task from where you left off.',
+          });
+          continue;
+        }
+        if (isEmpty && emptyNudges < MAX_EMPTY_NUDGES && iteration > 0) {
           emptyNudges++;
+          console.warn(`[inference-loop] ${sessionKey}: empty end-of-turn (stop=${result.stopReason}) (nudge ${emptyNudges}/${MAX_EMPTY_NUDGES})`);
           sessionManager.addMessage(sessionKey, {
             role: 'user',
             content:
@@ -656,12 +671,14 @@ export class InferenceLoop {
     let accumulatedText = '';
     const completedToolCalls: ToolCall[] = [];
     let finalUsage: InferenceResult['usage'] | undefined;
+    let finalStop: InferenceResult['stopReason'] | undefined;
 
     for await (const chunk of router.routeStream(request)) {
       if (chunk.done) {
         if (chunk.usage) {
           finalUsage = chunk.usage;
         }
+        finalStop = chunk.stopReason;
         break;
       }
 
@@ -694,7 +711,8 @@ export class InferenceLoop {
         outputTokens: Math.ceil(accumulatedText.length / 4),
       },
       model: request.model,
-      stopReason: completedToolCalls.length > 0 ? 'tool_use' : 'end',
+      stopReason:
+        completedToolCalls.length > 0 ? 'tool_use' : finalStop === 'max_tokens' ? 'max_tokens' : 'end',
     };
   }
 }

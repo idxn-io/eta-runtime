@@ -157,6 +157,8 @@ export interface InferenceChunk {
   done: boolean;
   /** Extended thinking content — only present on final chunk if thinking was enabled */
   thinking?: string;
+  /** Why the model stopped — only present on the final chunk (done=true) for providers that report it */
+  stopReason?: 'end' | 'tool_use' | 'max_tokens';
   /** Token usage — only present on the final chunk (done=true) for providers that report it */
   usage?: {
     inputTokens: number;
