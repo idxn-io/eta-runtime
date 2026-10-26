@@ -38,6 +38,18 @@ interface AliasEntry {
   thinkingMode?: 'adaptive' | 'extended';
 }
 
+/**
+ * Errors thrown client-side by the provider SDK before any request is sent
+ * (e.g. Anthropic SDK "Streaming is required for operations that may take
+ * longer than 10 minutes"). They describe a bad request shape, not model or
+ * provider unavailability, so downgrading to a fallback model hides the bug
+ * and silently degrades the session. Rethrow instead of falling back.
+ */
+export function isClientSideRequestError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes('Streaming is required for operations that may take longer than 10 minutes');
+}
+
 /** Fallback event info — exposed for system prompt injection */
 export interface FallbackInfo {
   requested: string;
@@ -165,6 +177,7 @@ export class ModelRouter {
       this.lastFallback = null;
       return result;
     } catch (primaryError) {
+      if (isClientSideRequestError(primaryError)) throw primaryError;
       // Attempt fallbacks if configured
       const fallbacks = this.fallbackChains.get(request.model) ?? [];
       for (const fallbackAlias of fallbacks) {
@@ -223,6 +236,7 @@ export class ModelRouter {
       // Primary succeeded — clear any previous fallback state
       this.lastFallback = null;
     } catch (primaryError) {
+      if (isClientSideRequestError(primaryError)) throw primaryError;
       // Attempt fallbacks
       const fallbacks = this.fallbackChains.get(request.model) ?? [];
       for (const fallbackAlias of fallbacks) {

@@ -332,10 +332,19 @@ export class AnthropicProvider implements LLMProvider {
           }
         }
 
-        const response = await this.client.messages.create(
-          createParams,
-          request.signal ? { signal: request.signal } : undefined,
-        );
+        // Use the streaming transport and accumulate to a final Message.
+        // The SDK refuses non-streaming messages.create() client-side when
+        // max_tokens implies a >10 minute request (max_tokens > ~21333, or
+        // > 8192 on some Opus 4 ids) — "Streaming is required for operations
+        // that may take longer than 10 minutes". messages.stream().finalMessage()
+        // returns the identical Message shape (usage, tool_use, thinking blocks)
+        // and has no such limit. Errors surface as the same APIError subclasses.
+        const response = await this.client.messages
+          .stream(
+            createParams,
+            request.signal ? { signal: request.signal } : undefined,
+          )
+          .finalMessage();
 
         // Extract cache stats — Anthropic returns these but they're not in the TS types yet
         const rawUsage = response.usage as unknown as Record<string, number>;

@@ -192,6 +192,24 @@ describe('ModelRouter — fallback chain', () => {
     ).rejects.toThrow('primary error');
   });
 
+  it('does NOT fall back on the SDK client-side "Streaming is required" error', async () => {
+    const router = new ModelRouter();
+    const err = new Error(
+      'Streaming is required for operations that may take longer than 10 minutes. See https://github.com/anthropics/anthropic-sdk-typescript#long-requests for more details',
+    );
+    const primary = makeMockProvider('anthropic', { sendMessage: vi.fn().mockRejectedValue(err) });
+    const fallback = makeMockProvider('openai-compat');
+    router.registerProvider(primary);
+    router.registerProvider(fallback);
+    router.registerAlias('big', 'claude-opus-x', 'anthropic');
+    router.registerAlias('small', 'gpt-4o-mini', 'openai-compat');
+    router.setFallbacks('big', ['small']);
+
+    await expect(router.route({ messages: [], model: 'big' })).rejects.toThrow('Streaming is required');
+    expect(fallback.sendMessage).not.toHaveBeenCalled();
+    expect(router.getLastFallback()).toBeNull();
+  });
+
   it('succeeds without fallback chain on primary success', async () => {
     const router = new ModelRouter();
     const provider = makeMockProvider('anthropic');

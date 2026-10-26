@@ -24,7 +24,7 @@ import type { ContentPart } from '../../core/index.js';
 
 // ─── Mock SDK helpers ─────────────────────────────────────────────────────────
 
-// We intercept client.messages.create / client.chat.completions.create to
+// We intercept client.messages.stream / client.chat.completions.create to
 // capture the messages array that was built by the provider's internal converter.
 
 function makeAnthropicResponse(text: string) {
@@ -67,13 +67,14 @@ describe('AnthropicProvider — ContentPart[] support', () => {
     capturedMessages = [];
     provider = new AnthropicProvider('test-key');
 
-    // Intercept the Anthropic SDK call to capture the messages argument
+    // Intercept the Anthropic SDK call to capture the messages argument.
+    // sendMessage uses messages.stream(...).finalMessage() (streaming transport).
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    vi.spyOn((provider as any).client.messages, 'create').mockImplementation(
-      async (...args: unknown[]) => {
+    vi.spyOn((provider as any).client.messages, 'stream').mockImplementation(
+      (...args: unknown[]) => {
         const params = args[0] as Record<string, unknown>;
         capturedMessages = params['messages'] as unknown[];
-        return makeAnthropicResponse('ok');
+        return { finalMessage: async () => makeAnthropicResponse('ok') };
       },
     );
   });
