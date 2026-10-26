@@ -13,7 +13,22 @@
  */
 
 const DEFAULT_BASE_URL = 'http://127.0.0.1:9322';
-const TRANSCRIBE_TIMEOUT_MS = 60_000; // 60s — model may cold-start on first request
+/**
+ * Transcription runs on CPU and scales with audio length (observed: 204 KB
+ * took 66 s, 655 KB took 97 s). A flat 60 s timeout aborted both even though
+ * the service finished. Scale the budget with size: 120 s base + 0.5 s per KB,
+ * capped at 15 min.
+ */
+const TRANSCRIBE_BASE_TIMEOUT_MS = 120_000;
+const TRANSCRIBE_MS_PER_KB = 500;
+const TRANSCRIBE_MAX_TIMEOUT_MS = 15 * 60_000;
+
+export function transcribeTimeoutMs(bytes: number): number {
+  return Math.min(
+    TRANSCRIBE_MAX_TIMEOUT_MS,
+    TRANSCRIBE_BASE_TIMEOUT_MS + Math.ceil(bytes / 1024) * TRANSCRIBE_MS_PER_KB,
+  );
+}
 
 export class WhisperServiceClient {
   private readonly baseUrl: string;
@@ -50,7 +65,11 @@ export class WhisperServiceClient {
    */
   async transcribe(audio: Buffer): Promise<string> {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), TRANSCRIBE_TIMEOUT_MS);
+    const timeoutMs = transcribeTimeoutMs(audio.length);
+    const timeout = setTimeout(
+      () => controller.abort(new Error(`whisper service timed out after ${Math.round(timeoutMs / 1000)}s`)),
+      timeoutMs,
+    );
 
     try {
       // Send raw binary body with Content-Type header.

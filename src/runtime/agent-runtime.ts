@@ -956,7 +956,22 @@ export class AgentRuntime {
     return history.length > 0;
   }
 
-  /**
+    /** Save audio whose transcription failed, so it can be retried later. */
+  private async saveFailedAudio(data: Buffer, mime: string): Promise<string> {
+    const fs = await import('node:fs/promises');
+    const dir = process.env.ETA_WORKSPACE
+      ? `${process.env.ETA_WORKSPACE}/temp_attachments/voice`
+      : '/tmp/eta_attachments/voice';
+    await fs.mkdir(dir, { recursive: true });
+    const ext = (mime.split('/')[1] ?? 'bin').split(';')[0];
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const filePath = `${dir}/voice_${stamp}.${ext}`;
+    await fs.writeFile(filePath, data);
+    console.log(`[${SOURCE}] saved failed voice audio to ${filePath}`);
+    return filePath;
+  }
+
+/**
    * Build the user message content from a MessageReceivedEvent.
    *
    * - No media: plain string (text only)
@@ -998,8 +1013,15 @@ export class AgentRuntime {
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           console.warn(`[${SOURCE}] voice transcription failed: ${msg}`);
+          // Persist the audio so the agent (or a human) can retry — previously
+          // a failed transcription discarded the only copy.
+          const savedPath = await this.saveFailedAudio(media.data, media.type).catch((e) => {
+            console.warn(`[${SOURCE}] could not save failed voice audio: ${e instanceof Error ? e.message : String(e)}`);
+            return undefined;
+          });
+          const where = savedPath ? `, audio saved to: ${savedPath}` : '';
           return timestampMessage(
-            `${event.content}\n[Voice message: ${media.data.length} bytes, ${media.type} — transcription failed]`.trim(),
+            `${event.content}\n[Voice message: ${media.data.length} bytes, ${media.type} — transcription failed (${msg})${where}]`.trim(),
             tz,
           );
         }
