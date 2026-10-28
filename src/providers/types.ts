@@ -139,12 +139,33 @@ export interface InferenceResult {
   /** The actual model identifier used (may differ from requested if aliased) */
   model: string;
   /** Why the model stopped generating */
-  stopReason: 'end' | 'tool_use' | 'max_tokens';
+  stopReason: StopReason;
+  /** Provider's raw stop reason string (e.g. 'end_turn', 'refusal'), for diagnostics */
+  rawStopReason?: string;
+  /** Diagnostics: provider message/request ids + content block types returned */
+  diag?: ResponseDiag;
   /**
    * Extended thinking content (hidden from user, logged for audit).
    * Only present when thinking was enabled in the request.
    */
   thinking?: string;
+}
+
+/**
+ * Canonical stop reasons. 'refusal' = provider safety classifier stopped the
+ * response (Anthropic stop_reason=refusal). 'other' = anything unrecognised;
+ * never silently fold unknown reasons into 'end'.
+ */
+export type StopReason = 'end' | 'tool_use' | 'max_tokens' | 'refusal' | 'pause_turn' | 'other';
+
+/** Per-response diagnostics for request logging */
+export interface ResponseDiag {
+  messageId?: string;
+  requestId?: string;
+  /** Content block types in order, e.g. ['thinking','text'] */
+  blockTypes?: string[];
+  thinkingChars?: number;
+  latencyMs?: number;
 }
 
 /** Single streaming chunk emitted from a provider during streaming inference */
@@ -158,7 +179,11 @@ export interface InferenceChunk {
   /** Extended thinking content — only present on final chunk if thinking was enabled */
   thinking?: string;
   /** Why the model stopped — only present on the final chunk (done=true) for providers that report it */
-  stopReason?: 'end' | 'tool_use' | 'max_tokens';
+  stopReason?: StopReason;
+  /** Provider's raw stop reason (final chunk only) */
+  rawStopReason?: string;
+  /** Diagnostics (final chunk only) */
+  diag?: ResponseDiag;
   /** Token usage — only present on the final chunk (done=true) for providers that report it */
   usage?: {
     inputTokens: number;

@@ -36,17 +36,27 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** Map from Anthropic stop_reason to our canonical stopReason */
+/** Map from Anthropic stop_reason to our canonical stopReason.
+ *  Unknown reasons map to 'other' — never fold them into 'end', or a
+ *  classifier refusal becomes indistinguishable from an empty end_turn. */
 function mapStopReason(reason: string | null | undefined): InferenceResult['stopReason'] {
   switch (reason) {
     case 'end_turn':
+    case 'stop_sequence':
       return 'end';
     case 'tool_use':
       return 'tool_use';
     case 'max_tokens':
       return 'max_tokens';
-    default:
+    case 'refusal':
+      return 'refusal';
+    case 'pause_turn':
+      return 'pause_turn';
+    case null:
+    case undefined:
       return 'end';
+    default:
+      return 'other';
   }
 }
 
@@ -339,12 +349,14 @@ export class AnthropicProvider implements LLMProvider {
         // that may take longer than 10 minutes". messages.stream().finalMessage()
         // returns the identical Message shape (usage, tool_use, thinking blocks)
         // and has no such limit. Errors surface as the same APIError subclasses.
-        const response = await this.client.messages
-          .stream(
-            createParams,
-            request.signal ? { signal: request.signal } : undefined,
-          )
-          .finalMessage();
+        const t0 = Date.now();
+        const msgStream = this.client.messages.stream(
+          createParams,
+          request.signal ? { signal: request.signal } : undefined,
+        );
+        const response = await msgStream.finalMessage();
+        let requestId: string | undefined;
+        try { requestId = (msgStream as any).request_id ?? undefined; } catch { /* sdk variance */ }
 
         // Extract cache stats — Anthropic returns these but they're not in the TS types yet
         const rawUsage = response.usage as unknown as Record<string, number>;
@@ -366,7 +378,15 @@ export class AnthropicProvider implements LLMProvider {
           },
           model: response.model,
           stopReason: mapStopReason(response.stop_reason),
+          rawStopReason: response.stop_reason ?? undefined,
           thinking: thinkingText || undefined,
+          diag: {
+            messageId: response.id,
+            requestId,
+            blockTypes: response.content.map((b: any) => b.type),
+            thinkingChars: thinkingText.length,
+            latencyMs: Date.now() - t0,
+          },
         };
       } catch (err) {
         lastError = err instanceof Error ? err : new Error(String(err));
@@ -469,10 +489,12 @@ export class AnthropicProvider implements LLMProvider {
       }
     }
 
-    const stream = await this.client.messages.create(
-      createParams,
-      request.signal ? { signal: request.signal } : undefined,
-    );
+    const t0 = Date.now();
+    const { data: stream, request_id: streamRequestId } = await this.client.messages
+      .create(createParams, request.signal ? { signal: request.signal } : undefined)
+      .withResponse();
+    let streamMessageId: string | undefined;
+    const streamBlockTypes: string[] = [];
 
     // Accumulate partial tool call inputs during streaming
     let currentToolCallId: string | undefined;
@@ -493,6 +515,7 @@ export class AnthropicProvider implements LLMProvider {
     for await (const event of stream) {
       // Capture usage from message-level events
       if (event.type === 'message_start') {
+        streamMessageId = (event as any).message?.id;
         const u = (event as any).message?.usage as Record<string, number> | undefined;
         if (u) {
           streamInputTokens = u.input_tokens ?? 0;
@@ -510,6 +533,7 @@ export class AnthropicProvider implements LLMProvider {
       }
 
       if (event.type === 'content_block_start') {
+        streamBlockTypes.push(event.content_block.type);
         if (event.content_block.type === 'tool_use') {
           currentToolCallId = event.content_block.id;
           currentToolCallName = event.content_block.name;
@@ -572,6 +596,14 @@ export class AnthropicProvider implements LLMProvider {
       done: true,
       thinking: thinkingContent || undefined,
       stopReason: mapStopReason(streamStopReason),
+      rawStopReason: streamStopReason ?? undefined,
+      diag: {
+        messageId: streamMessageId,
+        requestId: streamRequestId ?? undefined,
+        blockTypes: streamBlockTypes,
+        thinkingChars: thinkingContent.length,
+        latencyMs: Date.now() - t0,
+      },
       usage: {
         inputTokens: streamInputTokens,
         outputTokens: streamOutputTokens,

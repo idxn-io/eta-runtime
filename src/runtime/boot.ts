@@ -1382,6 +1382,8 @@ function buildBotCommands(
   const commands: Array<{ command: string; description: string }> = [
     { command: 'status', description: 'Session info — model, tokens, uptime' },
     { command: 'reset', description: 'Clear conversation and start fresh' },
+    { command: 'safemode', description: 'Quarantine history (recoverable)' },
+    { command: 'unquarantine', description: 'Restore quarantined history' },
     { command: 'help', description: 'Show available commands' },
   ];
 

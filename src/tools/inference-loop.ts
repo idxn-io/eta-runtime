@@ -35,6 +35,7 @@ import type { Message, ToolResult as ProviderToolResult } from '../providers/ind
 import type { EventBus, ToolCall } from '../core/index.js';
 import { ToolCallEvent, ToolResultEvent, InferenceChunkEvent, messageToText } from '../core/index.js';
 import { ToolRegistry } from './registry.js';
+import { logInferenceResponse } from './request-log.js';
 import type { ToolContext } from './types.js';
 
 const DEFAULT_MAX_ITERATIONS = 50;
@@ -43,6 +44,31 @@ const MAX_EMPTY_NUDGES = 2;
 const MAX_TOKEN_NUDGES = 4;
 const DEFAULT_CEILING_MAX_ITERATIONS = 5;
 const SOURCE = 'inference-loop';
+
+/**
+ * Thrown when the model ends its turn with no text and no tool calls and
+ * nudging didn't help, or immediately on a provider refusal
+ * (stop_reason=refusal). Before this existed the loop returned '', which
+ * callers read as "interrupted by pending message" and dropped silently.
+ */
+export class EmptyResponseError extends Error {
+  constructor(
+    readonly stopReason: InferenceResult['stopReason'],
+    readonly rawStopReason: string | undefined,
+    readonly diag: InferenceResult['diag'],
+    readonly nudges: number,
+  ) {
+    super(
+      stopReason === 'refusal'
+        ? `Model refused (stop_reason=refusal${diag?.requestId ? `, request ${diag.requestId}` : ''}). ` +
+          `Context likely tripped a provider safety classifier — rephrase, or /reset if it keeps happening.`
+        : `Model returned an empty reply ${nudges + 1}× (stop_reason=${rawStopReason ?? stopReason}` +
+          `${diag?.blockTypes ? `, blocks=[${diag.blockTypes.join(',')}]` : ''}` +
+          `${diag?.requestId ? `, request ${diag.requestId}` : ''}). Session may be stuck — try /reset.`,
+    );
+    this.name = 'EmptyResponseError';
+  }
+}
 
 /**
  * Thrown when the inference loop hits its iteration limit while still mid-tool-chain.
@@ -120,7 +146,12 @@ const DEFAULT_CEILING_ALLOWED_TOOLS = ['memory_write', 'memory_read', 'memory_se
 
 // ─── InferenceLoop ────────────────────────────────────────────────────────────
 
+export type LoopExit = 'complete' | 'cancelled' | 'interrupted' | 'aborted';
+
 export class InferenceLoop {
+  /** Why the last run() returned. '' responses are only ever cancelled/interrupted/aborted. */
+  lastExit: LoopExit = 'complete';
+
   /**
    * Run the inference→tool→inference cycle until the model stops calling tools
    * or the iteration limit is reached.
@@ -183,11 +214,13 @@ export class InferenceLoop {
     let iteration = 0;
     let iterationBudget = maxIterations;
     let emptyNudges = 0;
+    this.lastExit = 'complete';
     let maxTokenNudges = 0;
 
     while (iteration < iterationBudget) {
       // ── 0. Cancellation check (between tool-call iterations) ───────────────
       if (isCancelled?.()) {
+        this.lastExit = 'cancelled';
         return '';
       }
 
@@ -202,6 +235,7 @@ export class InferenceLoop {
         );
         // Return empty string — agent-runtime will repair orphaned tool_use
         // and process the queued message as the next turn.
+        this.lastExit = 'interrupted';
         return '';
       }
 
@@ -244,10 +278,12 @@ export class InferenceLoop {
         // clean up and restart with updated context.
         if (abortSignal?.aborted) {
           console.log(`[${SOURCE}] inference aborted for ${sessionKey} — returning for restart`);
+          this.lastExit = 'aborted';
           return '';
         }
         if (err instanceof Error && (err.name === 'AbortError' || err.message.includes('aborted'))) {
           console.log(`[${SOURCE}] inference aborted (AbortError) for ${sessionKey}`);
+          this.lastExit = 'aborted';
           return '';
         }
 
@@ -314,6 +350,7 @@ export class InferenceLoop {
 
             if (abortSignal?.aborted) {
               console.log(`[${SOURCE}] inference aborted during retry backoff for ${sessionKey}`);
+              this.lastExit = 'aborted';
               return '';
             }
 
@@ -357,9 +394,41 @@ export class InferenceLoop {
         }
       }
 
-      // ── 4. Persist assistant response ──────────────────────────────────────
+      // ── 3c. Request log — one line per model call (metadata only) ─────────
+      logInferenceResponse({
+        sessionKey,
+        iteration,
+        model: result.model ?? model,
+        streamed: !!useStreaming,
+        messages: messages.length,
+        result,
+      });
 
-      sessionManager.addMessage(sessionKey, {
+      // ── 3d. Refusal — don't persist, don't nudge, surface it ─────────────
+      // Retrying the same context against a classifier just refuses again,
+      // and persisting the empty turn teaches the model to keep emitting them.
+      if (result.stopReason === 'refusal' && (!result.toolCalls || result.toolCalls.length === 0)) {
+        console.warn(
+          `[${SOURCE}] ${sessionKey}: REFUSAL at iteration ${iteration} ` +
+          `(req=${result.diag?.requestId ?? '?'} msg=${result.diag?.messageId ?? '?'} ` +
+          `text=${result.content?.length ?? 0} chars)`,
+        );
+        if (result.content && result.content.trim()) {
+          // Partial text before the refusal — keep it so the user sees it
+          sessionManager.addMessage(sessionKey, { role: 'assistant', content: result.content });
+        }
+        throw new EmptyResponseError('refusal', result.rawStopReason, result.diag, 0);
+      }
+
+      // ── 4. Persist assistant response ──────────────────────────────────────
+      // Empty assistant turns (no text, no tool calls) are NOT persisted:
+      // they carry no information and a run of them in history primes the
+      // model to keep producing empties (observed 2026-10-28).
+      const isEmptyTurn =
+        (!result.content || result.content.trim() === '') &&
+        (!result.toolCalls || result.toolCalls.length === 0);
+
+      if (!isEmptyTurn) sessionManager.addMessage(sessionKey, {
         role: 'assistant',
         content: result.content,
         toolCalls: result.toolCalls?.map((tc) => ({
@@ -399,7 +468,7 @@ export class InferenceLoop {
           });
           continue;
         }
-        if (isEmpty && emptyNudges < MAX_EMPTY_NUDGES && iteration > 0) {
+        if (isEmpty && emptyNudges < MAX_EMPTY_NUDGES) {
           emptyNudges++;
           console.warn(`[inference-loop] ${sessionKey}: empty end-of-turn (stop=${result.stopReason}) (nudge ${emptyNudges}/${MAX_EMPTY_NUDGES})`);
           sessionManager.addMessage(sessionKey, {
@@ -409,6 +478,13 @@ export class InferenceLoop {
               'if it is finished, write the final summary.',
           });
           continue;
+        }
+        if (isEmpty) {
+          console.error(
+            `[${SOURCE}] ${sessionKey}: empty reply persisted after ${emptyNudges} nudge(s) ` +
+            `(stop=${result.rawStopReason ?? result.stopReason}) — surfacing to user`,
+          );
+          throw new EmptyResponseError(result.stopReason, result.rawStopReason, result.diag, emptyNudges);
         }
         // No tool calls → model is done
         return result.content;
@@ -441,6 +517,7 @@ export class InferenceLoop {
             content: JSON.stringify(partialResults),
             toolResults: partialResults,
           });
+          this.lastExit = 'interrupted';
           return '';
         }
 
@@ -672,6 +749,8 @@ export class InferenceLoop {
     const completedToolCalls: ToolCall[] = [];
     let finalUsage: InferenceResult['usage'] | undefined;
     let finalStop: InferenceResult['stopReason'] | undefined;
+    let finalRawStop: string | undefined;
+    let finalDiag: InferenceResult['diag'];
 
     for await (const chunk of router.routeStream(request)) {
       if (chunk.done) {
@@ -679,6 +758,8 @@ export class InferenceLoop {
           finalUsage = chunk.usage;
         }
         finalStop = chunk.stopReason;
+        finalRawStop = chunk.rawStopReason;
+        finalDiag = chunk.diag;
         break;
       }
 
@@ -712,7 +793,9 @@ export class InferenceLoop {
       },
       model: request.model,
       stopReason:
-        completedToolCalls.length > 0 ? 'tool_use' : finalStop === 'max_tokens' ? 'max_tokens' : 'end',
+        completedToolCalls.length > 0 ? 'tool_use' : finalStop && finalStop !== 'tool_use' ? finalStop : 'end',
+      rawStopReason: finalRawStop,
+      diag: finalDiag,
     };
   }
 }

@@ -481,8 +481,8 @@ export class OperationExecutor {
       const durationMs = Date.now() - startTime;
 
       // ── 9. Handle interrupted tool chain ──────────────────────────────
-      if (response === '' && operation.isCancelled && !operation.isCancelled()) {
-        console.log(`[${SOURCE}] op:${operation.id.slice(0, 8)} interrupted by pending message`);
+      if (response === '' && loop.lastExit !== 'complete' && !(operation.isCancelled?.() ?? false)) {
+        console.log(`[${SOURCE}] op:${operation.id.slice(0, 8)} loop exited early (${loop.lastExit})`);
         this.repairSession(sessionKey);
         return {
           operationId: operation.id,

@@ -204,6 +204,48 @@ export class SessionStore {
     this.writeMeta(session);
   }
 
+  // ─── Quarantine ────────────────────────────────────────────────────────────
+
+  private get quarantineDir(): string {
+    return path.join(this.sessionsDir, 'quarantine');
+  }
+
+  /** Write quarantined messages to <sessionsDir>/quarantine/<key>-<ts>.jsonl. First line is a header. */
+  writeQuarantine(key: string, messages: SessionMessage[], reason: string): string {
+    fs.mkdirSync(this.quarantineDir, { recursive: true });
+    const ts = new Date().toISOString().replace(/[:.]/g, '-');
+    const file = path.join(this.quarantineDir, `${this.toSafeKey(key)}-${ts}.jsonl`);
+    const header = JSON.stringify({ _quarantine: true, key, reason, at: new Date().toISOString(), count: messages.length });
+    fs.writeFileSync(file, header + '\n' + messages.map((m) => JSON.stringify(m)).join('\n') + '\n', 'utf-8');
+    return file;
+  }
+
+  /** Most recent not-yet-restored quarantine file for a key. */
+  latestQuarantine(key: string): { file: string; messages: SessionMessage[] } | null {
+    if (!fs.existsSync(this.quarantineDir)) return null;
+    const prefix = `${this.toSafeKey(key)}-`;
+    const files = fs.readdirSync(this.quarantineDir)
+      .filter((f) => f.startsWith(prefix) && f.endsWith('.jsonl'))
+      .sort();
+    const latest = files[files.length - 1];
+    if (!latest) return null;
+    const file = path.join(this.quarantineDir, latest);
+    const lines = fs.readFileSync(file, 'utf-8').split('\n').filter((l) => l.trim());
+    const messages: SessionMessage[] = [];
+    for (const l of lines) {
+      try {
+        const obj = JSON.parse(l);
+        if (!obj._quarantine) messages.push(obj as SessionMessage);
+      } catch { /* skip corrupt line */ }
+    }
+    return { file, messages };
+  }
+
+  /** Rename a restored quarantine file so it isn't restored twice (kept for audit). */
+  markQuarantineRestored(file: string): void {
+    try { fs.renameSync(file, file.replace(/\.jsonl$/, '.restored')); } catch { /* best effort */ }
+  }
+
   // ─── List ─────────────────────────────────────────────────────────────────────
 
   /**

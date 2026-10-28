@@ -35,7 +35,7 @@ import { SessionStateStore } from '../sessions/session-state.js';
 import type { SessionOverrideManager } from '../sessions/session-overrides.js';
 import type { OperationExecutor } from '../operations/index.js';
 import { OperationPriority } from '../operations/index.js';
-import { IterationLimitError } from '../tools/index.js';
+import { IterationLimitError, EmptyResponseError } from '../tools/index.js';
 import type { AgentConfig } from './types.js';
 import type { ContextBuilder } from './context-builder.js';
 /** Duck-typed transcriber — works with VoiceTranscriber or WhisperServiceClient */
@@ -700,6 +700,13 @@ export class AgentRuntime {
         console.log(`[${SOURCE}] model chose silence for ${sessionKey} — no response emitted`);
       }
     } catch (err) {
+      if (err instanceof EmptyResponseError) {
+        // Groups share context with other bots/humans. Don't auto-quarantine;
+        // log it and stay quiet (/safemode in the group does it by hand).
+        this.repairSession(sessionKey);
+        console.warn(`[${SOURCE}] group ${sessionKey}: ${err.message} (not auto-quarantining group)`);
+        return;
+      }
       if (err instanceof IterationLimitError) {
         console.warn(
           `[${SOURCE}] iteration limit (${err.iterationBudget}) reached for group ${sessionKey} — sending continue prompt`,
@@ -812,7 +819,9 @@ export class AgentRuntime {
 
       // ── 6. Handle interrupted tool chain ─────────────────────────────────
       if (response === '' && !cancellationToken.cancelled) {
-        console.log(`[${SOURCE}] inference loop interrupted by pending message — repairing session`);
+        // Only reachable via a real early exit now; empty model replies throw
+        // EmptyResponseError (handled below) instead of returning ''.
+        console.log(`[${SOURCE}] inference loop exited early (interrupt/abort) — repairing session`);
         this.repairSession(sessionKey);
         return;
       }
@@ -837,6 +846,10 @@ export class AgentRuntime {
         console.log(`[${SOURCE}] model chose silence for ${sessionKey} — no response emitted`);
       }
     } catch (err) {
+      if (err instanceof EmptyResponseError) {
+        await this.handleEmptyResponse(err, sessionKey, channel, userId, cancellationToken);
+        return;
+      }
       if (err instanceof IterationLimitError) {
         // Iteration limit hit mid-tool-chain — send whatever content we have
         // plus a "Continue?" button so the user can resume with one tap.
@@ -867,6 +880,67 @@ export class AgentRuntime {
       throw err; // Re-throw anything else
     } finally {
       // Inference cleanup handled by handleMessage's finally block
+    }
+  }
+
+  // ─── Safe mode ──────────────────────────────────────────────────────────────
+
+  /**
+   * The model refused (provider classifier) or kept returning empty turns.
+   *
+   * Safe mode: quarantine all prior non-system messages (moved to
+   * sessions/quarantine/, not deleted), keep the system prompt + the last real
+   * user message, and retry ONCE. If the retry also fails, stay in safe mode
+   * and tell the user. /unquarantine restores history; /safemode does this by hand.
+   */
+  private async handleEmptyResponse(
+    err: EmptyResponseError,
+    sessionKey: string,
+    channel: string,
+    userId: string,
+    cancellationToken: { cancelled: boolean },
+  ): Promise<void> {
+    const send = (text: string) =>
+      this.bus.emitSync(new MessageSendEvent(channel, userId, text, undefined, undefined, SOURCE, sessionKey));
+
+    this.repairSession(sessionKey);
+    const reason = err.stopReason === 'refusal' ? 'provider refusal' : 'repeated empty replies';
+    console.warn(`[${SOURCE}] ${sessionKey}: ${err.message} — entering safe mode`);
+
+    const q = this.sessionManager.quarantine(sessionKey, reason, { keepLastUser: true });
+    if (!q || !q.lastUser) {
+      // Nothing to quarantine: the failure happened on a near-empty context.
+      send(`⚠️ ${err.message}`);
+      return;
+    }
+    console.warn(`[${SOURCE}] ${sessionKey}: quarantined ${q.count} messages → ${q.file}; retrying`);
+
+    try {
+      const retry = await this.executor.submit({
+        source: 'channel',
+        label: `dm:${channel}:${userId}:safe-mode`,
+        session: { mode: 'existing', key: sessionKey },
+        priority: OperationPriority.INTERACTIVE,
+        delivery: { mode: 'return' },
+        streaming: true,
+        cleanup: { mode: 'keep' },
+        isCancelled: () => cancellationToken.cancelled,
+        checkPendingMessages: () => this.sessionState.hasQueuedMessages(sessionKey),
+      });
+      if (cancellationToken.cancelled) return;
+      const text = retry.response.trim();
+      send(
+        `🛡️ _Safe mode: ${reason} on the last reply, so I quarantined ${q.count} earlier messages and retried. ` +
+        `/unquarantine brings them back._` + (text ? `\n\n${retry.response}` : ''),
+      );
+    } catch (retryErr) {
+      this.repairSession(sessionKey);
+      const msg = retryErr instanceof Error ? retryErr.message : String(retryErr);
+      console.error(`[${SOURCE}] ${sessionKey}: safe-mode retry failed: ${msg}`);
+      send(
+        `⚠️ ${err.message}\n\nThe safe-mode retry (${q.count} messages quarantined) also failed: ${msg.slice(0, 300)}\n` +
+        `The message itself is probably what's tripping it. Try rephrasing. /unquarantine restores history.`,
+      );
     }
   }
 

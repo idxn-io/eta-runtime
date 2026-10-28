@@ -49,8 +49,13 @@ function mapFinishReason(reason: string | null | undefined): InferenceResult['st
       return 'tool_use';
     case 'length':
       return 'max_tokens';
-    default:
+    case 'content_filter':
+      return 'refusal';
+    case null:
+    case undefined:
       return 'end';
+    default:
+      return 'other';
   }
 }
 
@@ -253,6 +258,7 @@ export class OpenAICompatProvider implements LLMProvider {
           },
           model: response.model,
           stopReason: mapFinishReason(choice?.finish_reason),
+          rawStopReason: choice?.finish_reason ?? undefined,
         };
       } catch (err) {
         lastError = err instanceof Error ? err : new Error(String(err));

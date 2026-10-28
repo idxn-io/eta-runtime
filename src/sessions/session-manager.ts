@@ -448,6 +448,87 @@ export class SessionManager {
     return stripped;
   }
 
+  // ─── Quarantine (safe mode) ───────────────────────────────────────────────
+
+  /**
+   * Move every non-system message out of the live session into a quarantine
+   * file, leaving [system prompt, runtime note]. Used when the accumulated
+   * context trips a provider classifier (refusal) or the model is stuck
+   * emitting empty turns. Nothing is deleted — see restoreQuarantine().
+   *
+   * @param keepLastUser  re-append the most recent real user message after the
+   *                      note, so the retry still answers what was asked.
+   */
+  quarantine(
+    key: string,
+    reason: string,
+    opts: { keepLastUser?: boolean } = {},
+  ): { file: string; count: number; lastUser?: SessionMessage } | null {
+    const session = this.cache.get(key) ?? this.store.load(key) ?? undefined;
+    if (!session) return null;
+
+    const system = session.messages.filter((m) => m.role === 'system');
+    const rest = session.messages.filter((m) => m.role !== 'system');
+    if (rest.length === 0) return null;
+
+    let lastUser: SessionMessage | undefined;
+    if (opts.keepLastUser) {
+      for (let i = rest.length - 1; i >= 0; i--) {
+        const m = rest[i]!;
+        const text = typeof m.content === 'string' ? m.content : '';
+        if (m.role === 'user' && !text.startsWith('[runtime]')) { lastUser = m; break; }
+      }
+    }
+
+    const file = this.store.writeQuarantine(key, rest, reason);
+    const noteText =
+      `[runtime] SAFE MODE: ${rest.length} prior messages were quarantined at ${new Date().toISOString()} ` +
+        `(${reason}). You have no conversation history before this point; memory files and tools ` +
+        `still work. Don't guess at what was said. If you need it, ask, or recall from memory. ` +
+        `The user can restore it with /unquarantine.`;
+    const note: SessionMessage = {
+      role: 'user',
+      content: noteText,
+      id: crypto.randomUUID(),
+      timestamp: Date.now(),
+      tokenEstimate: this.estimator.estimate(noteText),
+    };
+    session.messages = [...system, note, ...(lastUser ? [lastUser] : [])];
+    session.metadata.messageCount = session.messages.length;
+    session.metadata.lastKnownInputTokens = undefined;
+    session.metadata.totalTokens = session.messages.reduce((s, m) => s + (m.tokenEstimate ?? 0), 0);
+    this.cache.set(key, session);
+    this.store.save(key, session);
+    return { file, count: rest.length, lastUser };
+  }
+
+  /**
+   * Restore the most recent quarantine file: quarantined messages go back in
+   * front of anything added since (minus the SAFE MODE note). Returns count
+   * restored, or null if there's nothing to restore.
+   */
+  restoreQuarantine(key: string): { file: string; count: number } | null {
+    const q = this.store.latestQuarantine(key);
+    if (!q) return null;
+    const session = this.cache.get(key) ?? this.store.load(key) ?? undefined;
+    if (!session) return null;
+
+    const system = session.messages.filter((m) => m.role === 'system');
+    const since = session.messages.filter((m) => {
+      if (m.role === 'system') return false;
+      const t = typeof m.content === 'string' ? m.content : '';
+      return !t.startsWith('[runtime] SAFE MODE');
+    });
+    const { messages: repaired } = repairHistory([...system, ...q.messages, ...since]);
+    session.messages = repaired;
+    session.metadata.messageCount = repaired.length;
+    session.metadata.lastKnownInputTokens = undefined;
+    this.cache.set(key, session);
+    this.store.save(key, session);
+    this.store.markQuarantineRestored(q.file);
+    return { file: q.file, count: q.messages.length };
+  }
+
   // ─── Archive ─────────────────────────────────────────────────────────────────
 
   /**

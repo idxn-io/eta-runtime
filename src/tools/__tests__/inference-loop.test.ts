@@ -12,7 +12,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { InferenceLoop, IterationLimitError } from '../inference-loop.js';
+import { InferenceLoop, IterationLimitError, EmptyResponseError } from '../inference-loop.js';
 import { ToolRegistry } from '../registry.js';
 import { EventBus, ToolCallEvent, ToolResultEvent, InferenceChunkEvent } from '../../core/index.js';
 import type { ToolContext, ToolDefinition } from '../types.js';
@@ -294,7 +294,7 @@ describe('InferenceLoop', () => {
     expect(history.some((m) => m.role === 'user' && String(m.content).includes('last reply was empty'))).toBe(true);
   });
 
-  it('gives up nudging after the bound and returns empty', async () => {
+  it('gives up nudging after the bound and throws EmptyResponseError', async () => {
     const toolDef = makeSimpleToolDef('get_time', { time: '12:00' });
     const registry = new ToolRegistry();
     registry.register(toolDef);
@@ -305,9 +305,8 @@ describe('InferenceLoop', () => {
       makeInferenceResult({ content: '', toolCalls: undefined }),
       makeInferenceResult({ content: '', toolCalls: undefined }),
     ]);
-    const result = await loop.run('test-session', 'test-model', sessionManager as unknown as SessionManager,
-      router as unknown as ModelRouter, registry, makeContext(bus));
-    expect(result).toBe('');
+    await expect(loop.run('test-session', 'test-model', sessionManager as unknown as SessionManager,
+      router as unknown as ModelRouter, registry, makeContext(bus))).rejects.toBeInstanceOf(EmptyResponseError);
     expect(router.route).toHaveBeenCalledTimes(4);
   });
 
@@ -343,20 +342,52 @@ describe('InferenceLoop', () => {
       makeInferenceResult({ content: '', stopReason: 'tool_use', toolCalls: [{ id: 'tc-1', name: 'get_time', arguments: {} }] }),
       ...empties,
     ]);
-    const result = await loop.run('test-session', 'test-model', sessionManager as unknown as SessionManager,
-      router as unknown as ModelRouter, registry, makeContext(bus));
-    expect(result).toBe('');
-    // 1 tool turn + 4 max_tokens nudges + 2 plain nudges + final accepted empty
+    await expect(loop.run('test-session', 'test-model', sessionManager as unknown as SessionManager,
+      router as unknown as ModelRouter, registry, makeContext(bus))).rejects.toBeInstanceOf(EmptyResponseError);
+    // 1 tool turn + 4 max_tokens nudges + 2 plain nudges + final empty → throw
     expect(router.route).toHaveBeenCalledTimes(8);
   });
 
-  it('does not nudge an empty reply on the first iteration', async () => {
-    const sessionManager = makeMockSessionManager();
-    const router = makeMockRouter([makeInferenceResult({ content: '', toolCalls: undefined })]);
+  it('nudges an empty reply on the first iteration too', async () => {
+    const history: SessionMessage[] = [];
+    const sessionManager = makeMockSessionManager(history);
+    const router = makeMockRouter([
+      makeInferenceResult({ content: '', toolCalls: undefined }),
+      makeInferenceResult({ content: 'hi', toolCalls: undefined }),
+    ]);
     const result = await loop.run('test-session', 'test-model', sessionManager as unknown as SessionManager,
       router as unknown as ModelRouter, new ToolRegistry(), makeContext(bus));
-    expect(result).toBe('');
+    expect(result).toBe('hi');
+    expect(router.route).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not persist empty assistant turns', async () => {
+    const history: SessionMessage[] = [];
+    const sessionManager = makeMockSessionManager(history);
+    const router = makeMockRouter([
+      makeInferenceResult({ content: '', toolCalls: undefined }),
+      makeInferenceResult({ content: 'hi', toolCalls: undefined }),
+    ]);
+    await loop.run('test-session', 'test-model', sessionManager as unknown as SessionManager,
+      router as unknown as ModelRouter, new ToolRegistry(), makeContext(bus));
+    const assistants = history.filter((m) => m.role === 'assistant');
+    expect(assistants.length).toBe(1);
+    expect(assistants[0]!.content).toBe('hi');
+  });
+
+  it('throws immediately on a refusal without nudging or persisting', async () => {
+    const history: SessionMessage[] = [];
+    const sessionManager = makeMockSessionManager(history);
+    const router = makeMockRouter([
+      makeInferenceResult({ content: '', stopReason: 'refusal' as any, toolCalls: undefined }),
+      makeInferenceResult({ content: 'should not be reached', toolCalls: undefined }),
+    ]);
+    const err = await loop.run('test-session', 'test-model', sessionManager as unknown as SessionManager,
+      router as unknown as ModelRouter, new ToolRegistry(), makeContext(bus)).catch((e) => e);
+    expect(err).toBeInstanceOf(EmptyResponseError);
+    expect(err.stopReason).toBe('refusal');
     expect(router.route).toHaveBeenCalledTimes(1);
+    expect(history.filter((m) => m.role === 'assistant').length).toBe(0);
   });
 
   // ── Multiple tool calls ────────────────────────────────────────────────────

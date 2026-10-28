@@ -793,3 +793,48 @@ describe('popMessages', () => {
     expect(budget.used).toBeLessThan(5000);
   });
 });
+
+// ─── Quarantine / safe mode ──────────────────────────────────────────────────
+
+describe('SessionManager quarantine', () => {
+  let tmpDir: string;
+  beforeEach(() => { tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'uorch-q-test-')); });
+  afterEach(() => { fs.rmSync(tmpDir, { recursive: true, force: true }); });
+
+  it('moves non-system messages to a file, keeps system + last user, and restores', () => {
+    const { manager } = makeManager(tmpDir, { contextWindow: 100000 });
+    const key = 'main:telegram:1';
+    manager.getOrCreate(key, 'agent');
+    manager.addMessage(key, { role: 'system', content: 'SYS' });
+    manager.addMessage(key, { role: 'user', content: 'first' });
+    manager.addMessage(key, { role: 'assistant', content: 'reply' });
+    manager.addMessage(key, { role: 'user', content: 'second' });
+    manager.addMessage(key, { role: 'user', content: '[runtime] Your last reply was empty.' });
+
+    const q = manager.quarantine(key, 'test', { keepLastUser: true });
+    expect(q?.count).toBe(4);
+    expect(fs.existsSync(q!.file)).toBe(true);
+    const live = manager.getHistory(key);
+    expect(live.map((m) => m.role)).toEqual(['system', 'user', 'user']);
+    expect(String(live[1]!.content)).toContain('SAFE MODE');
+    expect(live[2]!.content).toBe('second'); // skips [runtime] nudge
+
+    manager.addMessage(key, { role: 'assistant', content: 'safe answer' });
+    const r = manager.restoreQuarantine(key);
+    expect(r?.count).toBe(4);
+    const restored = manager.getHistory(key).map((m) => String(m.content));
+    expect(restored[0]).toBe('SYS');
+    expect(restored).toContain('first');
+    expect(restored).toContain('safe answer');
+    expect(restored.some((c) => c.includes('SAFE MODE'))).toBe(false);
+    expect(manager.restoreQuarantine(key)).toBeNull(); // not restorable twice
+  });
+
+  it('returns null when there is nothing to quarantine', () => {
+    const { manager } = makeManager(tmpDir);
+    const key = 'main:telegram:2';
+    manager.getOrCreate(key, 'agent');
+    manager.addMessage(key, { role: 'system', content: 'SYS' });
+    expect(manager.quarantine(key, 'x')).toBeNull();
+  });
+});

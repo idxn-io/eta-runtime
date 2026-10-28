@@ -37,6 +37,8 @@ const KNOWN_COMMANDS = new Set([
   '/status',
   '/stop',
   '/reset',
+  '/safemode',
+  '/unquarantine',
   '/help',
   '/start',
   '/model',
@@ -128,6 +130,20 @@ export class CommandRouter {
       case '/reset':
         responseText = await this.handleReset(sessionKey);
         break;
+      case '/safemode': {
+        const q = this.sessionManager.quarantine(sessionKey, 'manual /safemode');
+        responseText = q
+          ? `🛡️ Safe mode: quarantined ${q.count} messages (system prompt kept). /unquarantine restores them.`
+          : '🛡️ Nothing to quarantine.';
+        break;
+      }
+      case '/unquarantine': {
+        const r = this.sessionManager.restoreQuarantine(sessionKey);
+        responseText = r
+          ? `♻️ Restored ${r.count} quarantined messages ahead of the current conversation.`
+          : 'Nothing quarantined for this session.';
+        break;
+      }
       case '/help':
         responseText = this.handleHelp();
         break;
@@ -262,6 +278,8 @@ export class CommandRouter {
       '/status — session info (model, tokens, uptime)',
       '/stop — cancel current inference',
       '/reset — clear conversation and start fresh',
+      '/safemode — quarantine history (recoverable), keep system prompt',
+      '/unquarantine — restore the last quarantined history',
       '/model — show model info, or /model <alias> to resolve',
       '/update — git pull + build + restart',
       '/help — this message',
