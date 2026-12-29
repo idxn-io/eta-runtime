@@ -639,7 +639,7 @@ export class TelegramChannelPlugin implements ChannelPlugin {
     // In group chats:
     // - Bot messages are passive UNLESS @mentioned/replied to
     // - Human messages with @mentions that DON'T target this bot are also passive
-    //   (e.g. "@Helix do X" should not wake Spiral)
+    //   (e.g. "@OtherBot do X" should not wake this bot)
     // - Human messages with no mentions wake all bots (normal group behavior)
     // - Bot-to-bot @mention loop breaker: after MAX_BOT_TURNS consecutive bot
     //   triggers without a human message, force passive to prevent runaway loops.

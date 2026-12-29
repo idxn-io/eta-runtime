@@ -10,6 +10,13 @@ This repository is the runtime. A local agent process (for example Helix) boots 
 - Keeps each conversation in an isolated session with JSONL persistence and compaction
 - Runs a tool loop (files, shell, web, memory, scheduler, and more)
 - Accepts messages from Telegram, a local browser UI, IRC (shortwave), and an optional mesh of Eta instances
+- Supervises the runtime with an optional watchdog process
+
+## Architecture
+
+Components talk through a typed event bus. Providers, sessions, tools, and channels stay isolated from each other and are wired together at boot from config.
+
+The mesh is an optional hub-and-spoke channel for connecting more than one Eta instance over a private network. Bind the hub to a private interface, not a public address.
 
 ## Requirements
 
@@ -90,7 +97,7 @@ Open the browser channel at `http://127.0.0.1:3737` when that channel is enabled
 
 ## systemd
 
-`eta.service` is a template. Edit `User`, `WorkingDirectory`, `ExecStart`, and `ReadWritePaths` for your machine, then:
+`eta.service` and `src/watchdog/watchdog.service` are templates. Edit `User`, `WorkingDirectory`, `ExecStart`, and `ReadWritePaths` for your machine, then:
 
 ```bash
 sudo cp eta.service /etc/systemd/system/eta.service
@@ -98,7 +105,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now eta.service
 ```
 
-The previous unit file was named `uorchestrator.service` and pointed at a single developer machine. That file is gone; use `eta.service`.
+Default data directories resolve from `$HOME/.eta` when `HOME` is set, otherwise from the current user's home directory.
 
 ## Tests
 

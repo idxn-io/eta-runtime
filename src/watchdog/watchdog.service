@@ -4,11 +4,13 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/node /opt/example/dev/eta/dist/watchdog/watchdog.js --config /home/you/.eta/config.json
+# Replace these paths and the user with values for your install.
+User=eta
+WorkingDirectory=/opt/eta
+ExecStart=/usr/bin/node /opt/eta/dist/watchdog/watchdog.js --entry /opt/eta/dist/main.js --sessions-dir /home/eta/.eta/sessions
 Restart=on-failure
 RestartSec=30
 MemoryMax=1G
-User=eta
 
 [Install]
 WantedBy=default.target

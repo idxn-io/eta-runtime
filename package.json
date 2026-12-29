@@ -4,7 +4,7 @@
   "description": "Eta — event-driven LLM agent runtime (formerly µOrchestrator).",
   "license": "MIT",
   "type": "module",
-  "private": true,
+  "private": false,
   "scripts": {
     "build": "tsc && cp -r src/channels/browser/static dist/channels/browser/static",
     "test": "vitest run",
@@ -22,6 +22,7 @@
     "esbuild": "^0.27.3",
     "grammy": "^1.40.0",
     "linkedom": "^0.18.12",
+    "node-pty": "1.1.0",
     "openai": "^6.22.0",
     "ws": "^8.19.0"
   }

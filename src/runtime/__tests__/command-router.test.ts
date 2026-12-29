@@ -119,7 +119,7 @@ describe('CommandRouter', () => {
   });
 
   it('handles /status@BotName in group chat (strips @suffix)', async () => {
-    const event = makeEvent('/status@MicroOrch_Spiralbot');
+    const event = makeEvent('/status@example_bot');
     const sessionKey = 'main:telegram:-100123456';
 
     sessionManager.getOrCreate(sessionKey, 'test-agent');
@@ -156,7 +156,7 @@ describe('CommandRouter', () => {
   });
 
   it('returns false for unknown commands with @suffix', async () => {
-    const event = makeEvent('/banana@MicroOrch_Spiralbot');
+    const event = makeEvent('/banana@example_bot');
     const handled = await router.handle(event, 'main:telegram:12345');
     expect(handled).toBe(false);
   });
@@ -198,7 +198,7 @@ describe('CommandRouter', () => {
   });
 
   it('handles /stop@BotName', async () => {
-    const event = makeEvent('/stop@MicroOrch_Spiralbot');
+    const event = makeEvent('/stop@example_bot');
     const handled = await router.handle(event, 'main:telegram:-100123456');
     expect(handled).toBe(true);
   });
@@ -207,7 +207,7 @@ describe('CommandRouter', () => {
     const cancelFn = vi.fn().mockReturnValue(true);
     router.setCancelInference(cancelFn);
 
-    const event = makeEvent('/stop@MicroOrch_Spiralbot');
+    const event = makeEvent('/stop@example_bot');
     const sessionKey = 'main:telegram:-100123456';
 
     const handled = await router.handle(event, sessionKey);
@@ -233,7 +233,7 @@ describe('CommandRouter', () => {
   });
 
   it('handles /model@BotName with alias arg in group', async () => {
-    const event = makeEvent('/model@MicroOrch_Spiralbot sonnet');
+    const event = makeEvent('/model@example_bot sonnet');
     const handled = await router.handle(event, 'main:telegram:-100123456');
     expect(handled).toBe(true);
     expect(sentMessages[0].content).toContain('sonnet');
@@ -242,7 +242,7 @@ describe('CommandRouter', () => {
   // ─── /reset ──────────────────────────────────────────────────────────────
 
   it('handles /reset@BotName in group', async () => {
-    const event = makeEvent('/reset@MicroOrch_Spiralbot');
+    const event = makeEvent('/reset@example_bot');
     const sessionKey = 'main:telegram:-100123456';
 
     sessionManager.getOrCreate(sessionKey, 'test-agent');
@@ -264,7 +264,7 @@ describe('CommandRouter', () => {
   });
 
   it('handles /update@BotName in group', async () => {
-    const event = makeEvent('/update@MicroOrch_Spiralbot');
+    const event = makeEvent('/update@example_bot');
     const handled = await router.handle(event, 'main:telegram:-100123456');
     expect(handled).toBe(true);
   });

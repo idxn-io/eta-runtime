@@ -17,6 +17,7 @@
  */
 
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execSync } from 'node:child_process';
@@ -753,7 +754,7 @@ export class CommandRouter {
     }
 
     // Fallback: check ~/.eta/eta.js
-    const homeDir = process.env.HOME ?? '/home/you';
+    const homeDir = process.env.HOME ?? os.homedir();
     const defaultPath = path.resolve(homeDir, '.eta/eta.js');
     if (fs.existsSync(defaultPath)) {
       return defaultPath;

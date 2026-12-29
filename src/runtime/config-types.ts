@@ -281,6 +281,6 @@ export interface ChatRelayConfig {
   peers: string[];
   /** This bot's display name in relayed messages */
   botName?: string;
-  /** Telegram bot username (e.g. "MicroOrch_Spiralbot") — used for @mention detection in relayed messages */
+  /** Telegram bot username (e.g. "example_bot") — used for @mention detection in relayed messages */
   botUsername?: string;
 }
