@@ -10,7 +10,7 @@
   "copyFiles": [
     ".env",
     ".env.local",
-    "uorchestrator.json"
+    "eta.json"
   ],
   "integrationTestCommand": "npm test && npm run build",
   "branchNaming": {

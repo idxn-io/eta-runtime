@@ -30,7 +30,7 @@ import { EventBus } from '../../core/index.js';
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 function makeTmpDir(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'uorch-ctx-test-'));
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'eta-ctx-test-'));
 }
 
 function makeConfig(workspaceDir: string, overrides?: Partial<AgentConfig>): AgentConfig {

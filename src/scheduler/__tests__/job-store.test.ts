@@ -14,7 +14,7 @@ import type { CronJobDefinition, JobRun } from '../types.js';
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 function tempDir(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'uorch-job-store-test-'));
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'eta-job-store-test-'));
 }
 
 function makeJob(overrides: Partial<CronJobDefinition> = {}): CronJobDefinition {

@@ -1,0 +1,62 @@
+{
+  "id": "my-agent",
+  "name": "My Agent",
+  "model": "sonnet",
+  "fallbacks": ["kimi"],
+  "contextWindow": 131072,
+  "compactionThreshold": 0.8,
+  "maxToolIterations": 25,
+  "workspaceDir": "/home/you/.eta/workspace",
+  "sessionsDir": "/home/you/.eta/sessions",
+
+  "persona": {
+    "basePrompt": "SOUL.md",
+    "contextFiles": ["AGENTS.md", "SOUL.md", "USER.md", "TOOLS.md", "IDENTITY.md"],
+    "memoryFiles": "auto",
+    "longTermMemory": true
+  },
+
+  "providers": [
+    {
+      "id": "anthropic",
+      "type": "anthropic",
+      "apiKey": "ANTHROPIC_API_KEY_HERE",
+      "defaultModel": "claude-sonnet-4-5"
+    },
+    {
+      "id": "nvidia",
+      "type": "openai-compat",
+      "apiKey": "NVIDIA_NIM_API_KEY_HERE",
+      "baseUrl": "https://integrate.api.nvidia.com/v1",
+      "defaultModel": "moonshotai/kimi-k2.5"
+    }
+  ],
+
+  "aliases": {
+    "opus": "claude-opus-4-5",
+    "sonnet": "claude-sonnet-4-5",
+    "kimi": "moonshotai/kimi-k2.5",
+    "deepseek": "deepseek-ai/deepseek-v3.2"
+  },
+
+  "providerAliases": {
+    "kimi": "nvidia",
+    "deepseek": "nvidia"
+  },
+
+  "channels": [
+    {
+      "type": "telegram",
+      "enabled": false,
+      "token": "TELEGRAM_BOT_TOKEN_HERE",
+      "allowlist": [123456789],
+      "streamDebounceMs": 500
+    },
+    {
+      "type": "browser",
+      "enabled": false,
+      "token": "change-me-in-production",
+      "port": 3737
+    }
+  ]
+}

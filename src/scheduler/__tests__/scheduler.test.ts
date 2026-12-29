@@ -86,7 +86,7 @@ function makeMocks() {
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 function tempDir(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'uorch-scheduler-test-'));
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'eta-scheduler-test-'));
 }
 
 function makeJob(overrides: Partial<CronJobDefinition> = {}): CronJobDefinition {

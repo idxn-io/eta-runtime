@@ -180,7 +180,7 @@ export class JobStore {
    * Prevents partial writes from leaving jobs.json in a corrupted state.
    */
   private writeJobs(jobs: CronJobDefinition[]): void {
-    const tmpPath = path.join(os.tmpdir(), `uorch-jobs-${Date.now()}.json.tmp`);
+    const tmpPath = path.join(os.tmpdir(), `eta-jobs-${Date.now()}.json.tmp`);
     fs.writeFileSync(tmpPath, JSON.stringify(jobs, null, 2), 'utf-8');
     fs.renameSync(tmpPath, this.jobsPath);
   }

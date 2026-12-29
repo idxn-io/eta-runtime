@@ -32,7 +32,7 @@ import { TokenEstimator } from '../../sessions/token-estimator.js';
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 function makeTmpDir(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'uorch-cmd-test-'));
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'eta-cmd-test-'));
 }
 
 function makeConfig(sessionsDir: string): AgentConfig {
