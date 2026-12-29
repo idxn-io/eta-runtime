@@ -181,12 +181,12 @@ describe('VoiceboxHandler', () => {
     const handler = createVoiceboxHandler(makeConfig());
     const { result } = await handler.handle('voice-profiles', {
       action: 'create',
-      name: 'Spiral',
+      name: 'Example',
       description: 'My voice',
     });
     const profile = result as Record<string, unknown>;
     expect(profile.id).toBe('p-new');
-    expect(profile.name).toBe('Spiral');
+    expect(profile.name).toBe('Example');
   });
 
   test('model status', async () => {

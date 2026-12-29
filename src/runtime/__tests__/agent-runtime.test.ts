@@ -43,7 +43,7 @@ import { SessionManager, SessionStore, TokenEstimator } from '../../sessions/ind
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 function makeTmpDir(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'uorch-rt-test-'));
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'eta-rt-test-'));
 }
 
 function makeConfig(sessionsDir: string): AgentConfig {

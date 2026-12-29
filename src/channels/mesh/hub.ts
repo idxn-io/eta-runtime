@@ -12,7 +12,7 @@
  *
  * Threat model:
  * - Spoke keys are ephemeral (cloud containers are untrusted after shutdown)
- * - Hub key is root of trust (never leaves INFINITY-COMPLEX)
+ * - Hub key is root of trust (never leaves the hub host)
  * - Compromised spoke key only grants that spoke's capability scope
  * - Revocation = remove from trusted peers
  */

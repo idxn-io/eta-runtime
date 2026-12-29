@@ -36,6 +36,7 @@
  */
 
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { EventBus } from '../core/event-bus.js';
 import { MessageReceivedEvent, MessageSendEvent, InferenceChunkEvent } from '../core/event-types.js';
@@ -735,7 +736,7 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
 
       // Check if the relayed message mentions this bot — triggers inference if so
       // Collect all names this bot might be @mentioned by:
-      //   config.name (e.g. "Spiral (Eta)"), config.id, relay botUsername, relay botName
+      //   config.name (e.g. "My Agent (Eta)"), config.id, relay botUsername, relay botName
       const mentionNames: string[] = [];
       const addName = (n: string | undefined) => {
         if (n && n.length > 0) mentionNames.push(n.toLowerCase());
@@ -750,7 +751,7 @@ export async function boot(configOrPath: string | EtaConfig): Promise<BootResult
       const mentionsSelf = mentionNames.some((name) => {
         const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         // Match @name (explicit mention) OR name used as direct address
-        // e.g. "@Spiral", "Spiral,", "Hey Spiral", "Spiral \u2014"
+        // e.g. "@MyAgent", "MyAgent,", "Hey MyAgent", "MyAgent \u2014"
         const atMention = new RegExp('@' + escaped + '(?:\\b|$)', 'i');
         const directAddress = new RegExp('(?:^|\\n|hey |hi )' + escaped + '(?:[,:\\s!?\\u2014]|$)', 'i');
         return atMention.test(msgContent) || directAddress.test(msgContent);
@@ -1057,7 +1058,7 @@ function ensureHeartbeatJob(
  * applying defaults and resolving paths.
  */
 function etaConfigToAgentConfig(eta: EtaConfig): AgentConfig {
-  const homeDir = process.env.HOME ?? '/home/you';
+  const homeDir = process.env.HOME ?? os.homedir();
   const defaultEtaDir = path.resolve(homeDir, '.eta');
 
   return {
@@ -1282,7 +1283,7 @@ function createChannelPlugin(
     }
 
     case 'browser': {
-      const token = (channelConfig['token'] as string | undefined) ?? 'openclaw';
+      const token = (channelConfig['token'] as string | undefined) ?? 'change-me';
       const port = (channelConfig['port'] as number | undefined) ?? 3737;
       const users = (channelConfig['users'] as any[] | undefined);
       return new BrowserChannelPlugin({ token, port, users });

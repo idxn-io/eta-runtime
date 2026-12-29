@@ -19,7 +19,7 @@ import type { SessionMessage } from '../types.js';
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 function makeTmpDir(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'uorch-test-'));
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'eta-test-'));
 }
 
 function removeTmpDir(dir: string): void {

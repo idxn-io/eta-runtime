@@ -17,7 +17,7 @@ import { EventBus } from '../../core/event-bus.js';
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 function tempDir(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'uorch-cron-tools-test-'));
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'eta-cron-tools-test-'));
 }
 
 function makeMockScheduler(): Scheduler {

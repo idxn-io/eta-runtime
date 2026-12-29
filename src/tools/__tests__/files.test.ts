@@ -28,7 +28,7 @@ import type { ToolContext } from '../types.js';
 const dirs: string[] = [];
 
 function makeTempDir(): string {
-  const dir = mkdtempSync(join(tmpdir(), 'uorch-files-test-'));
+  const dir = mkdtempSync(join(tmpdir(), 'eta-files-test-'));
   dirs.push(dir);
   return dir;
 }

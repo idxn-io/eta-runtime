@@ -11,6 +11,7 @@
  *  ✓ Returns { bus, runtime, channels, shutdown }
  *  ✓ Shutdown stops all channels cleanly
  *  ✓ Applies defaults for optional fields (compactionThreshold, maxToolIterations)
+ *  ✓ Boots from the shipped eta.example.json after substituting local paths
  *
  * No real network calls — providers are configured with dummy keys and channels
  * are configured as disabled so no actual sockets are opened.
@@ -25,7 +26,7 @@ import { boot } from '../boot.js';
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 function makeTmpDir(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'uorch-boot-test-'));
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'eta-boot-test-'));
 }
 
 function writeConfig(dir: string, config: unknown): string {
@@ -226,6 +227,22 @@ describe('boot() successful startup', () => {
 
     const { shutdown } = await boot(configPath);
     await expect(shutdown()).resolves.toBeUndefined();
+  });
+
+  it('boots from eta.example.json with local workspace paths', async () => {
+    const examplePath = path.resolve(process.cwd(), 'eta.example.json');
+    const example = JSON.parse(fs.readFileSync(examplePath, 'utf-8')) as Record<string, unknown>;
+    const sessionsDir = path.join(tmpDir, 'sessions');
+    const workspaceDir = path.join(tmpDir, 'workspace');
+    example['workspaceDir'] = workspaceDir;
+    example['sessionsDir'] = sessionsDir;
+
+    const configPath = writeConfig(tmpDir, example);
+    const result = await boot(configPath);
+
+    expect(result.runtime).toBeDefined();
+    expect(result.channels).toHaveLength(0);
+    await result.shutdown();
   });
 });
 

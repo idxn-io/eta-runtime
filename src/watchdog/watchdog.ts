@@ -14,6 +14,7 @@
  */
 
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -39,7 +40,7 @@ export interface WatchdogOptions {
 }
 
 export function parseArgs(argv: string[]): WatchdogOptions {
-  const homeDir = process.env.HOME ?? '/home/you';
+  const homeDir = process.env.HOME ?? os.homedir();
   let entryPath = path.join(homeDir, '.eta', 'eta.js');
   let sessionsDir = path.join(homeDir, '.eta', 'sessions');
   let maxRestarts = 5, windowMs = 600_000;

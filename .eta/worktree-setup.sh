@@ -56,7 +56,7 @@ CONFIG_FILES=(
     ".env"
     ".env.local" 
     ".eta/config.json"
-    "uorchestrator.json"
+    "eta.json"
 )
 
 for file in "${CONFIG_FILES[@]}"; do

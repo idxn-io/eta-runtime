@@ -71,7 +71,7 @@ const hasKey = !!nimApiKey;
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 function makeTempDir(): string {
-  return mkdtempSync(join(tmpdir(), 'uorch-integ-'));
+  return mkdtempSync(join(tmpdir(), 'eta-integ-'));
 }
 
 function removeTempDir(dir: string): void {

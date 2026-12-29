@@ -22,7 +22,7 @@ import type { ModelRouter } from '../../providers/index.js';
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 function makeTmpDir(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'uorch-mgr-test-'));
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'eta-mgr-test-'));
 }
 
 function removeTmpDir(dir: string): void {
@@ -798,7 +798,7 @@ describe('popMessages', () => {
 
 describe('SessionManager quarantine', () => {
   let tmpDir: string;
-  beforeEach(() => { tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'uorch-q-test-')); });
+  beforeEach(() => { tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'eta-q-test-')); });
   afterEach(() => { fs.rmSync(tmpDir, { recursive: true, force: true }); });
 
   it('moves non-system messages to a file, keeps system + last user, and restores', () => {
