@@ -1,8 +1,6 @@
 # Eta
 
-Eta is an event-driven LLM agent runtime. It was previously named **µOrchestrator** (`uorchestrator`). Config lived under `~/.uorchestrator`; the current runtime uses `~/.eta` and `eta.json`.
-
-This repository is the runtime. A local agent process (for example Helix) boots Eta, loads a JSON or JavaScript config, and talks to users through channel plugins.
+Eta is an event-driven LLM agent runtime. A local agent process boots Eta, loads a JSON or JavaScript config, and talks to users through channel plugins.
 
 ## What it does
 
